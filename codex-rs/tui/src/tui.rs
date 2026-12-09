@@ -67,6 +67,7 @@ mod alternate_screen;
 mod event_stream;
 mod frame_rate_limiter;
 mod frame_requester;
+pub(crate) mod image_cells;
 mod input_boundary;
 #[cfg(unix)]
 mod job_control;
@@ -339,6 +340,8 @@ enum KeyboardRestore {
 pub(crate) enum TerminalHandoff {
     Restore,
     KeepScreen,
+    /// Restore the screen and discard trailing picker input before returning to the draft.
+    Picker,
 }
 
 fn restore_common(
@@ -356,7 +359,7 @@ fn restore_common(
             let _ = execute!(stdout(), keyboard_modes::DisableModifyOtherKeys);
             result
         }
-        TerminalHandoff::Restore | TerminalHandoff::KeepScreen => {
+        TerminalHandoff::Restore | TerminalHandoff::KeepScreen | TerminalHandoff::Picker => {
             ALTERNATE_SCREEN.restore(&mut stdout(), keyboard_restore)
         }
     };
@@ -731,6 +734,7 @@ enum DeferredClear {
 }
 
 pub struct Tui {
+    pub(crate) terminal_resume: Option<Box<crate::terminal_resume::Reporter>>,
     pub(crate) link_hover: link_pointer::LinkHover,
     frame_requester: FrameRequester,
     shortcut_hud: Option<crate::bottom_pane::ShortcutHud>,
@@ -774,6 +778,7 @@ pub struct Tui {
 struct PendingHistoryLines {
     lines: Vec<HyperlinkLine>,
     wrap_policy: HistoryLineWrapPolicy,
+    finalized_stream: bool,
 }
 
 fn clear_for_viewport_change<B>(terminal: &mut CustomTerminal<B>, new_area: Rect) -> Result<()>
@@ -822,6 +827,7 @@ impl Tui {
         );
 
         Self {
+            terminal_resume: None,
             link_hover: link_pointer::LinkHover::default(),
             frame_requester,
             shortcut_hud: None,
@@ -1103,16 +1109,39 @@ impl Tui {
         F: FnOnce() -> Fut,
         Fut: Future<Output = std::result::Result<R, E>>,
     {
-        // Pause crossterm events to avoid stdin conflicts with external program `f`.
+        self.pause_for_handoff(handoff)?;
+        self.run_with_paused_input(handoff, f).await
+    }
+
+    /// On failure the current screen retains input and can process another batch.
+    pub(crate) fn pause_for_handoff(&mut self, _handoff: TerminalHandoff) -> io::Result<()> {
+        #[cfg(windows)]
+        if matches!(_handoff, TerminalHandoff::Picker)
+            && self.event_broker.has_pending_windows_input()
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         self.link_hover.mouse = None;
         if let Err(err) = self.event_broker.pause_for_handoff(
             #[cfg(windows)]
-            handoff,
+            _handoff,
         ) {
             self.resume_events();
-            return Err(err.into());
+            return Err(err);
         }
+        Ok(())
+    }
 
+    /// Run the operation once after `pause_for_handoff` succeeds, then resume the input stream.
+    pub(crate) async fn run_with_paused_input<R, E, Fut>(
+        &mut self,
+        handoff: TerminalHandoff,
+        f: impl FnOnce() -> Fut,
+    ) -> std::result::Result<R, E>
+    where
+        E: From<io::Error>,
+        Fut: Future<Output = std::result::Result<R, E>>,
+    {
         // Restore both screens' input modes before giving the terminal to an editor. Repaint the
         // last frame on the alternate screen so separate-window editors leave Codex visible.
         let was_alt_screen = self.is_alt_screen_active();
@@ -1197,7 +1226,16 @@ impl Tui {
         }
 
         crate::terminal_program_status::invalidate_terminal_program_status();
-        self.resume_events();
+        if let Some(resume) = &mut self.terminal_resume {
+            resume.invalidate();
+        }
+        if matches!(handoff, TerminalHandoff::Picker) {
+            // Re-enabling Windows input reporting can queue a second Enter.
+            // Drain after the mode replies, while the draft still owns no input.
+            self.discard_pending_input_before_interactive_screen()?;
+        } else {
+            self.resume_events();
+        }
         self.schedule_screen_size_recheck(Duration::ZERO);
         output
     }
@@ -1327,7 +1365,16 @@ impl Tui {
                 size.width,
                 size.height,
             ));
-            let _ = self.terminal.clear();
+            if self.is_owned_screen()
+                && (self.ambient_pet_image_state.has_sixel_area()
+                    || self.pet_picker_preview_image_state.has_sixel_area())
+            {
+                self.terminal.clear_visible_screen()?;
+                self.ambient_pet_image_state.forget_sixel_area();
+                self.pet_picker_preview_image_state.forget_sixel_area();
+            } else {
+                let _ = self.terminal.clear();
+            }
         }
         result
     }
@@ -1392,10 +1439,25 @@ impl Tui {
         {
             last.lines.extend(lines);
         } else {
-            self.pending_history_lines
-                .push(PendingHistoryLines { lines, wrap_policy });
+            self.pending_history_lines.push(PendingHistoryLines {
+                lines,
+                wrap_policy,
+                finalized_stream: false,
+            });
         }
         self.frame_requester().schedule_frame();
+    }
+
+    pub(crate) fn mark_pending_history_finalized(&mut self) {
+        if let Some(batch) = self.pending_history_lines.last_mut() {
+            batch.finalized_stream = true;
+        }
+    }
+
+    pub(crate) fn has_pending_finalized_stream(&self) -> bool {
+        self.pending_history_lines
+            .iter()
+            .any(|batch| batch.finalized_stream)
     }
 
     pub fn clear_pending_history_lines(&mut self) {
@@ -1532,7 +1594,7 @@ impl Tui {
                 && terminal.virtual_image_base.is_none();
             if retained_images.iter().any(|placement| {
                 !preserves_viewport
-                    || !placement.image.protocol.survives_history_insertion()
+                    || !placement.image.survives_history_insertion
                     || placement.area.intersection(viewport) != placement.area
             }) {
                 terminal.clear_frame_images(retained_images)?;
@@ -1614,9 +1676,17 @@ impl Tui {
             .suspend_context
             .prepare_resume_action(&mut self.alt_saved_viewport);
 
-        // Precompute any viewport updates that need a cursor-position query before entering
-        // the synchronized update, to avoid racing with the event reader.
-        let mut pending_viewport_area = self.pending_viewport_area(screen_size)?;
+        let clear_sixel_on_resize = self.is_owned_screen()
+            && screen_size != self.terminal.last_known_screen_size
+            && (self.ambient_pet_image_state.has_sixel_area()
+                || self.pet_picker_preview_image_state.has_sixel_area());
+        // Precompute inline viewport updates that need a cursor-position query before
+        // entering the synchronized update, to avoid racing with the event reader.
+        let mut pending_viewport_area = if clear_sixel_on_resize {
+            None
+        } else {
+            self.pending_viewport_area(screen_size)?
+        };
 
         ensure_virtual_terminal_processing()?;
 
@@ -1654,10 +1724,18 @@ impl Tui {
                 )?;
                 area.y = screen_size.height - area.height;
             }
-            if area != terminal.viewport_area {
+            if clear_sixel_on_resize {
+                terminal.clear_visible_screen()?;
+                // The clear already erased the Sixel pixels. Cleaning their old
+                // coordinates after the text redraw could overwrite the new layout.
+                self.ambient_pet_image_state.forget_sixel_area();
+                self.pet_picker_preview_image_state.forget_sixel_area();
+            } else if area != terminal.viewport_area {
                 // On startup, the old viewport can still be empty. Clear from the
                 // new viewport top so stale shell cells do not show through spaces.
                 clear_for_viewport_change(terminal, area)?;
+            }
+            if area != terminal.viewport_area {
                 terminal.set_viewport_area(area);
             }
 
@@ -1695,6 +1773,10 @@ impl Tui {
         &mut self,
         request: Option<crate::pets::AmbientPetDraw>,
     ) -> std::result::Result<(), crate::pets::PetImageRenderError> {
+        // A missing request must still clear an image drawn before pets were disabled.
+        if request.is_none() && self.ambient_pet_image_state == Default::default() {
+            return Ok(());
+        }
         if let Err(err) = ensure_virtual_terminal_processing() {
             return Err(crate::pets::PetImageRenderError::Terminal(err));
         }

@@ -991,6 +991,7 @@ pub struct Config {
     /// file: CODEX_HOME/.credentials.json
     ///       This file will be readable to Codex and other applications running as the same user.
     /// auto (default): keyring if available, otherwise file.
+    /// disabled: Skip local credential reads, writes, deletes, and OAuth login.
     pub mcp_oauth_credentials_store_mode: OAuthCredentialsStoreMode,
 
     /// Optional fixed port to use for the local HTTP callback server used during MCP OAuth login.
@@ -1189,6 +1190,9 @@ pub struct Config {
     /// Additional parameters for the web search tool when it is enabled.
     pub web_search_config: Option<WebSearchConfig>,
 
+    /// Client-selected web search provider for this runtime and its children.
+    pub use_search_mcp: Option<bool>,
+
     /// Whether to register the experimental request_user_input tool.
     pub experimental_request_user_input_enabled: bool,
 
@@ -1217,6 +1221,9 @@ pub struct Config {
 
     /// Settings specific to the task-path-based multi-agent tool surface.
     pub multi_agent_v2: MultiAgentV2Config,
+
+    /// Immutable ceiling on executor selections for this agent and its descendants.
+    pub spawn_environment_ids: Option<Vec<String>>,
 
     /// Context-window token budget configuration, when enabled.
     pub token_budget: Option<TokenBudgetConfig>,
@@ -1480,6 +1487,7 @@ pub struct MultiAgentV2Config {
     pub multi_agent_mode_hint_text: Option<String>,
     pub tool_namespace: Option<String>,
     pub hide_spawn_agent_metadata: bool,
+    pub expose_spawn_agent_environment_ids: bool,
     pub expose_spawn_agent_model_overrides: bool,
     pub expose_spawn_agent_service_tier: bool,
     pub wait_agent_enabled: bool,
@@ -1506,6 +1514,7 @@ impl MultiAgentV2Config {
             multi_agent_mode_hint_text: None,
             tool_namespace: Some(DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE.to_string()),
             hide_spawn_agent_metadata: true,
+            expose_spawn_agent_environment_ids: false,
             expose_spawn_agent_model_overrides: true,
             expose_spawn_agent_service_tier: false,
             wait_agent_enabled: true,
@@ -2399,12 +2408,17 @@ pub fn deserialize_config_toml_with_base(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// Validate user-visible feature settings against managed feature requirements.
+/// Validate explicit feature writes and the normalized features of the complete candidate.
 pub fn validate_feature_requirements_for_config_toml(
     cfg: &ConfigToml,
+    written_settings: &ConfigToml,
     feature_requirements: Option<&Sourced<FeatureRequirementsToml>>,
 ) -> std::io::Result<()> {
-    managed_features::validate_explicit_feature_settings_in_config_toml(cfg, feature_requirements)?;
+    managed_features::resolve_runtime_auth_mode(cfg, feature_requirements)?;
+    managed_features::validate_explicit_feature_settings_in_config_toml(
+        written_settings,
+        feature_requirements,
+    )?;
     managed_features::validate_feature_requirements_in_config_toml(cfg, feature_requirements)
 }
 
@@ -2858,6 +2872,7 @@ pub struct ConfigOverrides {
     pub show_raw_agent_reasoning: Option<bool>,
     pub tools_web_search_request: Option<bool>,
     pub ephemeral: Option<bool>,
+    pub use_search_mcp: Option<bool>,
     pub bypass_hook_trust: Option<bool>,
     /// Additional directories that should be treated as writable roots for this session.
     pub additional_writable_roots: Vec<PathBuf>,
@@ -3010,6 +3025,9 @@ fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config
     let hide_spawn_agent_metadata = base
         .and_then(|config| config.hide_spawn_agent_metadata)
         .unwrap_or(default.hide_spawn_agent_metadata);
+    let expose_spawn_agent_environment_ids = base
+        .and_then(|config| config.expose_spawn_agent_environment_ids)
+        .unwrap_or(default.expose_spawn_agent_environment_ids);
     let expose_spawn_agent_model_overrides = base
         .and_then(|config| config.expose_spawn_agent_model_overrides)
         .unwrap_or(default.expose_spawn_agent_model_overrides);
@@ -3070,6 +3088,7 @@ fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config
         hide_spawn_agent_metadata,
         expose_spawn_agent_model_overrides,
         expose_spawn_agent_service_tier,
+        expose_spawn_agent_environment_ids,
         wait_agent_enabled,
         interrupt_at_item_boundary,
         disable_native_tools,
@@ -3609,15 +3628,16 @@ impl Config {
         // Packaged defaults supply a URL even when no override was configured.
         let chatgpt_base_url_is_explicit =
             config_layer_stack.requirements().chatgpt_base_url.is_some()
-                || config_layer_stack
+                || cfg.chatgpt_base_url.is_some() && config_layer_stack
                     .layers_high_to_low()
                     .find(|layer| layer.config.get("chatgpt_base_url").is_some())
-                    .map_or(cfg.chatgpt_base_url.is_some(), |layer| {
+                    .is_none_or(|layer| {
                         !matches!(layer.name, ConfigLayerSource::PackagedDefaults { .. })
                     });
         // Destructure every field to ensure ConfigRequirements additions are
         // either applied above or handled while constructing the final Config.
         let ConfigRequirements {
+            gateway_enrolled: _,
             allowed_login_methods: _,
             allowed_chatgpt_workspaces: _,
             cli_auth_credentials_store,
@@ -3627,6 +3647,7 @@ impl Config {
             log_dir: _,
             model_catalog_json: _,
             model_provider: _,
+            allowed_model_providers: _,
             model_providers: _,
             check_for_update_on_startup: _,
             allow_login_shell: _,
@@ -3682,6 +3703,7 @@ impl Config {
             show_raw_agent_reasoning,
             tools_web_search_request: override_tools_web_search_request,
             ephemeral,
+            use_search_mcp,
             bypass_hook_trust,
             additional_writable_roots,
             workspace_roots: workspace_roots_override,
@@ -4283,10 +4305,24 @@ impl Config {
             apply_default_gcp_auth(provider, &resolved_cwd);
         }
 
-        let model_provider_id = config_layer_stack.required_model_provider().map(str::to_string)
+        model_providers.retain(|id, _| requirements_toml.allows_model_provider(id));
+        let mut model_provider_id = config_layer_stack.required_model_provider().map(str::to_string)
             .or(model_provider)
             .or(cfg.model_provider)
-            .unwrap_or_else(|| "openai".to_string());
+            .unwrap_or_else(|| OPENAI_PROVIDER_ID.to_owned());
+        // A saved selection can name a provider defined only by the required server.
+        // Use the local default to fetch policy. Sessions require the applied bundle
+        // and resolve the original selection again against its providers.
+        if requirements_toml.config_server.is_some()
+            && config_layer_stack.applied_config_server().is_none()
+            && requirements_toml.model_provider.is_none()
+            && !model_providers.contains_key(&model_provider_id)
+        {
+            model_provider_id = requirements_toml.default_allowed_model_provider()
+                .unwrap_or(OPENAI_PROVIDER_ID)
+                .to_owned();
+        }
+        requirements_toml.check_model_provider(&model_provider_id)?;
         let model_provider = model_providers
             .get(&model_provider_id)
             .ok_or_else(|| {
@@ -4552,10 +4588,15 @@ impl Config {
                 FeatureToml::Config(guardian) => Some(guardian),
                 FeatureToml::Enabled(_) => None,
             });
-        let guardian_sync_elastic_budget = guardian
-            .filter(|guardian| guardian.sync_elastic_budgeting == Some(true))
-            .map(|guardian| resolve_elastic_budget(guardian.sync_elastic_sections.as_ref(), "sync"))
-            .transpose()?;
+        let guardian_sync_elastic_budget = match guardian.and_then(|g| g.sync_elastic_budgeting) {
+            None => Some(codex_guardian_context::ElasticBudgetConfig::synchronous()
+                .map_err(std::io::Error::other)?),
+            Some(false) => None,
+            Some(true) => Some(resolve_elastic_budget(
+                guardian.and_then(|g| g.sync_elastic_sections.as_ref()),
+                "sync",
+            )?),
+        };
         let guardian_async_elastic_budget = guardian
             .filter(|guardian| guardian.async_elastic_budgeting == Some(true))
             .map(|guardian| resolve_elastic_budget(guardian.async_elastic_sections.as_ref(), "async"))
@@ -5013,6 +5054,7 @@ impl Config {
             web_search_mode: constrained_web_search_mode.value,
             web_search_mode_was_explicit,
             web_search_config,
+            use_search_mcp,
             experimental_request_user_input_enabled,
             update_plan_enabled,
             tool_registry,
@@ -5022,6 +5064,7 @@ impl Config {
             thread_unload_delay,
             ghost_snapshot,
             multi_agent_v2,
+            spawn_environment_ids: None,
             token_budget,
             token_budget_startup_config: None,
             rollout_budget,

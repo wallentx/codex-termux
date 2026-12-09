@@ -1,7 +1,9 @@
+use codex_exec::ThreadEvent;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
 use core_test_support::test_codex_exec::test_codex_exec;
 use pretty_assertions::assert_eq;
+use serde_json::Value;
 use serde_json::json;
 
 const TRACE_REQUESTS: &str =
@@ -42,7 +44,7 @@ async fn ignores_unrelated_turn_completion_before_backfilling_primary_turn() -> 
         ]),
     )
     .await;
-    let _child_turn = responses::mount_sse_once_match(
+    let child_turn = responses::mount_sse_once_match(
         &server,
         |request: &wiremock::Request| {
             body_contains(request, CHILD_PROMPT) && !body_contains(request, SPAWN_CALL_ID)
@@ -113,6 +115,32 @@ async fn ignores_unrelated_turn_completion_before_backfilling_primary_turn() -> 
         stdout.contains("parent done"),
         "primary completion was not processed: {stdout}"
     );
+    let child = child_turn.last_request().expect("child request");
+    let metadata = &child.body_json()["client_metadata"];
+    let mut spawns = Vec::new();
+    for line in stdout.lines() {
+        let event: Value = serde_json::from_str(line)?;
+        if event["item"]["tool"] == "spawn_agent" {
+            spawns.push(event);
+        }
+    }
+    let [started, completed] = spawns.as_slice() else {
+        panic!("expected one spawn lifecycle: {stdout}");
+    };
+    let spawn = |kind: &str, status: &str| {
+        json!({"type": kind, "item": {
+            "id": started["item"]["id"].as_str().expect("spawn item ID"),
+            "type": "collab_tool_call",
+            "tool": "spawn_agent",
+            "sender_thread_id": metadata["x-codex-parent-thread-id"],
+            "receiver_thread_ids": [metadata["thread_id"]],
+            "prompt": null,
+            "agents_states": {},
+            "status": status,
+        }})
+    };
+    assert_eq!(*started, spawn("item.started", "in_progress"));
+    assert_eq!(*completed, spawn("item.completed", "completed"));
     let stderr = String::from_utf8(output.stderr)?;
     let lines = stderr.lines().collect::<Vec<_>>();
     let turn_completions = lines
@@ -158,6 +186,35 @@ async fn ignores_unrelated_turn_completion_before_backfilling_primary_turn() -> 
         "only the primary completion should issue an extra request: {stderr}"
     );
 
+    Ok(())
+}
+
+#[test]
+fn failed_review_target_ends_turn_with_git_error() -> anyhow::Result<()> {
+    let test = test_codex_exec();
+    let result = test
+        .cmd()
+        .env("GIT_DIR", test.cwd_path().join("missing"))
+        .args(["-c", "features.api_key_model_discovery=false"])
+        .args(["--skip-git-repo-check", "--json"])
+        .args(["review", "--base", "main"])
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .code(1);
+    let events = std::str::from_utf8(&result.get_output().stdout)?
+        .lines()
+        .map(serde_json::from_str::<ThreadEvent>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let [
+        ..,
+        ThreadEvent::Error(error),
+        ThreadEvent::TurnFailed(failed),
+    ] = events.as_slice()
+    else {
+        anyhow::bail!("expected a terminal review failure, got {events:?}");
+    };
+    assert!(error.message.contains("not a git repository"));
+    assert_eq!(failed.error, *error);
     Ok(())
 }
 

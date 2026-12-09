@@ -1,9 +1,8 @@
-//! Runs one best-effort GV3 verdict per actor at a time when GV2 requires a fresh verdict.
+//! Runs a best-effort GV3 verdict alongside each required fresh GV2 verdict.
 //! Only preparation and inference are shared. No evidence, client events or feedback are published.
 
 use crate::guardian::routes_approval_policy_to_guardian;
 use crate::guardian::runtime::ReviewRuntime;
-use crate::guardian_review::ShadowIntake;
 use crate::guardian_review::ShadowReviewer;
 use codex_extension_api::ExtensionData;
 use codex_features::Feature;
@@ -18,12 +17,8 @@ use codex_protocol::approvals::GuardianReviewReason;
 use codex_protocol::protocol::ReviewDecision;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
-
-#[derive(Default)]
-struct ShadowSlot(Arc<Mutex<()>>);
 
 #[derive(Default)]
 struct ShadowTurn {
@@ -47,7 +42,7 @@ pub(in crate::guardian) fn start(
         return None;
     }
     let store = &live.session.services.thread_extension_data;
-    let intake = store.get::<ShadowIntake>()?;
+    let observer = store.get::<ShadowReviewer>()?;
     let turn = live.context.turn();
     let config = &turn.config;
     if live.attached_reviewer.is_some()
@@ -69,26 +64,12 @@ pub(in crate::guardian) fn start(
     if live.history_reset.is_cancelled()
         || runtime.cancellation.is_cancelled()
         || shadow_turn.aborted.is_cancelled()
+        || observer.cancellation.is_cancelled()
     {
         return None;
     }
     let telemetry = &live.context.turn().session_telemetry;
     let category = live.request.category;
-    if intake.is_stopped() {
-        tracing::debug!("Guardian shadow review skipped after intake stopped");
-        CohortSample::skipped(telemetry, category, "intake_stopped");
-        return None;
-    }
-    let observer = store.get::<ShadowReviewer>()?;
-    if observer.cancellation.is_cancelled() {
-        return None;
-    }
-    let slot = store.get_or_init(ShadowSlot::default);
-    let Ok(permit) = Arc::clone(&slot.0).try_lock_owned() else {
-        tracing::debug!("Guardian shadow reviewer busy");
-        CohortSample::skipped(telemetry, category, "busy");
-        return None;
-    };
     let [baseline, candidate] = CohortSample::start(telemetry, category, Instant::now());
     let deadline = ReviewDeadline::from_timeout(config.guardian_review_timeout);
     let mut shadow = live.clone();
@@ -131,7 +112,6 @@ pub(in crate::guardian) fn start(
         // A retry could observe instructions that arrived after the live decision.
         let (outcome, analytics, _evidence) = shadow.attempt(&prepared, deadline, &cancel).await;
         drop(prepared);
-        drop(permit);
         // Retirement can surface as a transport error or arrive during usage recording
         // after the verdict was validated. Keep completed verdicts in the comparison.
         if cancel.is_cancelled() && matches!(&outcome, GuardianReviewOutcome::Error(_)) {
@@ -160,7 +140,7 @@ pub(in crate::guardian) fn start(
             () = &mut review => return,
         }
         drop(cancel_on_interrupt);
-        review.await; // Drain the cancelled attempt before releasing the actor's slot.
+        review.await; // Drain the cancelled attempt before releasing its reviewer.
     });
     Some((pending, baseline))
 }

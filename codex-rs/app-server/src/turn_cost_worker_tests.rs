@@ -1,5 +1,6 @@
 use super::*;
 use codex_backend_client::ApiKeyResponseCost;
+use codex_config::types::OtelExporterKind;
 use codex_core::config::ConfigBuilder;
 use codex_login::AuthCredentialsStoreMode;
 use codex_login::AuthKeyringBackendKind;
@@ -91,6 +92,7 @@ async fn handle_observes_only_matching_model_provider() {
         msg: EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: "turn-1".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: None,

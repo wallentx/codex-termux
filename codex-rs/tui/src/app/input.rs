@@ -11,6 +11,13 @@ use crate::keymap::KeymapContextSet;
 mod select_mode;
 
 impl App {
+    pub(super) fn update_chat_keymap(&mut self, config: codex_config::types::TuiKeymap) {
+        self.thread_views
+            .current_mut()
+            .chat_widget
+            .apply_keymap_update(config, &self.keymap);
+    }
+
     pub(super) fn resolve_key_layout(&self, tui: &tui::Tui, key: KeyEvent) -> KeyEvent {
         self.keymap
             .resolve_layout(key, &self.key_chord_matcher, || {
@@ -19,6 +26,9 @@ impl App {
     }
 
     pub(super) fn overlay_owns_input(&self) -> bool {
+        if self.dot_overlay_has_input_view() {
+            return false;
+        }
         self.overlay.is_some()
     }
 
@@ -81,9 +91,7 @@ impl App {
         key_event: KeyEvent,
     ) -> Option<KeyEvent> {
         self.routed_key_activation = None;
-        if self.chat_widget.take_key_chord_reset() {
-            self.cancel_pending_key_chord();
-        }
+        self.expire_pending_key_chord(tui);
         if self
             .chat_widget
             .consume_view_transition_key_event(key_event)
@@ -94,7 +102,10 @@ impl App {
         // consumes it.
         self.chat_widget
             .observe_config_editor_transition_key_event(key_event);
-        self.transcript_view.set_keymap_bindings(&self.keymap);
+        self.thread_views
+            .current_mut()
+            .transcript_view
+            .set_keymap_bindings(&self.keymap);
         if let Some(overlay) = &mut self.overlay {
             overlay.set_keymap_bindings(&self.keymap);
         }
@@ -211,6 +222,18 @@ impl App {
         if pending != was_pending {
             self.chat_widget.set_key_chord_pending(pending);
         }
+        if was_pending
+            && matches!(
+                matched,
+                crate::keymap::KeyChordMatch::PassThrough
+                    | crate::keymap::KeyChordMatch::Pending(_)
+                    | crate::keymap::KeyChordMatch::Cancelled
+            )
+            && (contexts.contains(crate::keymap::KeymapContext::VimNormal)
+                || contexts.contains(crate::keymap::KeymapContext::VimOperator))
+        {
+            self.cancel_focused_vim_count();
+        }
         match matched {
             crate::keymap::KeyChordMatch::PassThrough => {
                 if was_pending {
@@ -244,15 +267,33 @@ impl App {
             self.cancel_pending_key_chord();
         }
         let contexts = self.key_chord_contexts(tui);
-        if self.key_chord_matcher.expire(contexts) {
+        if let Some(expired_contexts) = self.key_chord_matcher.expire(contexts) {
             self.chat_widget.set_key_chord_pending(/*pending*/ false);
             self.chat_widget.request_redraw();
+            if expired_contexts == contexts
+                && (contexts.contains(crate::keymap::KeymapContext::VimNormal)
+                    || contexts.contains(crate::keymap::KeymapContext::VimOperator))
+            {
+                self.cancel_focused_vim_count();
+            }
+        }
+    }
+
+    pub(super) fn cancel_focused_vim_count(&mut self) {
+        if self.workspace_center_owns_input()
+            && let Some(view) = &mut self.agents_overview.workspace.view
+        {
+            use crate::bottom_pane::BottomPaneView;
+            view.cancel_vim_count();
+        } else {
+            self.chat_widget.cancel_vim_count();
         }
     }
 
     pub(super) fn cancel_pending_key_chord(&mut self) {
         self.chat_widget.cancel_quick_dial_menu();
         if self.key_chord_matcher.cancel() {
+            self.cancel_focused_vim_count();
             self.chat_widget.set_key_chord_pending(/*pending*/ false);
             self.chat_widget.request_redraw();
         }
@@ -325,6 +366,9 @@ impl App {
         use crate::keymap::KeymapContext;
         use crate::keymap::KeymapContextSet;
 
+        if self.dot_overlay_has_input_view() {
+            return self.chat_widget.keymap_contexts();
+        }
         if let Some(overlay) = &self.overlay {
             let contexts = match overlay.input_transcript() {
                 Some(view) if view.is_search_editing() => {
@@ -375,6 +419,14 @@ impl App {
                 .with(KeymapContext::Chat);
             let contexts = if self.transcript_view.is_detailed() {
                 contexts.with_transcript_close()
+            } else if self.local_settings.transcript_mode.is_owned()
+                && !self.transcript_view.has_active_interaction()
+                && !contexts.contains(KeymapContext::List)
+                && !self
+                    .displayed_docked_agent()
+                    .is_some_and(|(_, agent)| self.threads.agent_navigation.is_parent_owned(agent))
+            {
+                contexts.with_chat_scroll()
             } else {
                 contexts
             };
@@ -516,9 +568,10 @@ impl App {
             self.chat_widget.set_raw_output_mode(enabled);
         }
         if tui.is_owned_screen() {
-            self.transcript_view.set_presentation(
-                self.transcript_view.is_detailed(),
-                self.chat_widget.history_render_mode(),
+            let thread_view = self.thread_views.current_mut();
+            thread_view.transcript_view.set_presentation(
+                thread_view.transcript_view.is_detailed(),
+                thread_view.chat_widget.history_render_mode(),
             );
             tui.frame_requester().schedule_frame();
             return;
@@ -622,10 +675,19 @@ impl App {
                 && (modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT)
                 && let Some(thread_id) = self.current_displayed_thread_id()
             {
-                if self.chat_widget.is_archived_view()
-                    && let Err(error) = app_server.thread_unarchive(thread_id).await
-                    && !crate::app_server_session::is_active_writer_error(&error)
-                {
+                if !self.chat_widget.is_archived_view() {
+                    archived_thread::resume_displayed_thread(self, tui, app_server, thread_id)
+                        .await;
+                    return;
+                }
+                if let Err(error) = app_server.thread_unarchive(thread_id).await {
+                    if app_server.thread_params_mode() != crate::ThreadParamsMode::Cloud
+                        && crate::app_server_session::is_active_writer_error(&error)
+                    {
+                        archived_thread::resume_displayed_thread(self, tui, app_server, thread_id)
+                            .await;
+                        return;
+                    }
                     // Another client may have restored it before its notification arrived.
                     let already_unarchived = error.chain().any(|cause| {
                         cause.to_string().contains(&format!(
@@ -637,11 +699,11 @@ impl App {
                         .is_ok();
                     if !already_unarchived {
                         self.chat_widget
-                            .add_error_message(format!("Failed to unarchive thread: {error}"));
+                            .add_error_message(format!("Failed to unarchive thread: {error:#}"));
                         return;
                     }
                 }
-                archived_thread::resume_displayed_thread(self, tui, app_server, thread_id).await;
+                archived_thread::resume_after_unarchive(self, tui, app_server, thread_id).await;
                 return;
             }
         }
@@ -903,7 +965,7 @@ impl App {
     ) -> bool {
         if self.keymap.app.open_warnings.is_pressed(key_event) {
             self.verify_managed_daemon().await;
-            self.chat_widget.open_warnings(&self.transcript_cells);
+            self.open_warnings();
             return true;
         }
         if self.is_side_toggle(key_event) {

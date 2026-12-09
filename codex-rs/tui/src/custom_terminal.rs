@@ -274,6 +274,11 @@ where
         terminal
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_screen_size_for_test(&mut self, size: Size) {
+        self.screen_size_override = Some(size);
+    }
+
     /// Get a Frame object which provides a consistent view into the terminal state for rendering.
     pub fn get_frame(&mut self) -> Frame<'_> {
         Frame {
@@ -1129,6 +1134,7 @@ mod tests {
         terminal.set_viewport_area(size.into());
         let raster = Arc::new(TranscriptImage {
             protocol: ImageProtocol::Kitty,
+            survives_history_insertion: ImageProtocol::Kitty.survives_history_insertion(),
             columns: 2,
             rows: 2,
             pixels: image::RgbaImage::from_pixel(16, 32, image::Rgba([10, 110, 200, 255])),

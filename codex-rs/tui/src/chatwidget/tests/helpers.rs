@@ -409,7 +409,7 @@ pub(crate) async fn make_chatwidget_manual_with_sender() -> (
     tokio::sync::mpsc::UnboundedReceiver<Op>,
 ) {
     let (widget, rx, op_rx) = boxed_future!(make_chatwidget_manual(/*model_override*/ None)).await;
-    let app_event_tx = AppEventSender::new(widget.app_event_tx.app_event_tx.clone());
+    let app_event_tx = AppEventSender::new(widget.app_event_tx.channel());
     (widget, app_event_tx, rx, op_rx)
 }
 
@@ -1027,7 +1027,7 @@ pub(super) fn begin_exec_with_source(
     item
 }
 
-pub(super) fn begin_unified_exec_startup(
+pub(crate) fn begin_unified_exec_startup(
     chat: &mut ChatWidget,
     call_id: &str,
     process_id: &str,
@@ -1123,6 +1123,7 @@ pub(super) fn pending_steer(text: &str) -> PendingSteer {
     PendingSteer {
         client_id: "test-submission".to_string(),
         admitted_turn_id: None,
+        retry_on_interrupt: false,
         optimistically_rendered: false,
         user_message: UserMessage::from(text),
         history_record: UserMessageHistoryRecord::UserMessageText,
@@ -1174,6 +1175,7 @@ pub(super) fn app_server_turn(
 ) -> AppServerTurn {
     AppServerTurn {
         id: turn_id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         items_view: codex_app_server_protocol::TurnItemsView::Full,
         items: Vec::new(),
@@ -1239,7 +1241,7 @@ pub(super) fn handle_budget_limited_turn(chat: &mut ChatWidget, turn_id: &str) {
     handle_turn_interrupted(chat, turn_id);
 }
 
-pub(super) fn begin_exec(
+pub(crate) fn begin_exec(
     chat: &mut ChatWidget,
     call_id: &str,
     raw_cmd: &str,

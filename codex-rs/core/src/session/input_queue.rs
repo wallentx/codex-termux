@@ -421,6 +421,17 @@ impl InputQueue {
         })
     }
 
+    pub(crate) async fn has_pending_user_input(
+        &self,
+        active_turn: &Mutex<Option<ActiveTurn>>,
+        sub_id: &str,
+    ) -> bool {
+        let Some(state) = self.turn_state_for_sub_id(active_turn, sub_id).await else {
+            return false;
+        };
+        state.lock().await.pending_input.has_user_input()
+    }
+
     /// Signal once a user message is queued for this sampling request.
     pub(crate) async fn watch_user_input(
         &self,
@@ -449,6 +460,7 @@ impl InputQueue {
         // Pending mail can own extension attachments whose destructors need the lock released.
         let pending_input = {
             let mut turn_state = active_turn.turn_state.lock().await;
+            active_turn.prompts.clear();
             turn_state.clear_pending_waiters();
             std::mem::take(&mut turn_state.pending_input)
         };

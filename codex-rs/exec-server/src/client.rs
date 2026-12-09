@@ -145,7 +145,9 @@ use crate::protocol::WireFsWriteFileParams;
 use crate::protocol::WriteParams;
 use crate::protocol::WriteResponse;
 use crate::rpc::RpcCallError;
+use crate::rpc::RpcCallTimeout;
 use crate::rpc::RpcClient;
+use crate::rpc::SESSION_ALREADY_ATTACHED_ERROR_CODE;
 use crate::rpc_server_requests::MAX_IN_FLIGHT_SERVER_CALLS;
 use codex_http_client::HttpClientFactory;
 
@@ -175,6 +177,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const ENVIRONMENT_INFO_TIMEOUT: Duration = Duration::from_secs(30);
 const ENVIRONMENT_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+// The executor may be handling other stops on the same connection.
+const STOP_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_EVENT_CHANNEL_CAPACITY: usize = 256;
 const PROCESS_EVENT_RETAINED_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_PROCESS_EVENTS: usize = 256;
@@ -398,6 +402,7 @@ impl Drop for PendingProcessStartSession {
 }
 
 type ConnectionResult = Result<ExecServerClient, Arc<ExecServerError>>;
+const ENVIRONMENT_CONNECTION_RETIRED: &str = "exec-server environment connection was retired";
 pub(super) type ConnectionObserver =
     Arc<dyn Fn(Duration, crate::ConnectionAttemptOutcome) + Send + Sync>;
 
@@ -412,6 +417,8 @@ pub(crate) struct LazyRemoteExecServerClient {
     current_client: Arc<StdMutex<Option<ExecServerClient>>>,
     reconnect: Arc<StdMutex<Option<Arc<ConnectionAttempt>>>>,
     refresh_lock: Arc<Mutex<()>>,
+    retired: CancellationToken,
+    retirement: Arc<OnceCell<watch::Receiver<bool>>>,
     pub(super) connection_observer: Arc<OnceLock<ConnectionObserver>>,
     environment_connection_state_tx: watch::Sender<EnvironmentConnectionState>,
 }
@@ -429,6 +436,8 @@ impl LazyRemoteExecServerClient {
             current_client: Arc::new(StdMutex::new(None)),
             reconnect: Arc::new(StdMutex::new(None)),
             refresh_lock: Arc::new(Mutex::new(())),
+            retired: CancellationToken::new(),
+            retirement: Arc::new(OnceCell::new()),
             connection_observer: Default::default(),
             environment_connection_state_tx: watch::channel(
                 EnvironmentConnectionState::Disconnected,
@@ -463,10 +472,15 @@ impl LazyRemoteExecServerClient {
 
     pub(crate) fn startup_finished(&self) -> bool {
         // Explicit refresh can install the first client without polling startup.
-        self.cached_client().is_some() || self.startup.result.get().is_some()
+        self.retired.is_cancelled()
+            || self.cached_client().is_some()
+            || self.startup.result.get().is_some()
     }
 
     pub(crate) fn readiness_result(&self) -> Option<Result<(), ExecServerError>> {
+        if let Err(error) = self.ensure_not_retired() {
+            return Some(Err(error));
+        }
         if let Some(client) = self.cached_client() {
             return client.readiness_result();
         }
@@ -489,7 +503,7 @@ impl LazyRemoteExecServerClient {
             Ok(client) => client,
             Err(error) => {
                 // Without a completed startup attempt, there is no exec-server connection to probe.
-                if self.cached_client().is_none() && self.startup.result.get().is_none() {
+                if !self.startup_finished() {
                     return crate::EnvironmentObservedStatus::Pending;
                 }
                 // A known connection failure is reported without retrying it as part of status.
@@ -519,6 +533,7 @@ impl LazyRemoteExecServerClient {
     }
 
     pub(crate) async fn get(&self) -> Result<ExecServerClient, ExecServerError> {
+        self.ensure_not_retired()?;
         if matches!(self.recovery_policy, RecoveryPolicy::FailFast) {
             let client = match self.cached_client() {
                 Some(client) => client,
@@ -556,6 +571,7 @@ impl LazyRemoteExecServerClient {
     }
 
     async fn initial_client(&self) -> Result<ExecServerClient, ExecServerError> {
+        self.ensure_not_retired()?;
         let result = if self.can_reconnect()
             && (self.startup.cancelled.is_cancelled()
                 || self.startup.result.get().is_some_and(|result| {
@@ -572,6 +588,7 @@ impl LazyRemoteExecServerClient {
                 .clone()
                 .map_err(ExecServerError::ConnectionAttempt)
         };
+        self.ensure_not_retired()?;
         // Ready may arrive before an older attempt publishes its provisioning failure.
         if let Err(ExecServerError::ConnectionAttempt(error)) = &result
             && matches!(error.as_ref(), ExecServerError::ProvisioningFailed(_))
@@ -593,6 +610,7 @@ impl LazyRemoteExecServerClient {
                 .reconnect
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.ensure_not_retired()?;
             if let Some(client) = self.connected_client() {
                 return Ok(client);
             }
@@ -615,6 +633,7 @@ impl LazyRemoteExecServerClient {
         {
             *reconnect = None;
         }
+        self.ensure_not_retired()?;
         result.clone().map_err(ExecServerError::ConnectionAttempt)
     }
 
@@ -644,6 +663,15 @@ impl LazyRemoteExecServerClient {
                     | ExecServerTransportParams::NoiseRendezvous { .. }
             )
         )
+    }
+
+    fn ensure_not_retired(&self) -> Result<(), ExecServerError> {
+        if self.retired.is_cancelled() {
+            return Err(ExecServerError::Disconnected(
+                ENVIRONMENT_CONNECTION_RETIRED.to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -794,6 +822,7 @@ impl ExecServerClient {
         rpc_client: &RpcClient,
         options: ExecServerClientConnectOptions,
         noise_context: Option<NoiseInitializeContext>,
+        mut registry_retry_attempt: Option<&mut u32>,
     ) -> Result<InitializeResponse, ExecServerError> {
         let ExecServerClientConnectOptions {
             client_name,
@@ -804,6 +833,7 @@ impl ExecServerClient {
             .as_ref()
             .map_or(initialize_timeout, |context| context.timeout_for_error);
 
+        let started = tokio::time::Instant::now();
         timeout(initialize_timeout, async {
             let params = InitializeParams {
                 client_name,
@@ -813,18 +843,34 @@ impl ExecServerClient {
                 // This is the one RPC whose wire method and trace operation
                 // intentionally differ: preserve the compatibility initialize
                 // parent while measuring only the actual RPC as initialize_rpc.
-                let initialize_rpc_span = tracing::info_span!(
-                    parent: &noise_context.span,
-                    "codex.exec_server.remote.initialize_rpc",
-                    otel.kind = "client",
-                    otel.name = "codex.exec_server.remote.initialize_rpc",
-                );
-                let response = rpc_client
-                    .call_untraced(INITIALIZE_METHOD, &params)
-                    .instrument(initialize_rpc_span)
-                    .await;
-                drop(noise_context);
-                response?
+                loop {
+                    let initialize_rpc_span = tracing::info_span!(
+                        parent: &noise_context.span,
+                        "codex.exec_server.remote.initialize_rpc",
+                        otel.kind = "client",
+                        otel.name = "codex.exec_server.remote.initialize_rpc",
+                    );
+                    let response = rpc_client
+                        .call_untraced(INITIALIZE_METHOD, &params)
+                        .instrument(initialize_rpc_span)
+                        .await;
+                    // The old socket can still be detaching. Only this explicit refusal
+                    // leaves the authenticated connection free to initialize again.
+                    if let Err(RpcCallError::Server(error)) = &response
+                        && error.code == SESSION_ALREADY_ATTACHED_ERROR_CODE
+                        && let Some(attempt) = registry_retry_attempt.as_deref_mut()
+                        && let Some(id) = params.resume_session_id.as_deref()
+                        && !rpc_client.is_disconnected()
+                    {
+                        let delay = registry_recovery_retry_delay(id, *attempt);
+                        if delay < initialize_timeout.saturating_sub(started.elapsed()) {
+                            *attempt = attempt.saturating_add(1);
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                    }
+                    break response?;
+                }
             } else {
                 rpc_client.call(INITIALIZE_METHOD, &params).await?
             };
@@ -990,7 +1036,9 @@ impl ExecServerClient {
             EXEC_TERMINATE_METHOD,
             &TerminateParams {
                 process_id: process_id.clone(),
+                graceful: false,
             },
+            RpcCallTimeout::None,
         )
         .await
     }
@@ -1054,7 +1102,8 @@ impl ExecServerClient {
         &self,
         params: FsCloseParams,
     ) -> Result<FsCloseResponse, ExecServerError> {
-        self.call_for_cleanup(FS_CLOSE_METHOD, &params).await
+        self.call_for_cleanup(FS_CLOSE_METHOD, &params, RpcCallTimeout::None)
+            .await
     }
 
     pub async fn fs_write_file(
@@ -1414,7 +1463,12 @@ impl ExecServerClient {
         // fill the bounded event channel and block the initialize response.
         client.spawn_rpc_reader(&rpc_client, events_rx);
         let initialize_response = client
-            .initialize_rpc(&rpc_client, options, noise_context)
+            .initialize_rpc(
+                &rpc_client,
+                options,
+                noise_context,
+                /*registry_retry_attempt*/ None,
+            )
             .await?;
         if let Some(info) = initialize_response.environment_info {
             assert!(
@@ -1476,13 +1530,18 @@ impl ExecServerClient {
         self.map_rpc_call_result(rpc_client.call(method, params).await)
     }
 
-    async fn call_for_cleanup<P, T>(&self, method: &str, params: &P) -> Result<T, ExecServerError>
+    async fn call_for_cleanup<P, T>(
+        &self,
+        method: &str,
+        params: &P,
+        timeout: RpcCallTimeout,
+    ) -> Result<T, ExecServerError>
     where
         P: serde::Serialize,
         T: serde::de::DeserializeOwned,
     {
         let rpc_client = self.inner.rpc_client().await?;
-        self.map_rpc_call_result(rpc_client.call_for_cleanup(method, params).await)
+        self.map_rpc_call_result(rpc_client.call_for_cleanup(method, params, timeout).await)
     }
 
     fn map_rpc_call_result<T>(
@@ -1836,6 +1895,32 @@ impl Session {
 
     pub(crate) async fn terminate(&self) -> Result<(), ExecServerError> {
         self.client.terminate(&self.process_id).await?;
+        self.cancel_network_policy_decisions();
+        Ok(())
+    }
+
+    pub(crate) async fn terminate_gracefully(&self) -> Result<(), ExecServerError> {
+        self.state
+            .network_policy
+            .cancellation
+            .record(NetworkRequestCancellationReason::ProcessCancelled);
+
+        let params = TerminateParams {
+            process_id: self.process_id.clone(),
+            graceful: true,
+        };
+        // Only time out the reply. A full outbound queue must not discard both stops.
+        let stop = || {
+            self.client.call_for_cleanup::<_, TerminateResponse>(
+                EXEC_TERMINATE_METHOD,
+                &params,
+                RpcCallTimeout::After(STOP_REPLY_TIMEOUT),
+            )
+        };
+        // The first request may still be queued. A hard kill could cut its grace period short.
+        if stop().await.is_err() {
+            stop().await?;
+        }
         self.cancel_network_policy_decisions();
         Ok(())
     }

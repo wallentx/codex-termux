@@ -6,15 +6,18 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use super::plugin_test_support::configure_remote_plugin_test;
+use super::plugin_test_support::wait_for_remote_plugin_request_count;
+use super::plugin_test_support::write_chatgpt_test_auth;
+use super::plugin_test_support::write_plugin_source;
+use super::plugin_test_support::write_remote_plugin_catalog_config;
 use anyhow::Result;
 use anyhow::bail;
-use app_test_support::ChatGptAuthFixture;
 use app_test_support::DEFAULT_CLIENT_NAME;
 use app_test_support::TestAppServer;
 use app_test_support::mount_backend_analytics_events;
 use app_test_support::start_analytics_events_server;
 use app_test_support::wait_for_plugin_analytics_payload;
-use app_test_support::write_chatgpt_auth;
 use axum::Json;
 use axum::Router;
 use axum::extract::State;
@@ -41,7 +44,6 @@ use codex_app_server_protocol::PluginInstallResponse;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
-use codex_config::types::AuthCredentialsStoreMode;
 use codex_http_client::HttpClientBuilder;
 use codex_rmcp_client::McpOAuthCallbackMode;
 use codex_rmcp_client::resolve_mcp_oauth_callback_url;
@@ -120,68 +122,40 @@ async fn plugin_install_rejects_relative_marketplace_paths() -> Result<()> {
 }
 
 #[tokio::test]
-async fn plugin_install_rejects_missing_install_source() -> Result<()> {
+async fn plugin_install_requires_exactly_one_source() -> Result<()> {
     let codex_home = TempDir::new()?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
         .await?;
 
-    let request_id = mcp
-        .send_plugin_install_request(PluginInstallParams {
-            marketplace_path: None,
-            remote_marketplace_name: None,
-            install_attempt_id: None,
-            plugin_name: "sample-plugin".to_string(),
-        })
-        .await?;
+    let marketplace = AbsolutePathBuf::try_from(codex_home.path().join("marketplace.json"))?;
+    for (marketplace_path, remote_marketplace_name) in [
+        (None, None),
+        (Some(marketplace), Some("openai-curated-remote".to_string())),
+    ] {
+        let request_id = mcp
+            .send_plugin_install_request(PluginInstallParams {
+                marketplace_path,
+                remote_marketplace_name,
+                install_attempt_id: None,
+                plugin_name: "sample-plugin".to_string(),
+            })
+            .await?;
 
-    let err = timeout(
-        DEFAULT_TIMEOUT,
-        mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
-    )
-    .await??;
+        let err = timeout(
+            DEFAULT_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
+        )
+        .await??;
 
-    assert_eq!(err.error.code, -32600);
-    assert!(
-        err.error
-            .message
-            .contains("requires exactly one of marketplacePath or remoteMarketplaceName")
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn plugin_install_rejects_multiple_install_sources() -> Result<()> {
-    let codex_home = TempDir::new()?;
-    let mut mcp = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
-        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
-        .await?;
-
-    let request_id = mcp
-        .send_plugin_install_request(PluginInstallParams {
-            marketplace_path: Some(AbsolutePathBuf::try_from(
-                codex_home.path().join("marketplace.json"),
-            )?),
-            remote_marketplace_name: Some("openai-curated-remote".to_string()),
-            install_attempt_id: None,
-            plugin_name: "sample-plugin".to_string(),
-        })
-        .await?;
-
-    let err = timeout(
-        DEFAULT_TIMEOUT,
-        mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
-    )
-    .await??;
-
-    assert_eq!(err.error.code, -32600);
-    assert!(
-        err.error
-            .message
-            .contains("requires exactly one of marketplacePath or remoteMarketplaceName")
-    );
+        assert_eq!(err.error.code, -32600);
+        assert!(
+            err.error
+                .message
+                .contains("requires exactly one of marketplacePath or remoteMarketplaceName")
+        );
+    }
     Ok(())
 }
 
@@ -285,6 +259,7 @@ async fn plugin_install_writes_remote_plugin_to_cloud_and_cache() -> Result<()> 
         "POST",
         &format!("/ps/plugins/{REMOTE_PLUGIN_ID}/install"),
         /*expected_count*/ 1,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     assert_eq!(
@@ -296,6 +271,7 @@ async fn plugin_install_writes_remote_plugin_to_cloud_and_cache() -> Result<()> 
         "GET",
         "/bundles/linear.tar.gz",
         /*expected_count*/ 1,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     assert!(installed_path.join(".codex-plugin/plugin.json").is_file());
@@ -393,6 +369,7 @@ async fn plugin_install_uses_remote_apps_needing_auth_response() -> Result<()> {
         "POST",
         "/backend-api/ps/apps/batch",
         /*expected_count*/ 1,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     wait_for_remote_plugin_request_count(
@@ -400,23 +377,25 @@ async fn plugin_install_uses_remote_apps_needing_auth_response() -> Result<()> {
         "GET",
         "/backend-api/connectors/directory/list",
         /*expected_count*/ 0,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     Ok(())
 }
 
+#[test_case("1.2.3", None, "backend did not return a download URL"; "missing bundle URL")]
+#[test_case("1.2.3", Some("http://127.0.0.1:1/bundles/linear.tar.gz"), "unsupported download URL scheme"; "plain HTTP")]
+#[test_case("../1.2.3", Some("https://127.0.0.1:1/bundles/linear.tar.gz"), "invalid release version"; "invalid version")]
 #[tokio::test]
-async fn plugin_install_rejects_missing_remote_bundle_url() -> Result<()> {
+async fn plugin_install_rejects_invalid_remote_release(
+    version: &str,
+    bundle_url: Option<&str>,
+    expected_error: &str,
+) -> Result<()> {
     let codex_home = TempDir::new()?;
     let server = MockServer::start().await;
     configure_remote_plugin_test(codex_home.path(), &server)?;
-    mount_remote_plugin_detail(
-        &server,
-        REMOTE_PLUGIN_ID,
-        "1.2.3",
-        /*bundle_download_url*/ None,
-    )
-    .await;
+    mount_remote_plugin_detail(&server, REMOTE_PLUGIN_ID, version, bundle_url).await;
     mount_empty_remote_installed_plugins(&server).await;
 
     let mut mcp = TestAppServer::builder()
@@ -433,102 +412,16 @@ async fn plugin_install_rejects_missing_remote_bundle_url() -> Result<()> {
 
     assert_eq!(err.error.code, -32603);
     assert!(
-        err.error
-            .message
-            .contains("backend did not return a download URL")
+        err.error.message.contains(expected_error),
+        "{}",
+        err.error.message
     );
     wait_for_remote_plugin_request_count(
         &server,
         "POST",
         &format!("/ps/plugins/{REMOTE_PLUGIN_ID}/install"),
         /*expected_count*/ 0,
-    )
-    .await?;
-    assert!(
-        !codex_home
-            .path()
-            .join("plugins/cache/openai-curated-remote/linear")
-            .exists()
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn plugin_install_rejects_plain_http_remote_bundle_url() -> Result<()> {
-    let codex_home = TempDir::new()?;
-    let server = MockServer::start().await;
-    let bundle_url = format!("{}/bundles/linear.tar.gz", server.uri());
-    configure_remote_plugin_test(codex_home.path(), &server)?;
-    mount_remote_plugin_detail(&server, REMOTE_PLUGIN_ID, "1.2.3", Some(&bundle_url)).await;
-    mount_empty_remote_installed_plugins(&server).await;
-
-    let mut mcp = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
-        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
-        .await?;
-
-    let request_id = send_remote_plugin_install_request(&mut mcp, REMOTE_PLUGIN_ID).await?;
-    let err = timeout(
         DEFAULT_TIMEOUT,
-        mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
-    )
-    .await??;
-
-    assert_eq!(err.error.code, -32603);
-    assert!(
-        err.error
-            .message
-            .contains("unsupported download URL scheme")
-    );
-    wait_for_remote_plugin_request_count(
-        &server,
-        "POST",
-        &format!("/ps/plugins/{REMOTE_PLUGIN_ID}/install"),
-        /*expected_count*/ 0,
-    )
-    .await?;
-    assert!(
-        !codex_home
-            .path()
-            .join("plugins/cache/openai-curated-remote/linear")
-            .exists()
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn plugin_install_rejects_invalid_remote_release_version() -> Result<()> {
-    let codex_home = TempDir::new()?;
-    let server = MockServer::start().await;
-    configure_remote_plugin_test(codex_home.path(), &server)?;
-    mount_remote_plugin_detail(
-        &server,
-        REMOTE_PLUGIN_ID,
-        "../1.2.3",
-        Some("https://127.0.0.1:1/bundles/linear.tar.gz"),
-    )
-    .await;
-    mount_empty_remote_installed_plugins(&server).await;
-
-    let mut mcp = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
-        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
-        .await?;
-
-    let request_id = send_remote_plugin_install_request(&mut mcp, REMOTE_PLUGIN_ID).await?;
-    let err = timeout(
-        DEFAULT_TIMEOUT,
-        mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
-    )
-    .await??;
-
-    assert_eq!(err.error.code, -32603);
-    assert!(err.error.message.contains("invalid release version"));
-    wait_for_remote_plugin_request_count(
-        &server,
-        "POST",
-        &format!("/ps/plugins/{REMOTE_PLUGIN_ID}/install"),
-        /*expected_count*/ 0,
     )
     .await?;
     assert!(
@@ -655,6 +548,7 @@ async fn plugin_install_tracks_analytics_when_remote_install_is_rate_limited() -
         "GET",
         "/bundles/linear.tar.gz",
         /*expected_count*/ 1,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     wait_for_remote_plugin_request_count(
@@ -662,6 +556,7 @@ async fn plugin_install_tracks_analytics_when_remote_install_is_rate_limited() -
         "POST",
         &format!("/ps/plugins/{REMOTE_PLUGIN_ID}/install"),
         /*expected_count*/ 1,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     let payload = wait_for_plugin_analytics_payload(&server, "codex_plugin_install_failed").await?;
@@ -724,6 +619,7 @@ async fn plugin_install_rejects_remote_plugin_disabled_by_admin_before_download(
         "GET",
         "/bundles/linear.tar.gz",
         /*expected_count*/ 0,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     wait_for_remote_plugin_request_count(
@@ -731,6 +627,7 @@ async fn plugin_install_rejects_remote_plugin_disabled_by_admin_before_download(
         "POST",
         &format!("/ps/plugins/{REMOTE_PLUGIN_ID}/install"),
         /*expected_count*/ 0,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     assert!(
@@ -786,6 +683,7 @@ async fn plugin_install_rejects_remote_plugin_not_available() -> Result<()> {
         "POST",
         &format!("/ps/plugins/{REMOTE_PLUGIN_ID}/install"),
         /*expected_count*/ 0,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     let payload = wait_for_plugin_analytics_payload(&server, "codex_plugin_install_failed").await?;
@@ -840,14 +738,7 @@ async fn plugin_install_tracks_analytics_when_marketplace_file_cannot_be_read() 
     let analytics_server = start_analytics_events_server().await?;
     let codex_home = TempDir::new()?;
     write_analytics_config(codex_home.path(), &analytics_server.uri())?;
-    write_chatgpt_auth(
-        codex_home.path(),
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )?;
+    write_chatgpt_test_auth(codex_home.path())?;
     let marketplace_path = codex_home.path().join("marketplace-dir");
     std::fs::create_dir_all(&marketplace_path)?;
 
@@ -993,14 +884,7 @@ async fn plugin_install_tracks_analytics_event() -> Result<()> {
     let analytics_server = start_analytics_events_server().await?;
     let codex_home = TempDir::new()?;
     write_analytics_config(codex_home.path(), &analytics_server.uri())?;
-    write_chatgpt_auth(
-        codex_home.path(),
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )?;
+    write_chatgpt_test_auth(codex_home.path())?;
 
     let repo_root = TempDir::new()?;
     write_plugin_marketplace(
@@ -1060,14 +944,7 @@ async fn plugin_install_failure_tracks_analytics_event() -> Result<()> {
     let analytics_server = start_analytics_events_server().await?;
     let codex_home = TempDir::new()?;
     write_analytics_config(codex_home.path(), &analytics_server.uri())?;
-    write_chatgpt_auth(
-        codex_home.path(),
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )?;
+    write_chatgpt_test_auth(codex_home.path())?;
 
     let repo_root = TempDir::new()?;
     write_plugin_marketplace(
@@ -1231,6 +1108,7 @@ async fn plugin_install_preserves_status_when_remote_bundle_error_body_is_too_la
         "GET",
         "/bundles/linear.tar.gz",
         /*expected_count*/ 1,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     wait_for_remote_plugin_request_count(
@@ -1238,6 +1116,7 @@ async fn plugin_install_preserves_status_when_remote_bundle_error_body_is_too_la
         "POST",
         &format!("/ps/plugins/{REMOTE_PLUGIN_ID}/install"),
         /*expected_count*/ 0,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     let payload = wait_for_plugin_analytics_payload(&server, "codex_plugin_install_failed").await?;
@@ -1304,14 +1183,7 @@ async fn plugin_install_returns_apps_needing_auth() -> Result<()> {
 
     let codex_home = TempDir::new()?;
     write_connectors_config(codex_home.path(), &server_url)?;
-    write_chatgpt_auth(
-        codex_home.path(),
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )?;
+    write_chatgpt_test_auth(codex_home.path())?;
 
     let repo_root = TempDir::new()?;
     write_plugin_marketplace(
@@ -1401,14 +1273,7 @@ async fn plugin_install_skips_mcp_oauth_for_chatgpt_dual_surface_plugin() -> Res
 
     let codex_home = TempDir::new()?;
     write_connectors_config(codex_home.path(), &apps_server_url)?;
-    write_chatgpt_auth(
-        codex_home.path(),
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )?;
+    write_chatgpt_test_auth(codex_home.path())?;
 
     let repo_root = TempDir::new()?;
     write_plugin_marketplace(
@@ -1448,20 +1313,25 @@ async fn plugin_install_skips_mcp_oauth_for_chatgpt_dual_surface_plugin() -> Res
     Ok(())
 }
 
+#[test_case(false; "plugin requirements")]
+#[test_case(true; "disabled oauth store")]
 #[tokio::test]
-async fn plugin_install_skips_mcp_oauth_disabled_by_plugin_requirements() -> Result<()> {
+async fn plugin_install_skips_mcp_oauth_discovery(storage_disabled: bool) -> Result<()> {
     let oauth_server = MockServer::start().await;
     let codex_home = TempDir::new()?;
-    std::fs::write(
-        codex_home.path().join("config.toml"),
-        "[features]\nplugins = true\n",
-    )?;
-    std::fs::write(
-        codex_home.path().join("requirements.toml"),
-        r#"[plugins."sample-plugin@debug".mcp_servers.allowed.identity]
+    let mut config = String::new();
+    if storage_disabled {
+        config.push_str("mcp_oauth_credentials_store = 'disabled'\n");
+    } else {
+        std::fs::write(
+            codex_home.path().join("requirements.toml"),
+            r#"[plugins."sample-plugin@debug".mcp_servers.allowed.identity]
 url = "https://example.com/allowed-mcp"
 "#,
-    )?;
+        )?;
+    }
+    config.push_str("[features]\nplugins = true\n");
+    std::fs::write(codex_home.path().join("config.toml"), config)?;
 
     let repo_root = TempDir::new()?;
     write_plugin_marketplace(
@@ -1493,6 +1363,20 @@ url = "https://example.com/allowed-mcp"
     let _: PluginInstallResponse =
         timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
 
+    if storage_disabled {
+        let id = mcp
+            .send_raw_request("mcpServer/oauth/login", Some(json!({"name":"sample-mcp"})))
+            .await?;
+        let error = timeout(
+            DEFAULT_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(id)),
+        )
+        .await??;
+        assert_eq!(
+            error.error.message,
+            "local MCP OAuth credential storage is disabled by `mcp_oauth_credentials_store`"
+        );
+    }
     assert!(
         oauth_server
             .received_requests()
@@ -1667,14 +1551,7 @@ async fn plugin_install_starts_mcp_oauth_with_formerly_disallowed_plugin_app() -
 
     let codex_home = TempDir::new()?;
     write_connectors_config(codex_home.path(), &apps_server_url)?;
-    write_chatgpt_auth(
-        codex_home.path(),
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )?;
+    write_chatgpt_test_auth(codex_home.path())?;
 
     let repo_root = TempDir::new()?;
     write_plugin_marketplace(
@@ -1842,6 +1719,7 @@ async fn plugin_install_starts_mcp_oauth_through_configured_http_proxy() -> Resu
         "POST",
         "/oauth/register",
         /*expected_count*/ 1,
+        DEFAULT_TIMEOUT,
     )
     .await?;
 
@@ -2215,6 +2093,7 @@ async fn plugin_install_remote_auth_setup_respects_activation_policy(
         "POST",
         &format!("/ps/plugins/{REMOTE_PLUGIN_ID}/install"),
         /*expected_count*/ 1,
+        DEFAULT_TIMEOUT,
     )
     .await?;
     assert!(
@@ -2424,14 +2303,7 @@ async fn plugin_install_includes_formerly_disallowed_apps_needing_auth() -> Resu
 
     let codex_home = TempDir::new()?;
     write_connectors_config(codex_home.path(), &server_url)?;
-    write_chatgpt_auth(
-        codex_home.path(),
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )?;
+    write_chatgpt_test_auth(codex_home.path())?;
 
     let repo_root = TempDir::new()?;
     write_plugin_marketplace(
@@ -2917,35 +2789,6 @@ async fn oauth_discovery_request_count(server: &MockServer) -> usize {
         .count()
 }
 
-fn write_remote_plugin_catalog_config(
-    codex_home: &std::path::Path,
-    base_url: &str,
-) -> std::io::Result<()> {
-    std::fs::write(
-        codex_home.join("config.toml"),
-        format!(
-            r#"
-chatgpt_base_url = "{base_url}"
-
-[features]
-plugins = true
-"#
-        ),
-    )
-}
-
-fn configure_remote_plugin_test(codex_home: &std::path::Path, server: &MockServer) -> Result<()> {
-    write_remote_plugin_catalog_config(codex_home, &format!("{}/backend-api/", server.uri()))?;
-    write_chatgpt_auth(
-        codex_home,
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )
-}
-
 fn configure_remote_plugin_with_apps_test(
     codex_home: &std::path::Path,
     server: &MockServer,
@@ -2963,14 +2806,7 @@ connectors = true
             server.uri()
         ),
     )?;
-    write_chatgpt_auth(
-        codex_home,
-        ChatGptAuthFixture::new("chatgpt-token")
-            .account_id("account-123")
-            .chatgpt_user_id("user-123")
-            .chatgpt_account_id("account-123"),
-        AuthCredentialsStoreMode::File,
-    )
+    write_chatgpt_test_auth(codex_home)
 }
 
 async fn mount_remote_plugin_bundle(
@@ -3266,38 +3102,6 @@ async fn wait_for_remote_plugin_install_request_body(
     .await?
 }
 
-async fn wait_for_remote_plugin_request_count(
-    server: &MockServer,
-    method_name: &str,
-    path_suffix: &str,
-    expected_count: usize,
-) -> Result<()> {
-    timeout(DEFAULT_TIMEOUT, async {
-        loop {
-            let Some(requests) = server.received_requests().await else {
-                bail!("wiremock did not record requests");
-            };
-            let request_count = requests
-                .iter()
-                .filter(|request| {
-                    request.method == method_name && request.url.path().ends_with(path_suffix)
-                })
-                .count();
-            if request_count == expected_count {
-                return Ok::<(), anyhow::Error>(());
-            }
-            if request_count > expected_count {
-                bail!(
-                    "expected exactly {expected_count} {method_name} {path_suffix} requests, got {request_count}"
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
-    Ok(())
-}
-
 fn write_plugin_marketplace(
     repo_root: &std::path::Path,
     marketplace_name: &str,
@@ -3343,29 +3147,6 @@ fn write_plugin_marketplace(
 }}"#
         ),
     )
-}
-
-fn write_plugin_source(
-    repo_root: &std::path::Path,
-    plugin_name: &str,
-    app_ids: &[&str],
-) -> Result<()> {
-    let plugin_root = repo_root.join(plugin_name);
-    std::fs::create_dir_all(plugin_root.join(".codex-plugin"))?;
-    std::fs::write(
-        plugin_root.join(".codex-plugin/plugin.json"),
-        format!(r#"{{"name":"{plugin_name}"}}"#),
-    )?;
-
-    let apps = app_ids
-        .iter()
-        .map(|app_id| ((*app_id).to_string(), json!({ "id": app_id })))
-        .collect::<serde_json::Map<_, _>>();
-    std::fs::write(
-        plugin_root.join(".app.json"),
-        serde_json::to_vec_pretty(&json!({ "apps": apps }))?,
-    )?;
-    Ok(())
 }
 
 fn write_plugin_mcp_config(

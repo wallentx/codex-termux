@@ -205,9 +205,16 @@ async fn load_config_uses_auto_review_guardian_policy_config(
 #[test_case::test_case("sync")]
 #[test_case::test_case("async")]
 #[tokio::test]
-async fn elastic_budget_is_opt_in_and_validated(target: &str) {
+async fn explicit_elastic_budget_validates_sections_when_enabled(target: &str) {
+    const TOOL_ENTRY_TOKENS: usize = 9_000;
+    let reduced_total = format!(
+        r#"[features.guardianv2.sync_elastic_sections.transcript_tools]
+min_total_section_tokens = {TOOL_ENTRY_TOKENS}
+max_section_entry_tokens = {TOOL_ENTRY_TOKENS}
+"#
+    );
     let excessive_minimum = codex_guardian_context::DEFAULT_MAX_INPUT_TOKENS + 1;
-    let minimum_mismatch = format!(
+    let minimum_above_budget = format!(
         r#"[features.guardianv2.sync_elastic_sections.root_conversation_messages]
 min_total_section_tokens = {excessive_minimum}
 max_section_entry_tokens = 1
@@ -219,21 +226,28 @@ max_section_entry_tokens = 1
 max_total_section_tokens = 0
 "#;
     let home = TempDir::new().unwrap();
-    for sections in [
-        r#"[features.guardianv2.sync_elastic_sections.transcript_tools]
+    for (sections, invalid_when_enabled) in [
+        (reduced_total.as_str(), false),
+        (
+            r#"[features.guardianv2.sync_elastic_sections.transcript_tools]
 min_total_section_tokens = 1
 max_section_entry_tokens = 0
 "#,
-        "",
-        maximum_below_minimum,
-        minimum_mismatch.as_str(),
-        r#"[features.guardianv2.sync_elastic_sections.root_messages]
+            true,
+        ),
+        ("", true),
+        (maximum_below_minimum, true),
+        (minimum_above_budget.as_str(), true),
+        (
+            r#"[features.guardianv2.sync_elastic_sections.root_messages]
 min_total_section_tokens = 1
 max_section_entry_tokens = 1
 [features.guardianv2.sync_elastic_sections.root_conversation_messages]
 min_total_section_tokens = 1
 max_section_entry_tokens = 1
 "#,
+            true,
+        ),
     ] {
         let sections = sections.replace("sync_", &format!("{target}_"));
         for enabled in [false, true] {
@@ -242,7 +256,7 @@ max_section_entry_tokens = 1
             );
             let cfg = toml::from_str(&toml).unwrap();
             let result = load_base_config_in_cwd(home.abs(), home.path(), cfg).await;
-            assert_eq!(result.is_err(), enabled);
+            assert_eq!(result.is_err(), enabled && invalid_when_enabled);
         }
     }
 }
@@ -291,8 +305,20 @@ async fn transcript_audio_elastic_budget_loads_for_both_reviewers() {
 }
 
 #[tokio::test]
+async fn only_sync_uses_elastic_budgeting_by_default() {
+    let config = super::test_config().await;
+    config
+        .guardian_sync_elastic_budget
+        .unwrap()
+        .validate()
+        .unwrap();
+    assert_eq!(config.guardian_async_elastic_budget, None);
+}
+
+#[tokio::test]
 async fn async_elastic_opt_in_preserves_fixed_capture() {
     let mut config = super::test_config().await;
+    config.guardian_sync_elastic_budget = None;
     config.guardian_async_elastic_budget =
         Some(core_test_support::guardian::elastic_budget_config());
     assert_eq!(
@@ -978,7 +1004,7 @@ fn retired_feature_requirements_do_not_pin_configured_values(
                 name: "enterprise".to_string(),
             },
         );
-        validate_feature_requirements_for_config_toml(&cfg, Some(&requirement))?;
+        validate_feature_requirements_for_config_toml(&cfg, &cfg, Some(&requirement))?;
 
         let configured_features = Features::from_sources(
             FeatureConfigSource {

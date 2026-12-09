@@ -95,24 +95,6 @@ pub fn reviewer_headers(config: &crate::config::Config) -> crate::CodexResponses
     }
 }
 
-/// Shared by the root and its actors solely to count skipped reviews after intake fails.
-/// Reviewer cancellation and board cleanup do not depend on this flag.
-#[derive(Default)]
-pub struct ShadowIntake {
-    stopped: std::sync::atomic::AtomicBool,
-}
-
-impl ShadowIntake {
-    pub fn is_stopped(&self) -> bool {
-        self.stopped.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn set_stopped(&self, stopped: bool) {
-        self.stopped
-            .store(stopped, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// Kept out of the authoritative reviewer slot so routing and prewarming stay unchanged.
 pub struct ShadowReviewer {
     pub reviewer: std::sync::Arc<dyn AttachedReviewer>,
@@ -162,7 +144,9 @@ pub trait AttachedReviewer: Send + Sync {
 /// Dropping an interrupted reservation discards its partially admitted conversation.
 pub trait PreparedAssessment: Send + Sync {
     fn runtime(&self) -> &GuardianReviewSession;
-    /// Whether this reservation opened a reviewer or continued a retained one.
+    /// How the reviewer was acquired for this request.
     fn session_kind(&self) -> codex_analytics::GuardianReviewSessionKind;
+    /// A fork can start either cold or with a prior completed review.
+    fn has_prior_review_context(&self) -> bool;
     fn finish(self: Box<Self>, disposition: codex_guardian_reviewer::SessionDisposition);
 }

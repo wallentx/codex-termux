@@ -7,6 +7,7 @@ use codex_extension_api::ExtensionEventSink;
 use codex_extension_api::ExtensionWarning;
 use codex_extension_api::WorldStateContributionInput;
 use codex_extension_api::WorldStateSectionContribution;
+use codex_protocol::protocol::SkillScope;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -100,6 +101,7 @@ struct CatalogRenderingContext<'a> {
     step_state: Arc<SkillsStepState>,
     metadata_budget: SkillMetadataBudget,
     render_policy: SkillCatalogRenderPolicy,
+    host_render_policy: SkillCatalogRenderPolicy,
     include_usage: bool,
     warning_emitter: CatalogWarningEmitter,
 }
@@ -135,18 +137,27 @@ impl<'a> CatalogRenderingContext<'a> {
             SkillCatalogRenderPolicy::EXTENSION_COMPATIBLE
         }
         .with_omitted_descriptions(step_state.config.omit_descriptions);
+        let host_render_policy = SkillCatalogRenderPolicy::CORE_COMPATIBLE
+            .with_omitted_descriptions(step_state.config.omit_descriptions)
+            .with_host_path_compression(
+                input
+                    .step_store
+                    .get::<crate::CompressSkillPaths>()
+                    .is_some(),
+            );
         Some(Self {
             input,
             step_state,
             metadata_budget,
             render_policy,
+            host_render_policy,
             include_usage,
             warning_emitter,
         })
     }
 
     fn render_world_state_catalogs(&self) -> [RenderedCatalogContribution; 3] {
-        let catalogs = CatalogContributions {
+        let mut catalogs = CatalogContributions {
             executor: CatalogContribution {
                 catalog: self
                     .step_state
@@ -169,6 +180,20 @@ impl<'a> CatalogRenderingContext<'a> {
                 },
             ),
         };
+        // The installed skill is explicit-only because sessions share the system
+        // directory. Change only this step's copy and respect user disables.
+        if self
+            .input
+            .step_store
+            .get::<crate::ShowSettingsSkill>()
+            .is_some()
+            && let Some(skill) = catalogs.host.catalog.entries.iter_mut().find(|skill| {
+                skill.prompt_scope() == Some(SkillScope::System)
+                    && skill.name == codex_skills::SETTINGS_SKILL_NAME
+            })
+        {
+            skill.prompt_visible = true;
+        }
         let total_limit = self.metadata_budget.limit();
         let default_cloud_limit = total_limit - total_limit / FILESYSTEM_BUDGET_DIVISOR;
         let executor_aliases = Some(
@@ -246,11 +271,7 @@ impl<'a> CatalogRenderingContext<'a> {
                         .for_authority(SkillToolAuthoritySelector::Cloud),
                 ),
             );
-            let host = PreparedSkillCatalog::new(
-                &catalogs.host.catalog,
-                SkillCatalogRenderPolicy::CORE_COMPATIBLE
-                    .with_omitted_descriptions(self.step_state.config.omit_descriptions),
-            );
+            let host = PreparedSkillCatalog::new(&catalogs.host.catalog, self.host_render_policy);
             let grants = self
                 .input
                 .step_store
@@ -324,11 +345,7 @@ impl<'a> CatalogRenderingContext<'a> {
                 self.render_policy,
                 cloud_aliases,
             ),
-            &PreparedSkillCatalog::new(
-                &catalogs.host.catalog,
-                SkillCatalogRenderPolicy::CORE_COMPATIBLE
-                    .with_omitted_descriptions(self.step_state.config.omit_descriptions),
-            ),
+            &PreparedSkillCatalog::new(&catalogs.host.catalog, self.host_render_policy),
             self.metadata_budget,
             self.include_usage,
         );
@@ -382,11 +399,7 @@ impl<'a> CatalogRenderingContext<'a> {
         let mut rendered = render_prepared_skill_catalogs(
             executor,
             &PreparedSkillCatalog::new(&SkillCatalog::default(), self.render_policy),
-            &PreparedSkillCatalog::new(
-                &catalogs.host.catalog,
-                SkillCatalogRenderPolicy::CORE_COMPATIBLE
-                    .with_omitted_descriptions(self.step_state.config.omit_descriptions),
-            ),
+            &PreparedSkillCatalog::new(&catalogs.host.catalog, self.host_render_policy),
             filesystem_budget,
             self.include_usage,
         );

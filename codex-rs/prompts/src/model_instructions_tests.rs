@@ -44,6 +44,7 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         experimental_supported_tools: vec![],
         input_modalities: vec![],
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -57,6 +58,7 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
     }
 }
 

@@ -76,7 +76,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
         ));
         app.runtime_permission_profile_override =
             Some(RuntimePermissionProfileOverride::from_config(&app.config));
-        app.active_thread_id = Some(id);
+        app.bind_thread_view(Some(id));
         app.primary_thread_id = Some(id);
         let mut thread_session = test_thread_session(id, cwd.to_path_buf());
         thread_session.approval_policy = AskForApproval::OnRequest;
@@ -87,9 +87,12 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
             .await
             .set_session(thread_session.clone(), Vec::new());
         app.chat_widget.handle_thread_session(thread_session);
-        app.chat_widget.set_collaboration_mask(
-            crate::collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
-        );
+        app.thread_views
+            .current_mut()
+            .chat_widget
+            .set_collaboration_mask(
+                crate::collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
+            );
         let cached_mode = app.chat_widget.effective_collaboration_mode().with_updates(
             Some("gpt-test".into()),
             Some(None),
@@ -363,9 +366,23 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
             paused.contains("TUI is reconnecting; tool was not sent"),
             "{paused}"
         );
+        // Leave the completion on the old receiver. The same backend ID survives reconnect.
+        let preview = app
+            .open_document_tab(
+                &session,
+                id,
+                codex_app_server_client::AppServerPath::from_app_server("plan.md"),
+                codex_utils_path_uri::PathUri::parse("file:///workspace/plan.md")?,
+                /*location*/ None,
+                crate::app::sidebar_document::DocumentOrigin::Model,
+            )
+            .expect("pending model preview");
+        app.model_preview_load = Some(preview);
         app.finish_reconnect(&mut tui, &mut session, &mut events, connected, "2.1.0")
             .await?;
         assert_eq!(session.backend_id(), backend_id);
+        assert!(app.model_preview_load.is_none());
+        assert!(!app.threads.sidebars[&Some(id)].documents[&preview].model_loading());
         assert!(
             app.threads
                 .pending_app_server_requests
@@ -495,7 +512,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                 Some("2.0.0")
             )
         );
-        assert!(old_sender.app_event_tx.is_closed());
+        assert!(old_sender.channel().is_closed());
         assert!(session.task_tools_available(id));
         assert_eq!(app.current_displayed_thread_id(), Some(id));
         assert_eq!(
@@ -603,7 +620,7 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
     app.runtime_permission_profile_override =
         Some(RuntimePermissionProfileOverride::from_config(&app.config));
     app.primary_thread_id = Some(primary);
-    app.active_thread_id = Some(displayed);
+    app.bind_thread_view(Some(displayed));
     for id in [primary, displayed] {
         let mut session = test_thread_session(id, cwd.clone());
         session.permission_profile = PermissionProfile::Disabled;
@@ -791,14 +808,15 @@ async fn reconnect_exhaustion_and_unknown_initial_thread_stay_offline() -> Resul
         .err()
         .expect("reconnect should time out");
     assert_eq!(start.elapsed().as_secs(), 120);
-    app.active_thread_id = Some(ThreadId::new());
+    app.bind_thread_view(Some(ThreadId::new()));
     app.begin_reconnect();
     app.reconnect.failed = true;
     let target = std::mem::replace(&mut app.app_server_target, AppServerTarget::Cloud);
     assert!(!app.can_retry_reconnect());
     app.app_server_target = target;
     app.reconnect.presentation = ReconnectPresentation::Overview;
-    app.chat_widget.reconnect_failed(app.can_retry_reconnect());
+    let can_retry = app.can_retry_reconnect();
+    app.chat_widget.reconnect_failed(can_retry);
     app.reconnect.presentation = ReconnectPresentation::Conversation;
     assert_snapshot!(
         "reconnect_failed",
@@ -836,7 +854,8 @@ async fn reconnect_exhaustion_and_unknown_initial_thread_stay_offline() -> Resul
         KeyEvent::new(KeyCode::Char('\u{0012}'), KeyModifiers::NONE),
     ] {
         app.reconnect.failed = true;
-        app.chat_widget.reconnect_failed(app.can_retry_reconnect());
+        let can_retry = app.can_retry_reconnect();
+        app.chat_widget.reconnect_failed(can_retry);
         app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(key))
             .await?;
         assert!(app.is_offline());
@@ -897,7 +916,7 @@ async fn reconnect_allows_slow_hydration_but_bounds_a_stalled_server() -> Result
         let elapsed = start.elapsed().as_secs();
         if delay == 15 {
             app.app_server_target = AppServerTarget::Remote { endpoint };
-            app.active_thread_id = Some(id);
+            app.bind_thread_view(Some(id));
             app.primary_thread_id = Some(id);
             let cached = test_thread_session(id, app.config.cwd.to_path_buf());
             app.ensure_thread_channel(id)
@@ -996,4 +1015,104 @@ pub(super) async fn drain_history(
             .flat_map(|cell| cell.transcript_lines(/*width*/ 80))
             .collect::<Vec<_>>(),
     ))
+}
+
+#[tokio::test]
+async fn interrupt_failure_reaches_its_original_store_while_another_backend_is_offline()
+-> Result<()> {
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let owner = server.backend_id();
+    app.backend_event_generations.insert(owner, Uuid::new_v4());
+    // The server rejects this interrupt because it has no matching thread.
+    let id = ThreadId::new();
+    app.try_submit_active_thread_op_via_app_server(&mut server, id, &AppCommand::Interrupt)
+        .await?;
+    let source = app.threads.thread_event_channels.remove(&id).unwrap().store;
+
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    app.app_event_tx = AppEventSender::new(tx);
+    app.app_server_backend_id = Some(crate::backend_id::BackendId::new());
+    app.reconnect.offline = true;
+    app.ensure_thread_channel(id);
+    app.bind_thread_view(Some(id));
+    let completion = tokio::time::timeout(
+        Duration::from_secs(/*secs*/ 5),
+        app.saved_openings.next_event(&mut events),
+    )
+    .await?
+    .unwrap();
+    assert_matches!(
+        source.lock().await.buffer.front(),
+        Some(ThreadBufferedEvent::InterruptFailure(_))
+    );
+    let Some(event @ AppEvent::ThreadInterruptFailed(_)) =
+        app.accept_backend_completion(completion)
+    else {
+        panic!("expected an interrupt failure on the surviving backend");
+    };
+    app.handle_event(&mut tui, &mut server, event).await?;
+    assert_eq!(source.lock().await.buffer.len(), 1);
+    assert!(!app.has_queued_thread_events());
+    let replacement = &app.threads.thread_event_channels[&id].store;
+    assert!(replacement.lock().await.buffer.is_empty());
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupt_failure_displays_once_when_replay_beats_live_delivery() -> Result<()> {
+    enum Delivery {
+        Disconnect,
+        Live,
+        Replay,
+    }
+    for delivery in [Delivery::Disconnect, Delivery::Live, Delivery::Replay] {
+        let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+        let owner = server.backend_id();
+        app.backend_event_generations.insert(owner, Uuid::new_v4());
+        let id = ThreadId::new();
+        app.bind_thread_view(Some(id));
+        app.try_submit_active_thread_op_via_app_server(&mut server, id, &AppCommand::Interrupt)
+            .await?;
+        let completion = tokio::time::timeout(
+            Duration::from_secs(/*secs*/ 5),
+            app.saved_openings.next_event(&mut events),
+        )
+        .await?
+        .unwrap();
+        // Runtime warnings are distinct rows. Startup warnings coalesce identical messages.
+        app.handle_thread_event_now(ThreadBufferedEvent::Notification(Box::new(
+            turn_started_notification(id, "turn"),
+        )));
+        let source = Arc::clone(&app.threads.thread_event_channels[&id].store);
+        source.lock().await.rebase_buffer_after_session_refresh();
+        let snapshot = source.lock().await.snapshot();
+        assert_eq!(snapshot.events.len(), 1);
+        if matches!(delivery, Delivery::Disconnect) {
+            app.cancel_dynamic_tools_for_backend(owner);
+            assert!(app.accept_backend_completion(completion).is_none());
+        } else {
+            let event = app.accept_backend_completion(completion).unwrap();
+            app.handle_event(&mut tui, &mut server, event).await?;
+            assert!(app.has_queued_thread_events());
+        }
+        if !matches!(delivery, Delivery::Live) {
+            app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ false);
+        }
+        app.drain_active_thread_events(&mut tui).await?;
+        let history = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
+        assert_eq!(
+            history.matches("Failed to interrupt turn:").count(),
+            1,
+            "{history}"
+        );
+        source.lock().await.rebase_buffer_after_session_refresh();
+        assert!(source.lock().await.buffer.is_empty());
+        server.shutdown().await?;
+    }
+    Ok(())
 }

@@ -23,8 +23,8 @@ use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::TurnItemsView;
+use codex_app_server_protocol::TurnsPage;
 use codex_config::ConfigLayerSource;
 use codex_protocol::ThreadId;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -33,6 +33,11 @@ use color_eyre::eyre::Result;
 
 // Bound recovery to recent messages when item paging is unavailable.
 const READ_ONLY_HISTORY_TURN_LIMIT: u32 = 100;
+
+pub(crate) struct NavigationResume {
+    pub(crate) thread: AppServerStartedThread,
+    pub(crate) replaced_stream: bool,
+}
 
 impl AppServerSession {
     /// Read a conflicting thread without taking its writer lease. This is a snapshot, not an
@@ -43,7 +48,18 @@ impl AppServerSession {
         local_settings: &crate::local_settings::LocalSettings,
         thread_id: ThreadId,
     ) -> Result<(AppServerStartedThread, Option<&'static str>)> {
-        let mut thread = self.thread_read(thread_id, /*include_turns*/ false).await?;
+        let mut thread = if let AppServerRequestHandle::Cloud(handle) = &self.request_handle
+            && let Some(result) = handle
+                .read_native_thread_for_viewing(&thread_id.to_string())
+                .await
+        {
+            let thread = result?;
+            Self::validate_thread_response(&thread, thread_id)?;
+            self.remember_read_state(thread_id, /*state*/ None);
+            thread
+        } else {
+            self.thread_read(thread_id, /*include_turns*/ false).await?
+        };
         let mut history_notice = None;
         if let Err(error) = self
             .hydrate_initial_thread_history(
@@ -56,14 +72,16 @@ impl AppServerSession {
             )
             .await
         {
-            if thread.history_mode == ThreadHistoryMode::Legacy {
+            if thread.history_mode == ThreadHistoryMode::Legacy
+                || self.thread_params_mode() == ThreadParamsMode::Cloud
+            {
                 return Err(error);
             }
             // Summary pages retain user messages and final replies without scanning
             // every tool item when the item-paging endpoint is unavailable.
             tracing::warn!("Failed to page read-only thread history; trying summary pages");
             let request_id = self.next_request_id();
-            let page: ThreadTurnsListResponse = self
+            let page: TurnsPage = self
                 .request_handle
                 .request_typed(ClientRequest::ThreadTurnsList {
                     request_id,
@@ -169,18 +187,22 @@ impl AppServerSession {
         thread_id: ThreadId,
         model_settings: ResumeModelSettings,
         permission_overrides: crate::resume_permissions::ResumePermissions,
-    ) -> Result<AppServerStartedThread> {
+    ) -> Result<NavigationResume> {
         let (ThreadParamsMode::Cloud, AppServerRequestHandle::Cloud(handle)) =
             (self.thread_params_mode(), self.request_handle())
         else {
-            return Box::pin(self.resume_thread_with_permission_overrides(
+            let thread = Box::pin(self.resume_thread_with_permission_overrides(
                 local_settings,
                 config,
                 thread_id,
                 model_settings,
                 permission_overrides,
             ))
-            .await;
+            .await?;
+            return Ok(NavigationResume {
+                thread,
+                replaced_stream: false,
+            });
         };
         let (mut response, scoped) = handle
             .prepare_thread_resume(
@@ -214,7 +236,7 @@ impl AppServerSession {
             /*cwd_convention*/ None,
         )
         .await?;
-        scoped.commit_prepared_resume().await.map_err(|err| {
+        let continuous = scoped.commit_prepared_resume().await.map_err(|err| {
             bootstrap_request_error("thread/resume failed during TUI bootstrap", err)
         })?;
         self.unread_revisions.remove(&thread_id);
@@ -223,7 +245,10 @@ impl AppServerSession {
             self.remember_task_tool_thread(thread_id);
             started.task_tools_available = true;
         }
-        Ok(started)
+        Ok(NavigationResume {
+            thread: started,
+            replaced_stream: !continuous,
+        })
     }
 
     pub(crate) async fn resume_thread_with_permission_overrides(

@@ -67,6 +67,7 @@ const TRANSCRIPT_SELECT: u64 = 1 << 30;
 const COMPOSER_EDIT_ONLY: u64 = 1 << 31;
 const CLOUD_ENVIRONMENT_SELECTION: u64 = 1 << 32;
 const COMPOSER_SUBMIT: u64 = 1 << 33;
+const CHAT_SCROLL: u64 = 1 << 34;
 
 const TRANSCRIPT_BROWSING: u64 = 1 << 14;
 
@@ -106,6 +107,14 @@ impl KeymapContextSet {
     /// Add only the detail-close action to an owned composer path.
     pub(crate) const fn with_transcript_close(self) -> Self {
         Self(self.0 | context_bit(KeymapContext::Pager) | TRANSCRIPT_CLOSE)
+    }
+
+    pub(crate) const fn with_chat_scroll(self) -> Self {
+        Self(self.0 | CHAT_SCROLL)
+    }
+
+    pub(crate) const fn allows_chat_scroll(self) -> bool {
+        self.0 & CHAT_SCROLL != 0
     }
 
     /// Native browsing keeps pager actions and the configured detail toggle active.
@@ -275,7 +284,10 @@ impl KeymapContextSet {
             };
             return self.0 & required != 0;
         }
-        if action.context == KeymapContext::Chat && action.action == "open_presets" {
+        if action.is_chat_scroll() {
+            return self.allows_chat_scroll();
+        }
+        if action.is_main_chat_only() {
             return self.contains(KeymapContext::Chat)
                 && self.contains(KeymapContext::Global)
                 && !self.contains(KeymapContext::List);
@@ -718,15 +730,14 @@ impl KeyChordMatcher {
         self.pending.take().is_some()
     }
 
-    pub(crate) fn expire(&mut self, contexts: KeymapContextSet) -> bool {
+    pub(crate) fn expire(&mut self, contexts: KeymapContextSet) -> Option<KeymapContextSet> {
         if self.pending.is_some_and(|pending| {
             pending.contexts != contexts
                 || (!pending.persistent && pending.started_at.elapsed() >= KEY_CHORD_TIMEOUT)
         }) {
-            self.pending = None;
-            return true;
+            return self.pending.take().map(|pending| pending.contexts);
         }
-        false
+        None
     }
 
     pub(crate) fn advance(
@@ -739,7 +750,7 @@ impl KeyChordMatcher {
             return KeyChordMatch::Ignored;
         }
 
-        self.expire(contexts);
+        let _ = self.expire(contexts);
 
         if self.pending.is_some() && key_event.kind != KeyEventKind::Press {
             return KeyChordMatch::Ignored;
@@ -990,6 +1001,21 @@ alt, super, or a non-character key so ordinary text input is not intercepted.",
 
 fn validate_reserved_strokes(binding: &RuntimeChordBinding) -> Result<(), String> {
     let path = binding.action.config_path();
+    if (matches!(
+        binding.action.context,
+        KeymapContext::VimNormal | KeymapContext::VimOperator | KeymapContext::VimSearch
+    ) || binding.action.context == KeymapContext::VimTextObject
+        && binding.chord.prefix.parts() == (KeyCode::Char('0'), KeyModifiers::NONE))
+        && matches!(
+            binding.chord.prefix.parts(),
+            (KeyCode::Char('0'..='9'), KeyModifiers::NONE)
+        )
+    {
+        return Err(format!(
+            "Invalid `{path}` = `{}`: plain digit prefixes 0-9 are reserved for Vim counts. Choose a different chord prefix.",
+            binding.spec
+        ));
+    }
     let strokes = [
         binding.chord.prefix.parts(),
         binding.chord.completion.parts(),

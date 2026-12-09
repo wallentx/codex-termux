@@ -13,7 +13,9 @@ pub use message_lifecycle::MessageLifecycleContributor;
 pub use message_lifecycle::MessageLifecycleInput;
 pub use session_isolation::IsolatedSessionExtensions;
 pub use session_isolation::SessionIsolation;
+pub use tool_policy::HostToolPolicy;
 pub use tool_policy::ToolPolicy;
+pub use tool_policy::ToolRestriction;
 
 pub use capabilities::ConversationHistorySnapshot;
 pub use capabilities::ExtensionEventSink;
@@ -134,6 +136,11 @@ pub use user_instructions::UserInstructionsProvider;
 pub use contributors::ToolDispatchInput;
 
 mod model_request;
+pub use codex_mcp::McpRequestEdits;
+pub use codex_mcp::McpRequestHook;
+pub use codex_mcp::McpRequestHookProvider;
+pub use codex_mcp::McpRequestLike;
+pub use codex_mcp::MetadataEdit;
 pub use model_request::GuardianAssessment;
 pub use model_request::ModelRequestContributor;
 pub use model_request::ModelRequestInput;

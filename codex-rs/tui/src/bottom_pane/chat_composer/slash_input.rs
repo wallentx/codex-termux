@@ -188,6 +188,8 @@ impl<'a> SlashInput<'a> {
                 service_tier_commands_enabled: self.command_flags.service_tier_commands_enabled,
                 daybreak_command_description: self.command_flags.daybreak_command_description,
                 goal_command_enabled: self.command_flags.goal_command_enabled,
+                pets_command_enabled: self.command_flags.pets_command_enabled,
+                dots_enabled: self.command_flags.dots_enabled,
                 voice_command_enabled: self.command_flags.voice_command_enabled,
                 worktrees_enabled: self.command_flags.worktrees_enabled,
                 windows_degraded_sandbox_active: self.command_flags.allow_elevate_sandbox,
@@ -228,6 +230,8 @@ impl ChatComposer {
             service_tier_commands_enabled: self.service_tier_commands_enabled,
             daybreak_command_description: self.popups.daybreak_command_description,
             goal_command_enabled: self.goal_command_enabled,
+            pets_command_enabled: self.pets_command_enabled,
+            dots_enabled: self.dots_enabled,
             voice_command_enabled: self.voice_command_enabled,
             worktrees_enabled: self.worktrees_enabled,
             allow_elevate_sandbox: self.windows_degraded_sandbox_active,
@@ -239,6 +243,24 @@ impl ChatComposer {
         self.update_slash_command_catalog(|composer| {
             composer.popups.daybreak_command_description = description
         });
+    }
+
+    pub(crate) fn set_pets_command_enabled(&mut self, enabled: bool) {
+        if self.pets_command_enabled == enabled {
+            return;
+        }
+        // An open command popup caches the catalog. Rebuild it without retargeting Enter.
+        let mut previous_selection = None;
+        if let ActivePopup::Command(popup) = &self.popups.active {
+            previous_selection = Some(popup.current_item());
+            self.popups.active = ActivePopup::None;
+        }
+        self.update_slash_command_catalog(|composer| composer.pets_command_enabled = enabled);
+        if let (Some(selected), ActivePopup::Command(popup)) =
+            (previous_selection, &mut self.popups.active)
+        {
+            popup.restore_selection(selected);
+        }
     }
 
     pub fn set_worktrees_enabled(&mut self, enabled: bool) {
@@ -301,11 +323,32 @@ impl ChatComposer {
                 let cursor = self.draft.textarea.cursor();
                 let filter_text = command_popup_filter_text(&first_line, cursor)
                     .unwrap_or_else(|| first_line.clone());
-                popup.on_composer_text_change(filter_text);
-                let has_visible_items = !popup.filtered_items().is_empty();
+                popup.on_composer_text_change(filter_text.clone());
+                let items = popup.filtered_items();
                 let selected_item = popup.selected_item();
                 let has_selectable_item = selected_item.is_some();
-                if let Some(selected_cmd) = selected_item {
+                if let Some(selected_cmd) =
+                    selected_item.or_else(|| popup.unselected_tab_completion(&items))
+                {
+                    if selected_cmd.requires_explicit_selection()
+                        && text.len() > filter_text.len()
+                        && (text.trim_end().len() > filter_text.len()
+                            || filter_text.strip_prefix('/') != Some(selected_cmd.command()))
+                    {
+                        // Preserve an existing draft tail and its separator.
+                        let end = filter_text.len();
+                        if text[end..].starts_with(char::is_whitespace) {
+                            let completion = format!("/{}", selected_cmd.command());
+                            let cursor = if text[end..].trim().is_empty() {
+                                completion.len() + text[end..].len()
+                            } else {
+                                completion.len()
+                            };
+                            self.draft.textarea.replace_range(0..end, &completion);
+                            self.draft.textarea.set_cursor(cursor);
+                        }
+                        return (InputResult::None, true);
+                    }
                     if selected_command_dispatches_immediately_on_tab(&selected_cmd)
                         && let CommandItem::Builtin(cmd) = &selected_cmd
                     {
@@ -337,7 +380,7 @@ impl ChatComposer {
                         return (InputResult::None, true);
                     }
                 }
-                if has_visible_items && !has_selectable_item {
+                if !items.is_empty() && !has_selectable_item {
                     return (InputResult::None, true);
                 }
                 if self.is_task_running && mode == SlashPopupInputMode::Normal {
@@ -390,6 +433,12 @@ impl ChatComposer {
                 ..
             } => {
                 if let Some(sel) = popup.selected_item() {
+                    if sel.requires_explicit_selection()
+                        && parse_slash_name(self.draft.textarea.text())
+                            .is_some_and(|(_, rest, _)| !rest.is_empty())
+                    {
+                        return (InputResult::None, true);
+                    }
                     if self.guard_pending_image() {
                         return (InputResult::None, true);
                     }
@@ -638,6 +687,88 @@ mod tests {
 
     fn composer_with_draft_tail(prefix: &str, draft: &str) -> ChatComposer {
         composer_with_text_at_cursor(&format!("{prefix}{draft}"), prefix.len())
+    }
+
+    #[test]
+    fn shutdown_prefix_requires_completion_before_submission() {
+        let mut composer = composer_with_text_at_cursor("/q", "/q".len());
+        assert_eq!(press(&mut composer, KeyCode::Enter), InputResult::None);
+        assert_eq!(composer.current_text(), "/q");
+
+        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
+        insta::assert_snapshot!(format!("{:?}", composer.current_text()), @r#""/quit ""#);
+        assert_eq!(
+            press(&mut composer, KeyCode::Tab),
+            InputResult::Command(SlashCommand::Quit)
+        );
+    }
+
+    #[test]
+    fn second_tab_queues_completed_shutdown_command_while_running() {
+        let mut composer = composer_with_text_at_cursor("/q", "/q".len());
+        composer.set_task_running(/*running*/ true);
+        assert_eq!(press(&mut composer, KeyCode::Enter), InputResult::None);
+        assert_eq!(composer.current_text(), "/q");
+        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
+        assert_eq!(composer.current_text(), "/quit ");
+
+        let result = press(&mut composer, KeyCode::Tab);
+        let InputResult::Queued { text, action, .. } = result else {
+            panic!("expected /quit to queue, got {result:?}");
+        };
+        assert_eq!(text, "/quit");
+        assert_eq!(action, QueuedInputAction::ParseSlash);
+        assert!(composer.current_text().is_empty());
+    }
+
+    #[test]
+    fn shutdown_completion_consumes_existing_trailing_space() {
+        let mut composer = composer_with_draft_tail("/q", " ");
+        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
+        assert_eq!(composer.current_text(), "/quit ");
+        assert_eq!(composer.draft.textarea.cursor(), "/quit ".len());
+        assert_eq!(
+            press(&mut composer, KeyCode::Tab),
+            InputResult::Command(SlashCommand::Quit)
+        );
+    }
+
+    #[test]
+    fn tab_queues_exact_shutdown_before_trailing_space() {
+        let mut composer = composer_with_draft_tail("/quit", " ");
+        composer.set_task_running(/*running*/ true);
+        let result = press(&mut composer, KeyCode::Tab);
+        let InputResult::Queued { text, action, .. } = result else {
+            panic!("expected /quit to queue, got {result:?}");
+        };
+        assert_eq!(text, "/quit");
+        assert_eq!(action, QueuedInputAction::ParseSlash);
+    }
+
+    #[test]
+    fn shutdown_tab_completes_explicit_selection() {
+        let mut composer = composer_with_text_at_cursor("/q", "/q".len());
+        assert_eq!(press(&mut composer, KeyCode::Down), InputResult::None);
+        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
+        assert_eq!(composer.current_text(), "/quit ");
+        assert_eq!(
+            press(&mut composer, KeyCode::Enter),
+            InputResult::Command(SlashCommand::Quit)
+        );
+    }
+
+    #[test]
+    fn shutdown_tab_preserves_text_after_the_cursor() {
+        let mut composer = composer_with_draft_tail("/q", " draft\nsecond line");
+        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
+        assert_eq!(composer.current_text(), "/quit draft\nsecond line");
+        assert_eq!(composer.draft.textarea.cursor(), "/quit".len());
+        assert_eq!(press(&mut composer, KeyCode::Enter), InputResult::None);
+        assert_eq!(composer.current_text(), "/quit draft\nsecond line");
+
+        let mut composer = composer_with_text_at_cursor("/question", "/q".len());
+        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
+        assert_eq!(composer.current_text(), "/question");
     }
 
     #[test]

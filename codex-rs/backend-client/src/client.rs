@@ -559,9 +559,16 @@ impl Client {
         Ok(self.get_rate_limits_with_reset_credits().await?.rate_limits)
     }
 
-    pub async fn get_voice_settings(&self) -> Result<crate::VoiceSettings> {
+    pub async fn get_voice_settings(
+        &self,
+        spoken_language: Option<&str>,
+    ) -> Result<crate::VoiceSettings> {
+        let mut query = vec![("voice_mode", "wingman")];
+        if let Some(language) = spoken_language {
+            query.push(("spoken_language", language));
+        }
         let response = self
-            .voice_settings_request(Method::GET, "settings/voices", &[("voice_mode", "wingman")])
+            .voice_settings_request(Method::GET, "settings/voices", &query)
             .await?;
         Ok(response.json().await.map_err(HttpError::without_url)?)
     }
@@ -882,6 +889,9 @@ impl Client {
             }
             crate::types::PlanType::Business => AccountPlanType::Business,
             crate::types::PlanType::Ent26 => AccountPlanType::Ent26,
+            crate::types::PlanType::HcConsumption => AccountPlanType::HcConsumption,
+            crate::types::PlanType::Law => AccountPlanType::Law,
+            crate::types::PlanType::FinServ => AccountPlanType::FinServ,
             crate::types::PlanType::EnterpriseCbpAutomation => {
                 AccountPlanType::EnterpriseCbpAutomation
             }
@@ -954,6 +964,15 @@ mod tests {
         let ent26 = serde_json::from_str::<crate::types::PlanType>("\"ent26\"")
             .expect("ent26 backend plan should deserialize");
         assert_eq!(Client::map_plan_type(ent26), AccountPlanType::Ent26);
+        for (raw, expected) in [
+            ("hc_consumption", AccountPlanType::HcConsumption),
+            ("law", AccountPlanType::Law),
+            ("finserv", AccountPlanType::FinServ),
+        ] {
+            let plan = serde_json::from_value(serde_json::json!(raw))
+                .expect("backend plan should deserialize");
+            assert_eq!(Client::map_plan_type(plan), expected);
+        }
     }
 
     #[test]

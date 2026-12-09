@@ -1,10 +1,13 @@
 pub(crate) mod apply_patch;
 pub(crate) mod apply_patch_spec;
+mod config;
 mod current_time;
 mod dynamic;
+mod environment_info;
 pub(crate) mod extension_tools;
 mod get_context_remaining;
 pub(crate) mod get_context_remaining_spec;
+pub(crate) mod list_agent_models;
 mod list_available_plugins_to_install;
 pub(crate) mod list_available_plugins_to_install_spec;
 mod mcp;
@@ -60,8 +63,10 @@ pub(crate) use crate::tools::code_mode::CodeModeWaitHandler;
 pub use apply_patch::ApplyPatchHandler;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::protocol::AskForApproval;
+pub(crate) use config::ConfigTool;
 pub use current_time::CurrentTimeHandler;
 pub use dynamic::DynamicToolHandler;
+pub(crate) use environment_info::EnvironmentInfoHandler;
 pub use get_context_remaining::GetContextRemainingHandler;
 pub use list_available_plugins_to_install::ListAvailablePluginsToInstallHandler;
 pub use mcp::McpHandler;
@@ -86,6 +91,19 @@ pub use unified_exec::WriteStdinHandler;
 pub use view_image::ViewImageHandler;
 pub(crate) use wait_for_environment::WaitForEnvironmentHandler;
 pub use wait_for_environment::WaitForEnvironmentToolConfig;
+
+/// The canonical namespaces for request tools that previously used plain function names.
+pub(crate) fn request_tool_namespace(name: &str) -> Option<&'static str> {
+    match name {
+        request_user_input_spec::REQUEST_USER_INPUT_TOOL_NAME
+        | request_user_input_spec::REQUEST_USER_INPUT_ASYNC_TOOL_NAME
+        | request_user_input_spec::SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME => {
+            Some(request_user_input_spec::MESSAGE_USER_NAMESPACE)
+        }
+        shell_spec::REQUEST_PERMISSIONS_TOOL_NAME => Some(shell_spec::PERMISSIONS_NAMESPACE),
+        _ => None,
+    }
+}
 
 pub(crate) fn parse_arguments<T>(arguments: &str) -> Result<T, FunctionCallError>
 where

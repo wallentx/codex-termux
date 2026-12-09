@@ -5,6 +5,7 @@ use codex_guardian_context::ContextProfile;
 use codex_guardian_context::GuardianRootMessage;
 use codex_guardian_context::SectionError;
 use codex_guardian_context::SectionHistory;
+use codex_guardian_context::SectionHistoryItem;
 use codex_guardian_context::SectionInput;
 use codex_guardian_context::SelectedExecOutputPredicate;
 #[cfg(test)]
@@ -90,6 +91,42 @@ pub(super) struct CollectedGuardianPrompt {
     pub(super) node_repl_evidence_sequence: u64,
 }
 
+pub(super) fn planned_action(
+    request: &GuardianApprovalRequest,
+    reason: Option<String>,
+    context: Option<&GuardianReviewContext>,
+    elastic: Option<&codex_guardian_context::ElasticBudgetConfig>,
+) -> anyhow::Result<codex_guardian_context::PlannedAction> {
+    use codex_guardian_context::PlannedActionKind;
+    use codex_guardian_reviewer::build_guardian_planned_action;
+
+    let Some(call) = context.and_then(|c| c.encrypted_mcp_call.as_ref()) else {
+        return build_guardian_planned_action(
+            request,
+            reason,
+            context.and_then(|c| c.enclosing_invocation_id.as_deref()),
+            elastic,
+        );
+    };
+    // Keep MCP account and permission context. Deliver arguments only on the native item.
+    let mut metadata = request.clone();
+    let GuardianApprovalRequest::McpToolCall { arguments, .. } = &mut metadata else {
+        anyhow::bail!("Encrypted review requires an MCP action");
+    };
+    *arguments = None;
+    let mut action = build_guardian_planned_action(
+        &metadata, reason, /*enclosing_invocation_id*/ None, elastic,
+    )?;
+    let PlannedActionKind::Command { json } = action.kind else {
+        anyhow::bail!("Missing MCP action metadata");
+    };
+    action.kind = PlannedActionKind::EncryptedMcp {
+        call: Box::new(call.call.as_ref().clone()),
+        metadata: json,
+    };
+    Ok(action)
+}
+
 pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
     session: &Session,
     transcript_history: GuardianTranscriptHistory<'_>,
@@ -127,10 +164,10 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         .as_deref()
         .map(codex_guardian_context::collect_verified_answer_candidates)
         .unwrap_or_default();
-    let planned_action = codex_guardian_reviewer::build_guardian_planned_action(
+    let planned_action = planned_action(
         &request,
         reasons.retry.or(reasons.approval),
-        parent_context.and_then(|context| context.enclosing_invocation_id.as_deref()),
+        parent_context,
         budget_config.guardian_sync_elastic_budget.as_ref(),
     )?;
     let permissions = super::permissions::for_request(&request, parent_context)?;
@@ -232,22 +269,31 @@ struct GuardianReviewHistory<'a> {
 }
 
 impl SectionHistory for GuardianReviewHistory<'_> {
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        item: &'a ResponseItem,
+        metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
+        self.history.audio_transcripts_for(item, metadata)
+    }
+
     fn retained_context(&self) -> Option<&codex_history::RetainedContext> {
         self.retained_context
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.items_with_sources().map(|(item, _)| item))
+        Box::new(self.items_with_sources().map(|(item, _, _)| item))
     }
 
-    fn items_with_sources(
-        &self,
-    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_>
-    {
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
         if self.use_parent_checkpoint && !self.history.uses_parent_context_for_review() {
             // The checkpoint replaces the legacy backup. Preserve the current
             // parent window without claiming complete legacy source metadata.
-            Box::new(self.history.items().map(|item| (item, None)))
+            Box::new(
+                self.history
+                    .items_with_metadata()
+                    .map(|(item, metadata)| (item, None, metadata)),
+            )
         } else {
             self.history.review_items_with_sources()
         }
@@ -276,18 +322,16 @@ impl SectionHistory for FilteredGuardianHistory<'_> {
     fn audio_transcripts_for<'a>(
         &'a self,
         item: &'a ResponseItem,
+        metadata: Option<&'a codex_history::CodexHarnessMetadata>,
     ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
-        self.0.audio_transcripts_for(item)
+        self.0.audio_transcripts_for(item, metadata)
     }
 
-    fn items_with_sources(
-        &self,
-    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_>
-    {
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
         Box::new(
             self.0
                 .items_with_sources()
-                .filter(|(item, _)| !is_guardian_context_message(item)),
+                .filter(|(item, _, _)| !is_guardian_context_message(item)),
         )
     }
 
@@ -296,7 +340,7 @@ impl SectionHistory for FilteredGuardianHistory<'_> {
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.items_with_sources().map(|(item, _)| item))
+        Box::new(self.items_with_sources().map(|(item, _, _)| item))
     }
 
     fn render_original_assistant(

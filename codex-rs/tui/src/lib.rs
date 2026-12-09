@@ -156,6 +156,7 @@ mod cwd_prompt;
 mod debug_config;
 mod diff_model;
 mod diff_render;
+mod dot;
 mod dynamic_tools;
 mod dynamic_tools_mcp;
 mod empty_state_animation;
@@ -176,6 +177,7 @@ pub(crate) mod insert_history;
 mod managed_worktree_tool_specs;
 mod managed_worktree_tools;
 mod terminal_program_status;
+use app::terminal_resume;
 pub use insert_history::insert_history_lines;
 mod footer_hint;
 mod key_hint;
@@ -2261,8 +2263,10 @@ async fn run_ratatui_app(
         prompt,
         shared,
         daemon_cli_executable,
+        terminal_resume,
         ..
     } = cli;
+    tui.terminal_resume = terminal_resume.map(terminal_resume::Reporter::new);
     let images = shared.into_inner().images;
 
     // Persistent app-server resumes may attach to an already-running thread,
@@ -2405,7 +2409,13 @@ async fn run_ratatui_app(
         // A daemon-backed resume can rebuild Config without the local transport handle.
         let mut cloud_config = config.clone();
         embedded_network_policy.bind_config(&mut cloud_config);
-        match Box::pin(cloud_backend::connect(&cloud_config)).await {
+        let connection = cloud_backend::connect_cli(
+            &cloud_config,
+            loader_overrides.clone(),
+            strict_config,
+            codex_cloud_config::managed_config_bundle_loader_for_auth,
+        );
+        match Box::pin(connection).await {
             Ok(client) => initial_backends.register(
                 AppServerSession::new(
                     backend_id::BackendId::new(),

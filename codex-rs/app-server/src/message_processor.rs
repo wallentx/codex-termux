@@ -1,10 +1,8 @@
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
-use std::sync::atomic::AtomicBool;
 
 use crate::attestation::app_server_attestation_provider;
 use crate::config_manager::ConfigManager;
@@ -62,6 +60,9 @@ use crate::startup_warnings::StartupWarnings;
 use crate::thread_state::ConnectionCapabilities;
 use crate::thread_state::ThreadStateManager;
 use crate::transport::AppServerTransport;
+use crate::transport::ConnectionRouting;
+use crate::transport::DeliveryPolicy;
+use crate::transport::OpenBroadcasts;
 use crate::transport::RemoteControlHandle;
 use crate::turn_cost_worker::TurnCostWorker;
 use codex_analytics::AnalyticsEventsClient;
@@ -76,6 +77,8 @@ use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::JSONRPCNotification;
 use codex_app_server_protocol::JSONRPCRequest;
 use codex_app_server_protocol::JSONRPCResponse;
+use codex_app_server_protocol::RemoteControlStatusChangedNotification;
+use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadSampleCancelResponse;
 use codex_app_server_protocol::ThreadSearchCancelResponse;
 use codex_app_server_protocol::ThreadSearchParams;
@@ -194,12 +197,12 @@ pub(crate) struct ConnectionSessionState {
     pub(crate) origin: crate::transport::ConnectionOrigin,
     pub(crate) mcp_event_streams: McpEventStreams,
     initialized: OnceLock<InitializedConnectionSessionState>,
+    pub(crate) routing: Arc<ConnectionRouting>,
 }
 
 #[derive(Debug)]
 pub(crate) struct InitializedConnectionSessionState {
-    pub(crate) experimental_api_enabled: bool,
-    pub(crate) opted_out_notification_methods: HashSet<String>,
+    pub(crate) policy: Arc<DeliveryPolicy>,
     pub(crate) app_server_client_name: String,
     pub(crate) client_version: String,
     pub(crate) request_attestation: bool,
@@ -208,12 +211,22 @@ pub(crate) struct InitializedConnectionSessionState {
 
 impl ConnectionSessionState {
     pub(crate) fn new(origin: crate::transport::ConnectionOrigin) -> Self {
+        Self::with_auth(origin, /*auth*/ None)
+    }
+
+    pub(crate) fn with_auth(
+        origin: crate::transport::ConnectionOrigin,
+        auth: Option<codex_app_server_transport::ConnectionAuth>,
+    ) -> Self {
+        let mut rpc_gate = ConnectionRpcGate::new();
+        rpc_gate.auth = auth;
         Self {
             origin,
             disconnect: CancellationToken::new(),
-            rpc_gate: Arc::new(ConnectionRpcGate::new()),
+            rpc_gate: Arc::new(rpc_gate),
             mcp_event_streams: McpEventStreams::default(),
             initialized: OnceLock::new(),
+            routing: Arc::default(),
         }
     }
 
@@ -224,14 +237,13 @@ impl ConnectionSessionState {
     pub(crate) fn experimental_api_enabled(&self) -> bool {
         self.initialized
             .get()
-            .is_some_and(|session| session.experimental_api_enabled)
+            .is_some_and(|session| session.policy.experimental_api)
     }
 
-    pub(crate) fn opted_out_notification_methods(&self) -> HashSet<String> {
+    fn opts_out(&self, method: &str) -> bool {
         self.initialized
             .get()
-            .map(|session| session.opted_out_notification_methods.clone())
-            .unwrap_or_default()
+            .is_some_and(|session| session.policy.opts_out(method))
     }
 
     pub(crate) fn app_server_client_name(&self) -> Option<&str> {
@@ -258,9 +270,28 @@ impl ConnectionSessionState {
             .map(|session| session.client_mcp_extensions.clone())
             .unwrap_or_default()
     }
+
     pub(crate) fn initialize(&self, session: InitializedConnectionSessionState) -> Result<(), ()> {
         self.initialized.set(session).map_err(|_| ())
     }
+
+    fn activate(&self, id: ConnectionId) -> Option<ConnectionActivation> {
+        // Setup commits the session before it attempts to enqueue the reply.
+        // Keep the router on its defaults until that attempt returns.
+        let policy = Arc::clone(&self.initialized.get()?.policy);
+        Some(ConnectionActivation {
+            id,
+            request_attestation: self.request_attestation(),
+            broadcasts: self.routing.publish(policy)?,
+        })
+    }
+}
+
+/// Only a successful initialize starts connection registration.
+pub(crate) struct ConnectionActivation {
+    id: ConnectionId,
+    request_attestation: bool,
+    broadcasts: OpenBroadcasts,
 }
 
 pub(crate) struct MessageProcessorArgs {
@@ -476,6 +507,7 @@ impl MessageProcessor {
             crate::effective_plugin_change::effective_plugins_changed_callback(
                 auth_manager.clone(),
                 Arc::clone(&thread_manager),
+                Arc::clone(&outgoing),
                 config_manager.clone(),
                 config_processor.clone(),
                 request_serialization_queues.clone(),
@@ -698,7 +730,7 @@ impl MessageProcessor {
         request: JSONRPCRequest,
         transport: &AppServerTransport,
         session: Arc<ConnectionSessionState>,
-    ) {
+    ) -> Option<ConnectionActivation> {
         let request_method = request.method.as_str();
         tracing::trace!(
             ?connection_id,
@@ -721,34 +753,16 @@ impl MessageProcessor {
             request_span,
             request_trace,
         );
-        Self::run_request_with_context(
-            Arc::clone(&self.outgoing),
-            request_context.clone(),
-            async {
-                let codex_request = deserialize_client_request(request);
-                let result = match codex_request {
-                    Ok(codex_request) => {
-                        // Websocket callers finalize outbound readiness in lib.rs after mirroring
-                        // session state into outbound state and sending initialize notifications to
-                        // this specific connection. Passing `None` avoids marking the connection
-                        // ready too early from inside the shared request handler.
-                        self.handle_client_request(
-                            request_id.clone(),
-                            codex_request,
-                            Arc::clone(&session),
-                            /*outbound_initialized*/ None,
-                            request_context.clone(),
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = result {
-                    self.outgoing.send_error(request_id.clone(), error).await;
-                }
-            },
-        )
-        .await;
+        self.run_request_with_context(request_context.clone(), async {
+            self.handle_client_request(
+                request_id,
+                deserialize_client_request(request),
+                session,
+                request_context,
+            )
+            .await
+        })
+        .await
     }
 
     /// Handles a typed request path used by in-process embedders.
@@ -760,7 +774,6 @@ impl MessageProcessor {
         connection_id: ConnectionId,
         request: ClientRequest,
         session: Arc<ConnectionSessionState>,
-        outbound_initialized: &AtomicBool,
         cancellation: tokio_util::sync::CancellationToken,
     ) {
         let request_id = ConnectionRequestId {
@@ -781,28 +794,26 @@ impl MessageProcessor {
             request_id = ?request_id.request_id,
             "app-server typed request"
         );
-        Self::run_request_with_context(
-            Arc::clone(&self.outgoing),
-            request_context.clone(),
-            async {
-                // In-process clients do not have the websocket transport loop that performs
-                // post-initialize bookkeeping, so they still finalize outbound readiness in
-                // the shared request handler.
-                let result = self
-                    .handle_client_request(
-                        request_id.clone(),
-                        request,
-                        Arc::clone(&session),
-                        Some(outbound_initialized),
-                        request_context.clone(),
-                    )
+        let initialized = self
+            .run_request_with_context(request_context.clone(), async {
+                let Some(activation) = self
+                    .handle_client_request(request_id, Ok(request), session, request_context)
+                    .await
+                else {
+                    return false;
+                };
+                // Embedded startup may broadcast during registration.
+                activation.broadcasts.open();
+                self.connection_initialized(activation.id, activation.request_attestation)
                     .await;
-                if let Err(error) = result {
-                    self.outgoing.send_error(request_id.clone(), error).await;
-                }
-            },
-        )
-        .await;
+                true
+            })
+            .await;
+        if initialized {
+            self.startup_warnings
+                .send_config_to_connections(&self.outgoing, &[])
+                .await;
+        }
     }
 
     pub(crate) async fn process_notification(&self, notification: JSONRPCNotification) {
@@ -818,17 +829,16 @@ impl MessageProcessor {
         tracing::info!("<- typed notification: {:?}", notification);
     }
 
-    async fn run_request_with_context<F>(
-        outgoing: Arc<OutgoingMessageSender>,
+    async fn run_request_with_context<F: Future>(
+        &self,
         request_context: RequestContext,
         request_fut: F,
-    ) where
-        F: Future<Output = ()>,
-    {
-        outgoing
-            .register_request_context(request_context.clone())
+    ) -> F::Output {
+        let span = request_context.span();
+        self.outgoing
+            .register_request_context(request_context)
             .await;
-        request_fut.instrument(request_context.span()).await;
+        request_fut.instrument(span).await
     }
 
     pub(crate) fn thread_created_receiver(&self) -> broadcast::Receiver<ThreadId> {
@@ -873,20 +883,28 @@ impl MessageProcessor {
         }
     }
 
-    pub(crate) async fn send_initialize_notifications_to_connection(
+    pub(crate) async fn finish_json_initialize(
         &self,
-        connection_id: ConnectionId,
+        activation: ConnectionActivation,
+        status: RemoteControlStatusChangedNotification,
     ) {
+        // Queue startup messages for the joining client before it can receive broadcasts.
+        let target = &[activation.id];
         self.startup_warnings
-            .send_config_to_connections(&self.outgoing, &[connection_id])
+            .send_config_to_connections(&self.outgoing, target)
             .await;
+        self.outgoing
+            .send_server_notification_to_connections(
+                target,
+                ServerNotification::RemoteControlStatusChanged(status),
+            )
+            .await;
+        self.connection_initialized(activation.id, activation.request_attestation)
+            .await;
+        activation.broadcasts.open();
     }
 
-    pub(crate) async fn connection_initialized(
-        &self,
-        connection_id: ConnectionId,
-        request_attestation: bool,
-    ) {
+    async fn connection_initialized(&self, connection_id: ConnectionId, request_attestation: bool) {
         self.outgoing.connection_initialized(connection_id).await;
         self.account_processor
             .notify_workspace_routing_to_connection(connection_id);
@@ -897,12 +915,6 @@ impl MessageProcessor {
                     request_attestation,
                 },
             )
-            .await;
-    }
-
-    pub(crate) async fn send_initialize_notifications(&self) {
-        self.startup_warnings
-            .send_config_to_connections(&self.outgoing, &[])
             .await;
     }
 
@@ -1009,41 +1021,30 @@ impl MessageProcessor {
 
     async fn handle_client_request(
         self: &Arc<Self>,
-        connection_request_id: ConnectionRequestId,
-        codex_request: ClientRequest,
+        id: ConnectionRequestId,
+        request: Result<ClientRequest, JSONRPCErrorError>,
         session: Arc<ConnectionSessionState>,
-        // `Some(...)` means the caller wants initialize to immediately mark the
-        // connection outbound-ready. Websocket JSON-RPC calls pass `None` so
-        // lib.rs can deliver connection-scoped initialize notifications first.
-        outbound_initialized: Option<&AtomicBool>,
-        request_context: RequestContext,
-    ) -> Result<(), JSONRPCErrorError> {
-        let connection_id = connection_request_id.connection_id;
-        if let ClientRequest::Initialize { request_id, params } = codex_request {
-            let connection_initialized = self
+        context: RequestContext,
+    ) -> Option<ConnectionActivation> {
+        let result = match request {
+            Ok(ClientRequest::Initialize { request_id, params }) => self
                 .initialize_processor
-                .initialize(
-                    connection_id,
-                    request_id,
-                    params,
-                    &session,
-                    outbound_initialized,
-                )
-                .await?;
-            if connection_initialized {
-                self.connection_initialized(connection_id, session.request_attestation())
-                    .await;
+                .initialize(id.connection_id, request_id, params, &session)
+                .await
+                .map(|()| session.activate(id.connection_id)),
+            Ok(request) => self
+                .dispatch_initialized_client_request(id.clone(), request, session, context)
+                .await
+                .map(|()| None),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(activation) => activation,
+            Err(error) => {
+                self.outgoing.send_error(id, error).await;
+                None
             }
-            return Ok(());
         }
-
-        self.dispatch_initialized_client_request(
-            connection_request_id,
-            codex_request,
-            session,
-            request_context,
-        )
-        .await
     }
 
     async fn dispatch_initialized_client_request(
@@ -1075,6 +1076,7 @@ impl MessageProcessor {
             | ClientRequest::ThreadResume { .. }
             | ClientRequest::ThreadRevert { .. }
             | ClientRequest::ThreadSettingsUpdate { .. }
+            | ClientRequest::ThreadEnvironmentAttach { .. }
             | ClientRequest::TurnSettingsUpdate { .. }
             | ClientRequest::ThreadDelete { .. }
             | ClientRequest::ThreadArchive { .. } => (Some(self.turn_admission.admit()?), false),
@@ -1390,6 +1392,11 @@ impl MessageProcessor {
                 .create_directory(params)
                 .await
                 .map(|response| Some(response.into())),
+            ClientRequest::FsCreateUniqueDirectory { params, .. } => self
+                .fs_processor
+                .create_unique_directory(params)
+                .await
+                .map(|response| Some(response.into())),
             ClientRequest::FsGetMetadata { params, .. } => self
                 .fs_processor
                 .get_metadata(params)
@@ -1610,6 +1617,16 @@ impl MessageProcessor {
             ClientRequest::ThreadSectionDelete { params, .. } => {
                 self.thread_processor.thread_section_delete(params).await
             }
+            ClientRequest::ThreadEnvironmentAttach { params, .. } => {
+                if session.origin != crate::transport::ConnectionOrigin::Stdio {
+                    return Err(invalid_request(
+                        "environment attach requires the stdio host",
+                    ));
+                }
+                self.turn_processor
+                    .thread_environment_attach(&request_id, params)
+                    .await
+            }
             ClientRequest::ThreadSettingsUpdate { params, .. } => {
                 self.turn_processor
                     .thread_settings_update(&request_id, params)
@@ -1737,7 +1754,12 @@ impl MessageProcessor {
                 self.thread_processor.thread_read_state_update(params).await
             }
             ClientRequest::ThreadTurnsList { params, .. } => {
-                self.thread_processor.thread_turns_list(params).await
+                self.thread_processor
+                    .thread_turns_list(params, session.experimental_api_enabled())
+                    .await
+            }
+            ClientRequest::ThreadMetadataList { params, .. } => {
+                self.thread_processor.thread_metadata_list(params).await
             }
             ClientRequest::ThreadItemsList { params, .. } => {
                 self.thread_processor
@@ -2017,10 +2039,7 @@ impl MessageProcessor {
             .await
             .map(|response| Some(response.into())),
             ClientRequest::GatewayOAuthLogin { params, .. } => {
-                if session
-                    .opted_out_notification_methods()
-                    .contains("account/gatewayOAuth/changed")
-                {
+                if session.opts_out("account/gatewayOAuth/changed") {
                     Err(invalid_request(
                         "Gateway login requires account/gatewayOAuth/changed notifications",
                     ))
@@ -2080,8 +2099,8 @@ impl MessageProcessor {
             ClientRequest::GetAccountTokenUsage { params, .. } => {
                 self.account_processor.get_account_token_usage(params).await
             }
-            ClientRequest::AccountVoiceSettingsRead { .. } => {
-                self.account_processor.read_voice_settings().await
+            ClientRequest::AccountVoiceSettingsRead { params, .. } => {
+                self.account_processor.read_voice_settings(params).await
             }
             ClientRequest::AccountVoiceSettingsWrite { params, .. } => {
                 self.account_processor.write_voice_settings(params).await
@@ -2187,6 +2206,10 @@ mod message_processor_tracing_tests;
 #[cfg(test)]
 #[path = "message_processor_gateway_oauth_tests.rs"]
 mod gateway_oauth_tests;
+
+#[cfg(test)]
+#[path = "message_processor_initialize_tests.rs"]
+mod initialize_tests;
 
 #[cfg(test)]
 #[path = "message_processor_thread_lifecycle_tests.rs"]

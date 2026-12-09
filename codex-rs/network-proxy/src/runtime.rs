@@ -9,6 +9,7 @@ use crate::credential_broker::CredentialBroker;
 use crate::credential_broker::env_value;
 use crate::domain_matcher::DomainPatternSet;
 use crate::mitm::MitmState;
+use crate::mitm::MitmUpstreamConfig;
 use crate::mitm_hook::HookEvaluation;
 use crate::mitm_hook::MitmHooksByHost;
 use crate::mitm_hook::evaluate_mitm_hooks;
@@ -22,7 +23,6 @@ use crate::reasons::REASON_NOT_ALLOWED;
 use crate::reasons::REASON_NOT_ALLOWED_LOCAL;
 use crate::state::NetworkProxyConstraintError;
 use crate::state::NetworkProxyConstraints;
-use crate::state::build_config_state;
 use crate::state::validate_policy_against_constraints;
 use anyhow::Context;
 use anyhow::Result;
@@ -192,6 +192,40 @@ pub struct ConfigState {
 }
 
 impl ConfigState {
+    /// Compiles policy for the executor OS and initializes local MITM state when enabled.
+    /// Socket paths are validated without native normalization or filesystem access.
+    pub fn new(
+        config: NetworkProxyConfig,
+        constraints: NetworkProxyConstraints,
+        executor_os: crate::Platform,
+    ) -> Result<Self> {
+        Self::with_platform_roots(
+            config,
+            constraints,
+            executor_os,
+            &crate::certs::PlatformRoots::new(),
+        )
+    }
+
+    pub(crate) fn with_platform_roots(
+        config: NetworkProxyConfig,
+        constraints: NetworkProxyConstraints,
+        executor_os: crate::Platform,
+        platform_roots: &crate::certs::PlatformRoots,
+    ) -> Result<Self> {
+        let mut state = crate::state::build_policy_state(config, constraints, executor_os)?;
+        if state.config.mitm {
+            state.mitm = Some(Arc::new(MitmState::new(
+                MitmUpstreamConfig {
+                    allow_upstream_proxy: state.config.allow_upstream_proxy,
+                    external_ca: state.config.mitm_ca.clone(),
+                },
+                platform_roots,
+            )?));
+        }
+        Ok(state)
+    }
+
     /// Explicit deny wins over review and allow, including equivalent numeric hosts.
     fn configured_host_decision(&self, host: &str) -> HostBlockDecision {
         let numeric = crate::policy::numeric_host_address(host);
@@ -247,6 +281,22 @@ impl ConfigReloader for StaticConfigReloader {
 
     fn reload_now(&self) -> ConfigReloaderFuture<'_, ConfigState> {
         Box::pin(async { anyhow::bail!("static config state cannot be reloaded") })
+    }
+}
+
+struct StaticNetworkProxyReloader(ConfigState);
+
+impl ConfigReloader for StaticNetworkProxyReloader {
+    fn source_label(&self) -> String {
+        "StaticNetworkProxyReloader".to_string()
+    }
+
+    fn maybe_reload(&self) -> ConfigReloaderFuture<'_, Option<ConfigState>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn reload_now(&self) -> ConfigReloaderFuture<'_, ConfigState> {
+        Box::pin(async { Ok(self.0.clone()) })
     }
 }
 
@@ -384,6 +434,22 @@ impl NetworkProxyState {
             && !guard.review_set.may_restrict_ip())
     }
 
+    /// Compile controller policy without loading the executor's CA or trust bundle.
+    pub fn from_executor_policy(
+        config: NetworkProxyConfig,
+        constraints: NetworkProxyConstraints,
+        executor_os: crate::Platform,
+        audit_metadata: NetworkProxyAuditMetadata,
+    ) -> Result<Self> {
+        let policy = crate::state::build_policy_state(config, constraints, executor_os)?;
+        Ok(Self::with_reloader_and_audit_metadata(
+            policy,
+            Arc::new(StaticConfigReloader),
+            audit_metadata,
+            LocalBindingPolicy::DefaultFalse,
+        ))
+    }
+
     /// Builds runtime state for one executor-local proxy launch.
     /// The launching executor supplies its own OS; the wire policy cannot override it.
     pub fn from_remote_launch_config(
@@ -405,7 +471,7 @@ impl NetworkProxyState {
         );
         let mut config = proxy.into_network_proxy_config();
         config.configure_credential_broker_environment(environment);
-        let state = build_config_state(config, NetworkProxyConstraints::default(), executor_os)?;
+        let state = ConfigState::new(config, NetworkProxyConstraints::default(), executor_os)?;
         let cached_broker = credential_brokers.broker_if_enabled(
             environment_id.as_deref(),
             audit_metadata.conversation_id.as_deref(),
@@ -425,6 +491,21 @@ impl NetworkProxyState {
             proxy_state.credential_broker = Arc::new(std::sync::RwLock::new(broker));
         }
         Ok(proxy_state)
+    }
+
+    /// Builds a proxy state whose explicit reloads restore the initial configuration.
+    pub fn from_static_config(
+        state: ConfigState,
+        audit_metadata: NetworkProxyAuditMetadata,
+        local_binding_policy: LocalBindingPolicy,
+    ) -> Self {
+        let reloader = Arc::new(StaticNetworkProxyReloader(state.clone()));
+        Self::with_reloader_and_audit_metadata(
+            state,
+            reloader,
+            audit_metadata,
+            local_binding_policy,
+        )
     }
 
     /// A standalone policy may narrow a wildcard ceiling to an explicit local grant.
@@ -1319,9 +1400,12 @@ impl NetworkProxyState {
                 .map_err(NetworkProxyConstraintError::into_anyhow)
                 .with_context(|| format!("{constraint_field} constrained by managed config"))?;
 
-            let mut new_state =
-                build_config_state(candidate.clone(), constraints.clone(), executor_os)
-                    .with_context(|| format!("failed to compile updated network {list_name}"))?;
+            let mut new_state = crate::state::build_policy_state(
+                candidate.clone(),
+                constraints.clone(),
+                executor_os,
+            )
+            .with_context(|| format!("failed to compile updated network {list_name}"))?;
             new_state.blocked = blocked;
             new_state.blocked_total = blocked_total;
 
@@ -1334,6 +1418,8 @@ impl NetworkProxyState {
                 continue;
             }
 
+            // Editing a domain changes neither the local CA nor where the proxy is hosted.
+            new_state.mitm = guard.mitm.clone();
             log_policy_changes(&guard.config, &candidate);
             self.install_config(&mut guard, new_state);
             info!("updated network {list_name} with {normalized_host}");
@@ -1579,7 +1665,6 @@ mod tests {
     use crate::policy::compile_allowlist;
     use crate::policy::compile_denylist;
     use crate::state::NetworkProxyConstraints;
-    use crate::state::build_config_state;
     use crate::state::validate_policy_against_constraints;
     use pretty_assertions::assert_eq;
 
@@ -1632,12 +1717,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_proxy_reads_platform_roots_once_per_mitm_launch() -> Result<()> {
+        use crate::certs::PLATFORM_ROOT_READS;
+        use crate::certs::TEST_MITM_CA;
+
+        let dir = tempfile::tempdir()?;
+        let ca = crate::certs::ManagedMitmCa::for_test(dir.path())?;
+        let launches = async {
+            for (mitm, expected_reads) in [(false, 0), (true, 1), (true, 2)] {
+                let config = NetworkProxyConfig {
+                    enabled: true,
+                    mitm,
+                    ..Default::default()
+                };
+                let launch = crate::ManagedProxyLaunch::local(
+                    config,
+                    Default::default(),
+                    Default::default(),
+                    LocalBindingPolicy::DefaultFalse,
+                )?;
+                let (_, handle) = crate::NetworkProxy::start_managed(
+                    launch,
+                    crate::ManagedProxyRouting::DedicatedListeners,
+                    /*policy_decider*/ None,
+                    /*blocked_request_observer*/ None,
+                )
+                .await?;
+                assert_eq!(
+                    PLATFORM_ROOT_READS.with(std::cell::Cell::get),
+                    expected_reads
+                );
+                handle.shutdown().await?;
+            }
+            Ok(())
+        };
+        TEST_MITM_CA
+            .scope(ca, PLATFORM_ROOT_READS.scope(Default::default(), launches))
+            .await
+    }
+
+    #[tokio::test]
     async fn reload_applies_credential_broker_enablement_changes() {
         let config = NetworkProxyConfig {
             enabled: true,
             ..NetworkProxyConfig::default()
         };
-        let initial_state = build_config_state(
+        let initial_state = ConfigState::new(
             config.clone(),
             NetworkProxyConstraints::default(),
             crate::Platform::native(),
@@ -1645,7 +1770,7 @@ mod tests {
         .unwrap();
         let mut reloaded_config = config;
         reloaded_config.set_credential_broker_enabled(/*enabled*/ true);
-        let reloaded_state = build_config_state(
+        let reloaded_state = ConfigState::new(
             reloaded_config,
             NetworkProxyConstraints::default(),
             crate::Platform::native(),
@@ -1671,7 +1796,7 @@ mod tests {
     fn managed_disabled_proxy_does_not_virtualize_credentials() {
         let mut config = NetworkProxyConfig::default();
         config.set_credential_broker_enabled(/*enabled*/ true);
-        let config_state = build_config_state(
+        let config_state = ConfigState::new(
             config,
             NetworkProxyConstraints {
                 enabled: Some(false),
@@ -1725,7 +1850,7 @@ mod tests {
                 ..NetworkProxyConfig::default()
             };
             config.set_credential_broker_enabled(/*enabled*/ true);
-            let config_state = build_config_state(
+            let config_state = ConfigState::new(
                 config,
                 NetworkProxyConstraints::default(),
                 crate::Platform::native(),
@@ -1816,7 +1941,7 @@ mod tests {
             ..NetworkProxyConstraints::default()
         };
         let state = NetworkProxyState::with_reloader(
-            build_config_state(config, constraints, crate::Platform::native()).unwrap(),
+            ConfigState::new(config, constraints, crate::Platform::native()).unwrap(),
             Arc::new(NoopReloader),
         );
 
@@ -1843,7 +1968,7 @@ mod tests {
             ..NetworkProxyConstraints::default()
         };
         let state = NetworkProxyState::with_reloader(
-            build_config_state(config, constraints, crate::Platform::native()).unwrap(),
+            ConfigState::new(config, constraints, crate::Platform::native()).unwrap(),
             Arc::new(NoopReloader),
         );
 
@@ -1868,7 +1993,7 @@ mod tests {
             ..NetworkProxyConstraints::default()
         };
         let state = NetworkProxyState::with_reloader(
-            build_config_state(config, constraints, crate::Platform::native()).unwrap(),
+            ConfigState::new(config, constraints, crate::Platform::native()).unwrap(),
             Arc::new(NoopReloader),
         );
 
@@ -2084,7 +2209,7 @@ mod tests {
             HostBlockDecision::Allowed
         );
         let state = NetworkProxyState::with_reloader(
-            build_config_state(config, constraints, crate::Platform::native()).unwrap(),
+            ConfigState::new(config, constraints, crate::Platform::native()).unwrap(),
             Arc::new(NoopReloader),
         );
         assert_eq!(
@@ -2277,16 +2402,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_resolves_to_non_public_ip_blocks_private_resolution() {
-        let blocked = host_resolves_to_non_public_ip(
-            "local.example",
-            /*port*/ 80,
-            Duration::from_millis(10),
-            |_host, _port| async { Ok(vec!["127.0.0.1:80".parse().unwrap()]) },
-        )
-        .await;
-
-        assert!(blocked);
+    async fn host_blocked_checks_all_dns_answers_for_allowlisted_hostname() {
+        let state = network_proxy_state_for_policy(network_settings(&["example.com"], &[]));
+        let blocked = HostBlockDecision::Blocked(HostBlockReason::NotAllowedLocal);
+        for (ip, expected) in [
+            ("127.0.0.1", blocked),
+            ("64:ff9b:1:c0a8:f0:a00::", blocked),
+            ("64:ff9b::192.168.240.10", blocked),
+            ("64:ff9b::8.8.8.8", HostBlockDecision::Allowed),
+        ] {
+            let decision = state
+                .host_blocked_with_lookup(
+                    "example.com",
+                    /*port*/ 80,
+                    /*allow_local_binding*/ None,
+                    HostAuthorization::RequireAllowlist,
+                    |_host, port| async move {
+                        Ok(vec![
+                            SocketAddr::from(([8, 8, 8, 8], port)),
+                            SocketAddr::new(ip.parse().unwrap(), port),
+                        ])
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(decision, expected, "{ip}");
+        }
     }
 
     #[tokio::test]
@@ -2604,12 +2745,12 @@ mod tests {
     }
 
     #[test]
-    fn build_config_state_allows_global_wildcard_allowed_domains() {
+    fn config_state_allows_global_wildcard_allowed_domains() {
         let mut config = network_settings(&["*"], &[]);
         config.enabled = true;
 
         assert!(
-            build_config_state(
+            ConfigState::new(
                 config,
                 NetworkProxyConstraints::default(),
                 crate::Platform::native()
@@ -2619,12 +2760,12 @@ mod tests {
     }
 
     #[test]
-    fn build_config_state_allows_bracketed_global_wildcard_allowed_domains() {
+    fn config_state_allows_bracketed_global_wildcard_allowed_domains() {
         let mut config = network_settings(&["[*]"], &[]);
         config.enabled = true;
 
         assert!(
-            build_config_state(
+            ConfigState::new(
                 config,
                 NetworkProxyConstraints::default(),
                 crate::Platform::native()
@@ -2634,12 +2775,12 @@ mod tests {
     }
 
     #[test]
-    fn build_config_state_rejects_global_wildcard_denied_domains() {
+    fn config_state_rejects_global_wildcard_denied_domains() {
         let mut config = network_settings(&["example.com"], &["*"]);
         config.enabled = true;
 
         assert!(
-            build_config_state(
+            ConfigState::new(
                 config,
                 NetworkProxyConstraints::default(),
                 crate::Platform::native()
@@ -2649,12 +2790,12 @@ mod tests {
     }
 
     #[test]
-    fn build_config_state_rejects_bracketed_global_wildcard_denied_domains() {
+    fn config_state_rejects_bracketed_global_wildcard_denied_domains() {
         let mut config = network_settings(&["example.com"], &["[*]"]);
         config.enabled = true;
 
         assert!(
-            build_config_state(
+            ConfigState::new(
                 config,
                 NetworkProxyConstraints::default(),
                 crate::Platform::native()

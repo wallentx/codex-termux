@@ -728,11 +728,14 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
         r#"
         [pager]
         scroll_up = ["f12 u", "up"]
+        scroll_down = ["down", "f11"]
         find = ["f12 f", "f3"]
+        [chat]
+        scroll_up = ["f11", "f10 f11"]
         "#,
     )?;
     app.keymap = crate::keymap::RuntimeKeymap::from_config(&keymap).expect("valid pager bindings");
-    app.chat_widget.apply_keymap_update(keymap, &app.keymap);
+    app.update_chat_keymap(keymap);
     // A short viewport gives the displayed scroll key actual history to move through.
     let screen = side_frame(&mut app, &mut tui, Size::new(/*width*/ 180, /*height*/ 8))?;
     let footer = screen
@@ -745,10 +748,13 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
         .trim();
     insta::assert_snapshot!(footer, @"↑/↓ read · f3 find · ⌃x [ select");
     assert!(app.transcript_view.is_following());
+    // The docked pager owns F11 and leaves the main chat's chord prefix alone.
+    let prefix = KeyCode::F(10).into();
+    assert_eq!(app.route_key_chord_event(&mut tui, prefix), Some(prefix));
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Up.into())))
         .await?;
     assert!(!app.transcript_view.is_following());
-    Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::End.into())))
+    Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::F(11).into())))
         .await?;
     assert!(app.transcript_view.is_following());
     side_frame(&mut app, &mut tui, Size::new(/*width*/ 180, /*height*/ 20))?;
@@ -784,6 +790,7 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into())))
         .await?;
     assert_eq!(app.current_displayed_thread_id(), Some(child));
+    app.invalidate_thread_view(app.thread_view_key(child));
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into())))
         .await?;
     while let Ok(event) = rx.try_recv() {
@@ -791,6 +798,7 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     }
     assert_eq!(app.current_displayed_thread_id(), Some(root));
     assert_eq!(app.docked_agent(), None);
+    assert!(app.view_for_thread(child).is_none());
     let screen = side_frame(&mut app, &mut tui, Size::new(140, 20))?;
     assert!(screen.contains("Subagents  2"), "{screen}");
     let (row, column) = screen
@@ -845,6 +853,8 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     while let Ok(event) = rx.try_recv() {
         Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
     }
+    // Retiring subscriptions on reconnect keeps the docked child's visible links.
+    app.retain_views_for_reset(/*keep_subscribed_views*/ true);
     let screen = side_frame(&mut app, &mut tui, Size::new(140, 20))?;
     let (row, column) = screen
         .lines()
@@ -872,8 +882,10 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     }
     assert_eq!(app.current_displayed_thread_id(), Some(nested));
     assert_eq!(app.docked_agent(), Some((root, nested)));
+    assert!(app.view_for_thread(child).is_none());
     let screen = side_frame(&mut app, &mut tui, Size::new(140, 20))?;
     assert!(screen.contains("Nested review result"), "{screen}");
+    app.invalidate_thread_view(app.thread_view_key(nested));
     let close = app
         .conversation_frame
         .sidebar_targets
@@ -895,7 +907,8 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     while let Ok(event) = rx.try_recv() {
         Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
     }
-    assert!(!app.threads.side_companions.contains_key(&child));
+
+    assert!(app.view_for_thread(nested).is_none());
 
     // Closing a saved side chat can return to the last-used agent tab.
     app.open_sidebar_agent(&mut tui, &mut server, child).await?;

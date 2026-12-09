@@ -1,4 +1,5 @@
 use codex_core::TurnInputRequest;
+use core_test_support::AnswerPrompt;
 use core_test_support::test_codex::local_requests;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +29,6 @@ use codex_protocol::openai_models::TruncationPolicyConfig;
 use codex_protocol::openai_models::default_input_modalities;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::request_permissions::PermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile;
@@ -597,14 +597,14 @@ async fn remote_model_override_uses_catalog_model_for_strict_auto_review() -> Re
     };
     assert_eq!(permissions_request.call_id, permissions_call_id);
     codex
-        .submit(Op::RequestPermissionsResponse {
-            id: permissions_request.call_id,
-            response: RequestPermissionsResponse {
-                permissions: permissions_request.permissions,
+        .answer_permissions(
+            &permissions_request,
+            RequestPermissionsResponse {
+                permissions: permissions_request.permissions.clone(),
                 scope: PermissionGrantScope::Turn,
                 strict_auto_review: true,
             },
-        })
+        )
         .await?;
 
     wait_for_event_with_timeout(
@@ -682,6 +682,7 @@ fn remote_model_with_auto_review_override(slug: &str, review_model: &str) -> Mod
         supported_in_api: true,
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -694,6 +695,7 @@ fn remote_model_with_auto_review_override(slug: &str, review_model: &str) -> Mod
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),

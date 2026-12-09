@@ -838,7 +838,7 @@ async fn goal_slash_command_uses_plain_text_for_mentions() {
             mention: "figma".to_string(),
             path: "app://figma".to_string(),
         }],
-        crate::bottom_pane::ShellPrefixHandling::Interpret,
+        crate::bottom_pane::CommandPrefixHandling::default(),
     );
 
     chat.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
@@ -1283,7 +1283,7 @@ async fn interrupted_merged_message_history_encodes_mentions_once() {
             mention: "figma".to_string(),
             path: "app://figma".to_string(),
         }],
-        crate::bottom_pane::ShellPrefixHandling::Interpret,
+        crate::bottom_pane::CommandPrefixHandling::default(),
     );
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -3132,6 +3132,41 @@ async fn slash_resume_with_arg_requests_named_session_while_mcp_startup_is_runni
     assert_matches!(
         rx.try_recv(),
         Ok(AppEvent::ResumeSessionByIdOrName(id_or_name)) if id_or_name == "my-saved-thread"
+    );
+    assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn disabling_pets_hides_the_command_and_blocks_typed_and_queued_aliases() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.bottom_pane
+        .set_composer_text("/pe".to_string(), Vec::new(), Vec::new());
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("/pets"));
+
+    chat.set_feature_enabled(Feature::Pets, /*enabled*/ false);
+    assert_chatwidget_snapshot!(
+        "slash_pets_disabled",
+        normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80))
+    );
+
+    for input in ["/pets", "/pet chefito"] {
+        chat.bottom_pane
+            .set_composer_text(input.to_string(), Vec::new(), Vec::new());
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(chat.bottom_pane.composer_text(), input);
+        assert!(
+            drain_insert_history(&mut rx)
+                .iter()
+                .any(|lines| lines_to_single_string(lines).contains("Unrecognized command"))
+        );
+    }
+
+    let drain = chat.submit_queued_slash_prompt(UserMessage::from("/pet off").into());
+    assert_matches!(drain, QueueDrain::Continue);
+    assert!(
+        drain_insert_history(&mut rx)
+            .iter()
+            .any(|lines| lines_to_single_string(lines).contains("Unrecognized command '/pet'"))
     );
     assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
 }

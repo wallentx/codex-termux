@@ -489,6 +489,16 @@
             "null"
           ]
         },
+        "allowedModelProviders": {
+          "description": "Permitted inference provider IDs. An empty list permits no inference.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "allowedPermissionProfiles": {
           "additionalProperties": {
             "type": "boolean"
@@ -1195,6 +1205,13 @@
           "enum": [
             "none",
             "statsig"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Binary OTLP/HTTP to the managed inference gateway using its saved OAuth login.",
+          "enum": [
+            "gateway"
           ],
           "type": "string"
         },

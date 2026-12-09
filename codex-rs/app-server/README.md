@@ -19,6 +19,41 @@ With no capable connection when approval is requested, the command is rejected.
 Once an approved command starts, normal command execution events report its
 execution item.
 
+# Unique directory creation (experimental)
+
+`fs/createUniqueDirectory` creates missing ancestors, claims a fresh directory
+at a preferred absolute `path`, and optionally creates immediate children.
+
+```json
+{
+  "path": "/srv/runs/batch/report",
+  "resolveSymlinksThrough": "/srv/runs",
+  "subdirectories": ["data", "logs"]
+}
+```
+
+The server tries exclusive creation of `report`, `report-2` through
+`report-100`, then up to five UUID suffixes. The preferred name can be up
+to 218 UTF-8 bytes to leave room for the suffix.
+
+By default the server traverses the path without following symlinks.
+`resolveSymlinksThrough` allows symlinks through a trusted absolute ancestor
+of `path`, including the ancestor itself. In the example, `/srv/runs` may
+be a symlink. Each operation under its physical path, including creation
+of `batch`, `report`, `data` and `logs`, uses no-follow traversal. The
+server rejects `..` components in either input before creating anything.
+
+`subdirectories` accepts up to 16 distinct names of up to 255 bytes. The
+result contains the allocated absolute `path` and `subdirectoriesCreated`.
+The latter is true if all requested children were created, including when
+the list is empty. A failed child yields false and the server keeps the
+directory and any successful children.
+
+The name claim is atomic. Child creation and verification each use a fresh
+path lookup, so an external rename can replace a real directory between
+operations. After a lost response, retrying can create a second directory.
+Clients may fall back when the host explicitly rejects the method as unknown.
+
 # Thread memory summary (experimental)
 
 `thread/memory/read` takes `{threadId}` for a loaded thread and returns
@@ -26,6 +61,47 @@ execution item.
 resolved memory version, including thread-specific configuration overrides.
 It is `null` when memory use is disabled or the selected summary is missing,
 unreadable, or blank. It never falls back to the other memory version.
+
+# Thread metadata pages (experimental)
+
+Clients using `experimentalApi: true` can request `thread/turns/list` with
+`itemsView: "summary"` to get compact facts for completed turns in local
+paginated history. Each turn's `metadata` contains `data` and `nextCursor`.
+An empty array with a null cursor means the worker found zero facts.
+A null `metadata` means the client needs the original items for coverage.
+
+The worker extracts facts as items are saved. It exposes them only after
+observing the whole turn through completion. A missed update or a restart
+mid-turn leaves that turn on the full-item path. Saved results for completed
+turns survive a restart. The worker never backfills already indexed history
+and stays disabled on detected NFS storage.
+
+Both APIs read the same projected history as the turn list. If a later edit
+has reached the rollout file but has yet to appear in history, clients can
+still see the earlier metadata. Once history includes the edit, that turn
+requires its original items.
+
+Each entry contains `turnId`, a nullable `sourceItemId`, `firstSeenOrdinal`
+and a typed `record`. One item can produce several entries across pages.
+Use `thread/items/read` with the source item ID for details.
+
+## Listing records and continuing a summary
+
+Call `thread/metadata/list` with `threadId` to page through turns from newest
+to oldest, in source order within each turn. Pass `turnId` to scope the list.
+To continue an embedded page, pass its turn ID and `nextCursor` as `cursor`.
+Keep the same scope across requests. Refresh to see new turns and changes
+at positions already passed.
+
+Each response contains `data`, `nextCursor` and `unavailableTurnIds`. Collect
+these IDs across pages to identify turns requiring full items, including
+active turns. Follow `nextCursor` even on an empty page. The method requires
+local paginated history and returns an unsupported-operation error for
+threads awaiting migration.
+
+Each embedded page contains up to 16 records. A standalone list page scans
+up to 16 turns and returns up to `limit` records (default and maximum 128).
+A single record can be large, so the response size in bytes varies.
 
 # Local history by account
 
@@ -449,8 +525,11 @@ Codex home must support compressed rollout files, including shared histories.
 
 `configRequirements/read` reports the effective `allow_local` requirement in
 `requirements.allowLocal`. Clients should use `true` when `requirements` is
-`null` or an older server omits the field. The server does not yet block local
-sessions when the value is `false`.
+`null` or an older server omits the field. When the value is `false`, Core
+refuses to initialize a session on this device, even with a remote executor.
+This blocks `thread/start` and `thread/resume` for unloaded threads. Clients
+can still display saved history with `thread/read` and `includeTurns: true`.
+The startup check does not revoke sessions that are already loaded.
 
 ## Model provider admission
 
@@ -653,7 +732,19 @@ requested fork boundary.
 
 `turn/settings/update` can replace the environments used by later steps of the running turn; an already-started step and future turns are unchanged. `thread/settings/update` changes the selection for future turns without affecting the running turn. Both accept the same `environments` list as `turn/start`: omission or `null` keeps the selection, and `[]` clears it. A thread settings request that provides `cwd` without an explicit environment list selects the default environments for that directory. Selected environments inherit the thread's configuration.
 
-`thread/settings/update` returns success after Core accepts the update, including an unchanged selection. Rejections are returned as request errors. `thread/settings/updated` reports effective changes, including the ordered `environments` selection, and is not a per-request acknowledgment. Updating both scopes requires two separate requests; they are not atomic.
+`thread/settings/update` returns success after Core accepts the update, including an unchanged selection. Rejections are returned as request errors. `thread/settings/updated` reports effective changes, including the ordered `environments` selection, and is not a per-request acknowledgment. When using these settings APIs, each request updates one scope independently.
+
+A trusted stdio host can use the experimental `thread/environment/attach` RPC to add a
+prepared executor to a running thread, including a native child. Pass `threadId`, its active
+`turnId`, the registered `environmentId` and `cwd`. The RPC returns `{}` after adding the
+environment to both the active turn and the thread's defaults. The addition is visible from
+the next model step and inherited by subsequent turns.
+
+If a thread has A, the host can attach B and then C in one tool call. The thread can then
+target A, B or C by passing `environment_id` to `exec_command`. Each thread has its own
+selection. A request can complete after the tool call is canceled if the turn is still active.
+The host manages executor lifetime and supplies the selections when restoring a thread
+in a new session.
 
 # Deprecated thread personality setting
 
@@ -676,7 +767,11 @@ server's startup attempt, even when notifications arrive together. It is null
 when there is no new measurement, including for reused connections, `starting`
 and `cancelled`. Older servers omit the field.
 
-# MCP server capabilities
+# MCP server status
+
+For HTTP servers, `mcpServerStatus/list` returns the full configured endpoint in
+`httpUrl` and its origin in `httpOrigin`. Both are null for stdio servers.
+Older servers may omit `httpUrl`.
 
 `mcpServerStatus/list` returns `serverCapabilities` for each initialized MCP server
 in both `full` and `toolsAndAuthOnly` detail modes, including thread-scoped reads.
@@ -737,7 +832,7 @@ return `null`. The ID belongs to the same account snapshot as the rest of the
 response. Clients should also accept an absent field from older app servers.
 PAT sessions continue to return no bearer token from `getAuthStatus`.
 
-The experimental `account/voiceSettings/read` method returns the selected ChatGPT voice and the available voice IDs and display names. Pass an ID as `{ "voice": "juniper" }` to `account/voiceSettings/write` to save it. Both methods use the connected app-server's ChatGPT account, including when the client connects to a remote host.
+The experimental `account/voiceSettings/read` method returns the selected ChatGPT voice and the available voice IDs, display names, descriptions, accents, and preview URLs. Pass an optional `spokenLanguage` to request localized previews. Pass an ID as `{ "voice": "juniper" }` to `account/voiceSettings/write` to save it. Both methods use the connected app-server's ChatGPT account, including when the client connects to a remote host.
 
 # Selected workspace routing
 
@@ -896,6 +991,13 @@ execution and sandbox policies.
 
 ### Configuration server sign-in during startup
 
+When Codex discovers OAuth endpoints for `[gateway.auth]` or
+`[config_server.oauth]`, it requests all scopes listed in the protected
+resource's `scopes_supported` field. If the field is absent, Codex requests
+no scopes. Set `scopes` in the same TOML table to override that list, or
+set `scopes = []` to request none. Explicit authorization and token URLs
+skip discovery.
+
 `codex app-server --print-startup-config` reads requirements without starting
 the app server. If a required configuration server uses OAuth and needs a new
 grant, the command exits with an error whose `data` contains
@@ -1028,6 +1130,37 @@ workspace. Government workspaces require a separate sign-in.
 
 Use `modelProvider/list` with `{}` to list OpenAI and providers explicitly defined
 under `[model_providers.<id>]` in the effective configuration, including requirements.
+
+Admins can restrict inference by setting `allowed_model_providers` in
+`requirements.toml`. This example lets users choose between Company and OpenAI.
+
+```toml
+allowed_model_providers = ["company", "openai"]
+
+[model_providers.company]
+name = "Company"
+base_url = "https://company.example/v1"
+```
+
+The first ID is the default when nothing else selects a provider. An exact
+`model_provider` requirement pins one allowed ID. An empty list prevents strict
+startup and session creation. Omit the list to keep existing behavior.
+
+Only the built-in `openai` needs no managed definition. With a standalone
+`[config_server]`, deliver the list and definitions together. If you set the
+list locally, Codex needs the default definition before it can fetch policy.
+
+Local provider definitions and `openai_base_url` cannot redirect an allowed
+provider. For ChatGPT routing, put any custom `chatgpt_base_url` in requirements.
+Each provider keeps its own authentication settings.
+
+With a managed `[gateway]`, Codex always includes the enrolled gateway and uses it
+by default. An omitted or empty list allows only that gateway. To offer other
+routes, put their IDs and definitions in the gateway's managed requirements.
+An explicit MDM list takes precedence over the server list. Cloud `config.toml`
+can set a default among approved providers. A required `model_provider` pins one.
+Switching providers leaves policy retrieval on the enrolled gateway.
+
 Clients can filter the complete list by `settings.type === "customGateway"`.
 `defaultProviderId` reports the selected default even if it has no provider table.
 `canChangeDefault` accounts for required selection and higher-precedence overrides.

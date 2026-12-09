@@ -137,6 +137,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tracing::instrument;
@@ -372,6 +373,16 @@ impl McpRefreshReason {
             Self::InstalledPluginMetadata(_) => "installed_plugin_metadata",
         }
     }
+}
+
+/// Where managed network policy can be enforced for threads created by this host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkProxyHosting {
+    /// Host a local proxy and support executor-local proxies for remote commands.
+    #[default]
+    Local,
+    /// Keep policy and approvals here, and require the executor to host the proxy.
+    ExecutorOnly,
 }
 
 /// [`ThreadManager`] is responsible for creating threads and maintaining
@@ -667,6 +678,8 @@ pub(crate) struct ResumeThreadWithHistoryOptions {
 /// `Arc` reference that can be downgraded to by `LocalAgentControl` while preventing every single
 /// function to require an `Arc<&Self>`.
 pub(crate) struct ThreadManagerState {
+    /// Keep approved changes in order through the optional write to the shared config.
+    pub(crate) settings_update: Semaphore,
     // Eviction updates this registry and residency together, locking the registry first.
     pub(crate) threads: ThreadRegistry,
     guardian_policy_loader: Option<Arc<dyn GuardianPolicyLoader>>,
@@ -684,6 +697,7 @@ pub(crate) struct ThreadManagerState {
     skills_service: Arc<HostSkillsService>,
     plugins_manager: Arc<PluginsManager>,
     mcp_manager: Arc<McpManager>,
+    network_proxy_hosting: NetworkProxyHosting,
     code_mode_session_provider: Arc<dyn CodeModeSessionProvider>,
     pub(crate) extensions: Arc<ExtensionRegistry<Config>>,
     user_instructions_provider: Arc<dyn UserInstructionsProvider>,
@@ -774,6 +788,7 @@ impl ThreadManager {
             };
         Self {
             state: Arc::new(ThreadManagerState {
+                settings_update: Semaphore::new(/*permits*/ 1),
                 threads: ThreadRegistry::default(),
                 guardian_policy_loader: None,
                 shared_thread_instructions: Default::default(),
@@ -788,6 +803,7 @@ impl ThreadManager {
                 skills_service,
                 plugins_manager,
                 mcp_manager,
+                network_proxy_hosting: NetworkProxyHosting::default(),
                 code_mode_session_provider,
                 extensions,
                 user_instructions_provider,
@@ -853,6 +869,15 @@ impl ThreadManager {
             unreachable!("agent controller factory must be set before thread manager is shared");
         };
         state.agent_control_factory = Some(Arc::new(move |thread_id| Box::pin(factory(thread_id))));
+        self
+    }
+
+    /// Set this before sharing the manager. Executor-only hosts cannot proxy local commands.
+    pub fn with_network_proxy_hosting(mut self, hosting: NetworkProxyHosting) -> Self {
+        let Some(state) = Arc::get_mut(&mut self.state) else {
+            unreachable!("network proxy hosting must be set before the thread manager is shared");
+        };
+        state.network_proxy_hosting = hosting;
         self
     }
 
@@ -1011,6 +1036,7 @@ impl ThreadManager {
         let agent_graph_store = local_agent_graph_store_from_state_db(state_db.as_ref());
         Self {
             state: Arc::new(ThreadManagerState {
+                settings_update: Semaphore::new(/*permits*/ 1),
                 runtime_auth,
                 threads: ThreadRegistry::default(),
                 guardian_policy_loader: None,
@@ -1037,6 +1063,7 @@ impl ThreadManager {
                 skills_service,
                 plugins_manager,
                 mcp_manager,
+                network_proxy_hosting: NetworkProxyHosting::default(),
                 code_mode_session_provider: Arc::new(DisabledCodeModeSessionProvider),
                 extensions: empty_extension_registry(),
                 user_instructions_provider: Arc::new(
@@ -1834,9 +1861,7 @@ impl ThreadManager {
                 "live internal threads can only be removed by their owner".to_owned(),
             ));
         }
-        Ok(threads.remove(thread_id).inspect(|thread| {
-            thread.session.services.mcp_runtime.revoke_ema();
-        }))
+        Ok(ThreadRegistry::remove(&mut threads, thread_id))
     }
 
     /// Removes a thread only if `thread_id` still maps to `expected`.
@@ -1889,9 +1914,7 @@ impl ThreadManager {
 
         let mut tracked_threads = self.state.threads.write().await;
         for thread_id in &report.completed {
-            if let Some(thread) = tracked_threads.remove(thread_id) {
-                thread.session.services.mcp_runtime.revoke_ema();
-            }
+            ThreadRegistry::remove(&mut tracked_threads, thread_id);
         }
 
         report
@@ -2347,9 +2370,7 @@ impl ThreadManagerState {
             .get(thread_id)
             .is_some_and(|thread| Arc::ptr_eq(thread, expected))
         {
-            threads.remove(thread_id).inspect(|thread| {
-                thread.session.services.mcp_runtime.revoke_ema();
-            })
+            ThreadRegistry::remove(&mut threads, thread_id)
         } else {
             None
         }
@@ -2357,13 +2378,8 @@ impl ThreadManagerState {
 
     /// Remove a thread from the manager by ID, returning it when present.
     pub(crate) async fn remove_thread(&self, thread_id: &ThreadId) -> Option<Arc<CodexThread>> {
-        self.threads
-            .write()
-            .await
-            .remove(thread_id)
-            .inspect(|thread| {
-                thread.session.services.mcp_runtime.revoke_ema();
-            })
+        let mut threads = self.threads.write().await;
+        ThreadRegistry::remove(&mut threads, thread_id)
     }
 
     pub(crate) async fn effective_multi_agent_version_for_spawn(
@@ -2797,7 +2813,20 @@ impl ThreadManagerState {
                 "thread store create preparation requires a persisted new thread".to_string(),
             ));
         }
-        let inherited_environments = captured_environments.or(inherited_environments);
+        let mut inherited_environments = captured_environments.or(inherited_environments);
+        if let Some(ids) = initial_history.resumed_spawn_environment_ids() {
+            let mut limit = ids.to_vec();
+            if let Some(parent_ids) = &config.spawn_environment_ids {
+                limit.retain(|id| parent_ids.contains(id));
+            }
+            // On resume, limit the parent's environments to those granted to the child.
+            if let Some(snapshot) = &mut inherited_environments {
+                snapshot
+                    .environments
+                    .retain(|env| limit.contains(&env.selection().environment_id));
+            }
+            config.spawn_environment_ids = Some(limit);
+        }
         let session_source = session_source.unwrap_or_else(|| self.session_source.clone());
         if let Some(parent_id) = parent_thread_id
             && thread_extension_init
@@ -2905,8 +2934,7 @@ impl ThreadManagerState {
                         thread,
                     });
                 }
-                threads.remove(&resumed.conversation_id);
-                thread.session.services.mcp_runtime.revoke_ema();
+                ThreadRegistry::remove(&mut threads, &resumed.conversation_id);
             }
         }
         if !session_source.is_internal()
@@ -3220,6 +3248,7 @@ impl ThreadManagerState {
             skills_service: Arc::clone(&self.skills_service),
             plugins_manager,
             mcp_manager,
+            network_proxy_hosting: self.network_proxy_hosting,
             code_mode_session_provider: Arc::clone(&self.code_mode_session_provider),
             extensions,
             conversation_history: initial_history,

@@ -135,6 +135,7 @@ pub fn model_info_from_slug(slug: &str) -> ModelInfo {
         experimental_supported_tools: Vec::new(),
         input_modalities: default_input_modalities(),
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -148,6 +149,7 @@ pub fn model_info_from_slug(slug: &str) -> ModelInfo {
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
     }
 }
 

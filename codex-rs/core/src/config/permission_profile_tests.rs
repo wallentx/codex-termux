@@ -375,9 +375,7 @@ async fn persisted_permissions_initialize_proxy_with_expandable_managed_allowlis
     )?;
     let proxy = codex_network_proxy::NetworkProxy::builder()
         .state(Arc::new(state))
-        .managed_by_codex(/*managed_by_codex*/ false)
-        .build()
-        .await?;
+        .build_for_executor()?;
     proxy.add_allowed_domain("newly-approved.example").await?;
     assert_eq!(
         proxy.current_cfg().await?.allowed_domains(),
@@ -1237,7 +1235,7 @@ async fn empty_config_defaults_to_builtin_profile_for_trusted_project(
 }
 
 #[tokio::test]
-async fn empty_config_defaults_to_builtin_profile_for_untrusted_project() -> std::io::Result<()> {
+async fn untrusted_project_approval_and_permission_defaults() -> std::io::Result<()> {
     let codex_home = TempDir::new()?;
     let cwd = TempDir::new()?;
     let project_key = cwd.path().to_string_lossy().to_string();
@@ -1257,38 +1255,34 @@ async fn empty_config_defaults_to_builtin_profile_for_untrusted_project() -> std
     )
     .await?;
 
-    let policy = config.permissions.file_system_sandbox_policy();
-    assert_eq!(
-        config
-            .permissions
-            .active_permission_profile()
-            .as_ref()
-            .map(|active| active.id.as_str()),
-        Some(if cfg!(target_os = "windows") {
-            BUILT_IN_PERMISSION_PROFILE_READ_ONLY
-        } else {
-            BUILT_IN_PERMISSION_PROFILE_WORKSPACE
-        })
-    );
-    assert!(
-        policy.can_read_local_path_with_cwd(cwd.path(), cwd.path()),
-        "expected untrusted project fallback to allow reads, policy: {policy:?}"
-    );
-    if cfg!(target_os = "windows") {
-        assert!(
-            !policy.can_write_local_path_with_cwd(cwd.path(), cwd.path()),
-            "expected untrusted project fallback to stay read-only without Windows sandbox support, policy: {policy:?}"
-        );
+    let (profile_id, profile) = if cfg!(target_os = "windows") {
+        (
+            BUILT_IN_PERMISSION_PROFILE_READ_ONLY,
+            PermissionProfile::read_only(),
+        )
     } else {
-        assert!(
-            policy.can_write_local_path_with_cwd(cwd.path(), cwd.path()),
-            "expected untrusted project fallback to use :workspace, policy: {policy:?}"
-        );
-        assert!(
-            !policy.can_write_local_path_with_cwd(&cwd.path().join(".codex"), cwd.path()),
-            "expected :workspace metadata carveouts, policy: {policy:?}"
-        );
-    }
+        (
+            BUILT_IN_PERMISSION_PROFILE_WORKSPACE,
+            PermissionProfile::workspace_write(),
+        )
+    };
+    assert_eq!(
+        config.permissions.approval_policy.value(),
+        AskForApproval::UnlessTrusted
+    );
+    assert_eq!(
+        config.permissions.active_permission_profile(),
+        Some(ActivePermissionProfile::new(profile_id))
+    );
+    assert_eq!(config.permissions.permission_profile(), &profile);
+
+    let policy = config.permissions.file_system_sandbox_policy();
+    assert!(policy.can_read_local_path_with_cwd(cwd.path(), cwd.path()));
+    assert_eq!(
+        policy.can_write_local_path_with_cwd(cwd.path(), cwd.path()),
+        !cfg!(target_os = "windows")
+    );
+    assert!(!policy.can_write_local_path_with_cwd(&cwd.path().join(".codex"), cwd.path()));
     Ok(())
 }
 

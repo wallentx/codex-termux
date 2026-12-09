@@ -103,7 +103,7 @@ async fn ema_auth_statuses_do_not_wait_for_account_refresh() -> anyhow::Result<(
         Duration::from_secs(5),
         compute_auth_statuses(
             servers.iter(),
-            OAuthCredentialsStoreMode::File,
+            OAuthCredentialsStoreMode::Disabled,
             AuthKeyringBackendKind::default(),
             Some(&auth),
             Some(&manager),
@@ -132,6 +132,7 @@ async fn status_snapshot_only_downgrades_oauth_and_ema_authentication_failures()
     let auth_failure = StartupOutcomeError::Failed {
         error: "OAuth refresh token was rejected".to_string(),
         is_authentication_required: true,
+        http_status: None,
         is_ema_authentication_required: false,
         shutdown: None,
     };
@@ -150,6 +151,7 @@ async fn status_snapshot_only_downgrades_oauth_and_ema_authentication_failures()
             Some(StartupOutcomeError::Failed {
                 error: "provider temporarily unavailable".to_string(),
                 is_authentication_required: false,
+                http_status: None,
                 is_ema_authentication_required: false,
                 shutdown: None,
             }),

@@ -22,6 +22,42 @@ pub(crate) struct ActivityTranscriptLines {
     pub(crate) disclosure: Option<ActivityDisclosure>,
 }
 
+impl ActivityTranscriptLines {
+    pub(crate) fn from_cell(
+        active: Option<&dyn HistoryCell>,
+        mode: HistoryRenderMode,
+        width: u16,
+        expanded: bool,
+        mut auxiliary: Vec<HyperlinkLine>,
+    ) -> Option<Self> {
+        let has_activity = mode == HistoryRenderMode::Rich
+            && active.is_some_and(|cell| !cell.activity_ids().is_empty());
+        let activity = active.map_or_else(Vec::new, |cell| {
+            if expanded && has_activity {
+                cell.expanded_hyperlink_lines(width)
+            } else {
+                crate::history_cell::fullscreen_session_lines(
+                    cell, width, /*detailed*/ false, mode,
+                )
+            }
+        });
+        let disclosure = active
+            .filter(|_| has_activity)
+            .and_then(|cell| cell.activity_disclosure(width));
+        if activity.is_empty() && auxiliary.is_empty() {
+            return None;
+        }
+        if !activity.is_empty() && !auxiliary.is_empty() {
+            auxiliary.insert(/*index*/ 0, HyperlinkLine::from(""));
+        }
+        Some(Self {
+            activity,
+            auxiliary,
+            disclosure,
+        })
+    }
+}
+
 /// Keep disclosure controls outside selectable source without rendering hidden details.
 pub(super) fn activity_layout(
     mut lines: ActivityTranscriptLines,
@@ -67,7 +103,14 @@ fn cell_content_layout(
     mode: HistoryRenderMode,
     presentation: CellPresentation,
     shortcut: Option<ShortcutHint>,
+    dot_cell_size: Option<(u32, u32)>,
 ) -> TextLayout {
+    if (presentation.detailed || mode == HistoryRenderMode::Rich)
+        && let Some(layout) =
+            TextLayout::from_dot_source(cell, width, presentation.image_protocol, dot_cell_size)
+    {
+        return layout;
+    }
     if presentation.disclosure {
         activity_layout(
             ActivityTranscriptLines {
@@ -107,6 +150,8 @@ pub(super) struct LayoutCache {
     document_resize_preview: bool,
     frame: u64,
     render_state: Option<RenderState>,
+    #[cfg(test)]
+    dot_test_size: Option<Option<(u32, u32)>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -142,6 +187,11 @@ pub(super) struct CellPresentation {
 }
 
 impl TranscriptView {
+    fn rich_image_protocol(&self, mode: HistoryRenderMode) -> Option<crate::pets::ImageProtocol> {
+        self.image_protocol
+            .filter(|_| mode == HistoryRenderMode::Rich)
+    }
+
     fn content_presentation(
         &mut self,
         cell: &dyn HistoryCell,
@@ -164,9 +214,7 @@ impl TranscriptView {
             expanded: disclosure && (full_content || manually_expanded),
             disclosure,
             detailed: full_content,
-            image_protocol: self
-                .image_protocol
-                .filter(|_| mode == HistoryRenderMode::Rich && reveal_image),
+            image_protocol: self.rich_image_protocol(mode).filter(|_| reveal_image),
         }
     }
 
@@ -182,12 +230,41 @@ impl TranscriptView {
         }
         let key = self.entry_key(cells, index);
         if let Some(layout) = self.search.match_layout(key) {
-            if self.selection.is_none() && layout.tool_image.is_some() && layout.image.is_none() {
+            if layout.tool_image.is_some() {
+                return Some(self.refit_tool_image(&layout));
+            }
+            if self.stale_dot_size(&layout) {
                 return self.entry_layout(cells, index, /*full_content*/ true);
             }
             return Some(layout);
         }
         self.base_layout(cells, index)
+    }
+
+    // Keep the held text revision, disclosure and selection offsets while
+    // refreshing raster geometry and file contents through the image cache.
+    fn refit_tool_image(&mut self, held: &Arc<TextLayout>) -> Arc<TextLayout> {
+        let Some(mut request) = held.tool_image.clone() else {
+            return Arc::clone(held);
+        };
+        request.cell_size = self.cache.cell_size();
+        let image = if held.width > 2 {
+            self.cache.images.fitted(&request, held.width - 2)
+        } else {
+            None
+        };
+        let unchanged_image = match (&held.image, &image) {
+            (Some(previous), Some(current)) => Arc::ptr_eq(previous, current),
+            (None, None) => true,
+            _ => false,
+        };
+        if held.tool_image.as_ref() == Some(&request) && unchanged_image {
+            return Arc::clone(held);
+        }
+        let mut layout = held.rewrap(held.width);
+        layout.tool_image = Some(request);
+        layout.image = image;
+        Arc::new(layout)
     }
 
     /// Resolve manual disclosure and retained revisions, without Find's temporary expansion.
@@ -200,19 +277,36 @@ impl TranscriptView {
         let key = self.entry_key(cells, index);
         if let Some(layout) = self
             .snapshot()
-            .and_then(|snapshot| snapshot.pinned.get(&key))
-            // Refresh previews after selection releases the pinned text layout.
-            .filter(|layout| {
-                self.selection.is_some()
-                    || (!layout.has_markdown_images && layout.tool_image.is_none())
+            // Use the same frozen Dot source with the current frame's file rows.
+            .filter(|_| {
+                cells
+                    .get(index)
+                    .and_then(|cell| crate::dot::irc::DotMessageCell::from_cell(cell.as_ref()))
+                    .is_none_or(|dot| !dot.has_files())
             })
+            .and_then(|snapshot| snapshot.pinned.get(&key))
+            // Inline markdown images still refresh after selection releases.
+            .filter(|layout| self.selection.is_some() || !layout.has_markdown_images)
+            .cloned()
         {
-            return Some(Arc::clone(layout));
+            if layout.tool_image.is_some() {
+                return Some(self.refit_tool_image(&layout));
+            }
+            return Some(layout);
         }
         if index == cells.len() && self.snapshot().is_some() {
             return None;
         }
         self.current_layout(cells, index)
+    }
+
+    /// Find can retain rows after the frame cache has refit its images.
+    fn stale_dot_size(&self, layout: &TextLayout) -> bool {
+        layout.dot_frame.as_ref().is_some_and(|frame| {
+            !frame.files.is_empty()
+                && (frame.cell_size != self.cache.cell_size()
+                    || frame.protocol != self.rich_image_protocol(self.mode))
+        })
     }
 
     /// Resolve the current revision without a reader's retained snapshot.
@@ -278,6 +372,7 @@ impl TranscriptView {
             .disclosure
             .keymap
             .primary_hint(KeymapContext::Global, "open_transcript");
+        let dot_cell_size = self.cache.cell_size();
         let shares_prompt_background = is_rich_user_prompt(cell.as_ref(), mode)
             && (0..index)
                 .rev()
@@ -304,6 +399,7 @@ impl TranscriptView {
                                 mode,
                                 previous_presentation,
                                 shortcut,
+                                dot_cell_size,
                             )
                         })
                 })
@@ -313,7 +409,8 @@ impl TranscriptView {
         presentation.shares_prompt_background = shares_prompt_background;
         presentation.turn_tip_space = self.turn_tip_key == Some(EntryKey::cell(cell));
         Some(self.cache.get(cell, width, presentation, || {
-            let mut layout = cell_content_layout(cell, width, mode, presentation, shortcut);
+            let mut layout =
+                cell_content_layout(cell, width, mode, presentation, shortcut, dot_cell_size);
             if shares_prompt_background {
                 layout = layout.without_leading_blank_row();
             }
@@ -347,7 +444,7 @@ impl LayoutCache {
         })
     }
 
-    pub(super) fn begin_frame(&mut self, viewport_height: u16) {
+    pub(super) fn begin_frame(&mut self, viewport_height: u16, cell_size: Option<(u32, u32)>) {
         self.viewport_height = viewport_height;
         self.trim_to_viewport();
         self.frame = self.frame.wrapping_add(/*rhs*/ 1);
@@ -357,7 +454,12 @@ impl LayoutCache {
             foreground: crate::terminal_palette::default_fg(),
             background: crate::terminal_palette::default_bg(),
             color_level: crate::terminal_palette::stdout_color_level(),
-            cell_size: crate::transcript_image::terminal_cell_size(),
+            cell_size,
+        };
+        #[cfg(test)]
+        let state = RenderState {
+            cell_size: self.dot_test_size.unwrap_or(state.cell_size),
+            ..state
         };
         if self.render_state.as_ref() != Some(&state) {
             self.entries.clear();
@@ -407,7 +509,6 @@ impl LayoutCache {
         if !presentation.summarized
             && let Some(protocol) = presentation.image_protocol
             && width > 2
-            && (protocol != crate::pets::ImageProtocol::Sixel || self.cell_size().is_some())
             && let Some(path) = cell.image_path()
         {
             use crate::transcript_image::PreviewKind;
@@ -515,6 +616,12 @@ impl LayoutCache {
             entry.layout.text().len()
                 + entry.layout.mapping_bytes
                 + images::retained_bytes(&entry.layout)
+                + entry
+                    .layout
+                    .embedded_images
+                    .iter()
+                    .map(|(_, _, image)| image.pixels.len())
+                    .sum::<usize>()
                 + entry
                     .layout
                     .image

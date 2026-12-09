@@ -844,7 +844,7 @@ async fn guardian_review_recovers_after_compaction(
         "type": "json_schema",
         "name": "codex_output_schema",
         "strict": false,
-        "schema": codex_guardian_reviewer::guardian_output_schema(),
+        "schema": codex_guardian_reviewer::guardian_output_schema(/*deny_threshold_basis_points*/ None),
     });
     assert_eq!(
         guardian_requests
@@ -1214,6 +1214,7 @@ async fn guardian_session_prewarms_and_is_reused_for_first_review(
         .with_auth(auth)
         .with_config(move |config| {
             config.model_provider.base_url = Some(backend_base_url);
+            config.guardian_sync_elastic_budget = None;
             let rules_dir = config.codex_home.join("rules");
             fs::create_dir_all(&rules_dir).expect("create execution policy directory");
             let policy_justification = format!(
@@ -1505,6 +1506,7 @@ async fn guardian_node_repl_policy_follows_production_approval_path(
                 .as_mut()
                 .expect("reviewer model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: node_repl_policy.map(Into::into),
@@ -1520,6 +1522,7 @@ async fn guardian_node_repl_policy_follows_production_approval_path(
                 .as_mut()
                 .expect("acting model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: Some("Acting-model REPL policy.".into()),
@@ -2033,6 +2036,7 @@ async fn guardian_reviews_delayed_and_new_actions_after_catalog_refresh() -> Res
         .as_mut()
         .unwrap()
         .auto_review = Some(AutoReviewMessages {
+        deny_threshold_basis_points: None,
         policy: Some("refreshed policy".into()),
         policy_template: Some("refreshed template: {{ tenant_policy_config }}".into()),
         node_repl_policy: None,
@@ -2653,6 +2657,7 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
                 .as_mut()
                 .expect("reviewer model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: None,
@@ -2667,6 +2672,7 @@ async fn guardian_denial_rejects_tool_call_with_rationale(
                 .as_mut()
                 .expect("acting model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: None,
@@ -3018,6 +3024,7 @@ async fn guardian_timeout_rejects_tool_call_with_acting_model_instructions(
                 .as_mut()
                 .expect("acting model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: None,

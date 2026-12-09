@@ -240,6 +240,58 @@ async fn startup_fixture() -> (tempfile::TempDir, Config, ThreadManager) {
     (home, config, manager)
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn executor_only_masking_skips_local_shell_snapshots_across_profile_changes()
+-> anyhow::Result<()> {
+    use codex_protocol::models::PermissionProfile;
+
+    let (home, mut config, manager) = startup_fixture().await;
+    config.features.enable(Feature::ShellSnapshot)?;
+    config.features.disable(Feature::ShellSnapshotV2)?;
+    config.features.enable(Feature::CredentialMasking)?;
+    config
+        .permissions
+        .set_permission_profile(PermissionProfile::workspace_write())?;
+    let mut network = codex_network_proxy::NetworkProxyConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    network.set_credential_broker_enabled(/*enabled*/ true);
+    config.permissions.network = Some(
+        crate::config::NetworkProxySpec::from_config_and_constraints(
+            network,
+            /*requirements*/ None,
+            config.permissions.permission_profile(),
+        )?,
+    );
+    let manager = manager.with_network_proxy_hosting(NetworkProxyHosting::ExecutorOnly);
+    let started = manager
+        .start_thread_with_user_shell_override_for_tests(
+            config,
+            crate::shell::get_shell_by_model_provided_path(&PathBuf::from("/bin/bash")),
+            ClientMcpExtensions::default(),
+        )
+        .await?;
+    let session = &started.thread.session;
+    let initial = session.services.turn_environments.snapshot().await;
+    let local = initial.resolve_env(/*target*/ None)?;
+    assert!(local.shell_snapshot.clone().await.is_none());
+
+    session
+        .update_settings(SessionSettingsUpdate {
+            permission_profile: Some(PermissionProfile::read_only()),
+            ..Default::default()
+        })
+        .await?;
+    let refreshed = session.services.turn_environments.snapshot().await;
+    let local = refreshed.resolve_env(/*target*/ None)?;
+    assert!(local.shell_snapshot.clone().await.is_none());
+    assert!(!home.path().join("shell_snapshots").exists());
+    started.thread.shutdown_and_wait().await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[expect(
     clippy::await_holding_invalid_type,
@@ -1332,6 +1384,7 @@ fn out_of_range_truncation_drops_pre_user_active_turn_prefix() {
         RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: "turn-2".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: None,
@@ -3786,6 +3839,7 @@ fn interrupted_fork_snapshot_appends_interrupt_boundary() {
             RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: None,
                 turn_id: None,
+                client_turn_id: None,
                 started_at: None,
                 reason: TurnAbortReason::Interrupted,
                 error: None,
@@ -3817,6 +3871,7 @@ fn disabled_interrupted_fork_snapshot_appends_only_interrupt_event() {
             RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: None,
                 turn_id: None,
+                client_turn_id: None,
                 started_at: None,
                 reason: TurnAbortReason::Interrupted,
                 error: None,
@@ -3856,6 +3911,7 @@ fn interrupted_snapshot_is_not_mid_turn() {
         RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: None,
             turn_id: Some("turn-1".to_string()),
+            client_turn_id: None,
             started_at: None,
             reason: TurnAbortReason::Interrupted,
             error: None,
@@ -4043,6 +4099,7 @@ async fn interrupted_fork_snapshot_does_not_synthesize_turn_id_for_legacy_histor
         EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: None,
             turn_id: None,
+            client_turn_id: None,
             started_at: None,
             reason: TurnAbortReason::Interrupted,
             error: None,
@@ -4113,6 +4170,7 @@ async fn interrupted_fork_snapshot_preserves_explicit_turn_metadata() {
                 RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
                     turn_attribution: None,
                     turn_id: "turn-explicit".to_string(),
+                    client_turn_id: None,
                     root_turn_id: Some("root-turn".to_string()),
                     trace_id: None,
                     started_at: Some(100),
@@ -4161,8 +4219,9 @@ async fn interrupted_fork_snapshot_preserves_explicit_turn_metadata() {
                 started_at: Some(100),
                 reason: TurnAbortReason::Interrupted,
                 error: None,
-            completed_at: None,
-            duration_ms: None,
+                completed_at: None,
+                duration_ms: None,
+                ..
             }), .. } if turn_id == "turn-explicit" && root_turn_id == "root-turn"
         )
     }));

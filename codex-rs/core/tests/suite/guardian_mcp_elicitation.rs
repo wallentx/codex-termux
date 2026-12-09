@@ -83,6 +83,8 @@ for line in sys.stdin:
         result = {"protocolVersion": request["params"]["protocolVersion"],
                   "capabilities": {"tools": {}, **({"resources": {}} if resource else {})},
                   "serverInfo": {"name": "guardian-elicitation-test", "version": "1"}}
+    elif method == "tools/list" and len(sys.argv) > 5:
+        result = {"tools": json.loads(sys.argv[5])}
     elif method == "tools/list":
         result = {"tools": [{"name": "browser_js" if browser else "js" if multiple or rewrite else "request_approval",
                   "inputSchema": ({"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}
@@ -391,6 +393,7 @@ async fn server_initiated_mcp_elicitation_can_require_synchronous_auto_review(
                 .as_mut()
                 .expect("acting model messages")
                 .auto_review = Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: None,
                 policy_template: None,
                 node_repl_policy: None,
@@ -627,6 +630,8 @@ impl McpServerContributor<Config> for BrowserMcpServer {
             vec![McpServerContribution::HostedApps {
                 config: Box::new(self.0.clone()),
                 protocol_mode: None,
+                request_hook: None,
+                auth_provider: None,
             }]
         })
     }

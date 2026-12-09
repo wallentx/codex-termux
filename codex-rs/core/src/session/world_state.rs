@@ -14,13 +14,16 @@ use crate::context::world_state::AppsInstructionsState;
 use crate::context::world_state::CollaborationModeState;
 use crate::context::world_state::CompactPermissionsState;
 use crate::context::world_state::ContextWindowGuidanceState;
+use crate::context::world_state::EnvironmentContextMode;
 use crate::context::world_state::EnvironmentsInstructionsState;
 use crate::context::world_state::EnvironmentsState;
 use crate::context::world_state::ManagedDeveloperInstructionsState;
+use crate::context::world_state::ModelCatalogChange;
 use crate::context::world_state::ModelCatalogState;
 use crate::context::world_state::ModelInstructionsState;
 use crate::context::world_state::MultiAgentModeState;
 use crate::context::world_state::MultiAgentUsageHintState;
+use crate::context::world_state::NamespaceFormat;
 use crate::context::world_state::PermissionDescription;
 use crate::context::world_state::PermissionsState;
 use crate::context::world_state::PersistentModeState;
@@ -30,6 +33,7 @@ use crate::context::world_state::ToolsState;
 use crate::context::world_state::TopLevelToolsState;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::format_agent_paths;
+use crate::tools::handlers::list_agent_models::agent_model_listing;
 use crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE;
 use codex_connectors::AppToolPolicyEvaluator;
 use codex_extension_api::WorldStateContributionInput;
@@ -37,6 +41,7 @@ use codex_features::Feature;
 use codex_file_system::FileSystemSandboxContext;
 use codex_history::ResponseItemEnvelope;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
+use codex_models_manager::manager::RefreshStrategy;
 use codex_prompts::ApprovalPromptContext;
 use codex_prompts::ResolvedModelMessages;
 use codex_prompts::render_model_instructions;
@@ -211,11 +216,22 @@ impl Session {
             String::new()
         };
         let mut world_state = WorldState::default();
-        let mut sessions =
-            crate::unified_exec::command_sessions_state(&self.services.unified_exec_manager).await;
-        sessions.polling_unavailable = !step_context
-            .tool_router
-            .exposes_tool(&ToolName::plain("write_stdin"));
+        let sessions = if turn_context
+            .config
+            .features
+            .enabled(Feature::CommandSessionsWorldState)
+        {
+            let mut sessions =
+                crate::unified_exec::command_sessions_state(&self.services.unified_exec_manager)
+                    .await;
+            sessions.polling_unavailable = !step_context
+                .tool_router
+                .exposes_tool(&ToolName::plain("write_stdin"));
+            sessions
+        } else {
+            // Clear any handles already shown before the feature was disabled.
+            Default::default()
+        };
         world_state.add_section(sessions);
         let extension_metrics = super::extension_metrics::from_session_telemetry(
             step_context.session_telemetry.clone(),
@@ -374,24 +390,53 @@ impl Session {
             ));
         }
         if !crate::guardian::is_basic_session_source(&turn_context.session_source) {
-            let send_user_message_async_available = !turn_context.root_capabilities_restricted
-                && step_context
-                    .settings
-                    .model_info
-                    .experimental_supported_tools
-                    .iter()
-                    .any(|tool| tool == "send_user_message_async");
+            let model = &step_context.settings.model_info;
+            let (async_message_tool, approval_request_available) = if model
+                .deferred_message_user_tools
+            {
+                use crate::tools::handlers::request_user_input_spec::MESSAGE_USER_NAMESPACE;
+                use crate::tools::handlers::request_user_input_spec::SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME;
+                let tool = codex_tools::ToolName::namespaced(
+                    MESSAGE_USER_NAMESPACE,
+                    SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME,
+                );
+                (
+                    "message_user.send_message_to_user_async",
+                    step_context.tool_router.exposes_tool(&tool),
+                )
+            } else {
+                (
+                    "functions.send_user_message_async",
+                    !turn_context.root_capabilities_restricted
+                        && model
+                            .experimental_supported_tools
+                            .iter()
+                            .any(|tool| tool == "send_user_message_async"),
+                )
+            };
             world_state.add_section(PersistentModeState::new(
                 turn_context.config.features.persistent_execution_enabled(
                     step_context.settings.effective_reasoning_effort().as_ref(),
                 ),
                 model_messages.persistent_instructions(),
-                send_user_message_async_available,
+                approval_request_available.then_some(async_message_tool),
+                async_message_tool,
             ));
         }
         if turn_context.config.include_environment_context {
             world_state.host_roster_reader = self.host_roster_reader(turn_context).cloned();
-            let current_date = if turn_context.config.include_environment_context_time {
+            let mode = if turn_context
+                .config
+                .features
+                .enabled(Feature::DeferEnvironmentContext)
+            {
+                EnvironmentContextMode::Roster
+            } else {
+                EnvironmentContextMode::Inline
+            };
+            let current_date = if mode == EnvironmentContextMode::Inline
+                && turn_context.config.include_environment_context_time
+            {
                 self.read_clock_for_context(turn_context, "environment_date")
                     .await?
                     .map(|current_time| {
@@ -417,6 +462,7 @@ impl Session {
                     &step_context.environments,
                     current_date,
                     /*mapping*/ None,
+                    mode,
                 )
                 .await?
                 .with_subagents(environment_subagents),
@@ -472,8 +518,18 @@ impl Session {
             .enabled(Feature::DeferredToolWorldState)
             && !preserve_parent_tool_declarations
         {
+            let format = if turn_context
+                .config
+                .features
+                .enabled(Feature::OmitToolNamespaceDescriptions)
+            {
+                NamespaceFormat::NamesOnly
+            } else {
+                NamespaceFormat::WithDescriptions
+            };
             world_state.add_section(ToolsState::new(
                 step_context.tool_router.deferred_tool_namespaces(),
+                format,
                 Arc::clone(&extension_metrics),
             ));
         }
@@ -513,13 +569,21 @@ impl Session {
             super::multi_agents::effective_multi_agent_mode(step_context),
         )
         .with_namespace(v2_namespace.clone());
-        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(step_context) {
+        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(
+            step_context,
+            self.services.local_agent_runtime.subagent_limit_override(),
+        ) {
             let usage_hint =
                 MultiAgentUsageHintState::new(usage_hint_text).with_namespace(v2_namespace.clone());
             multi_agent_mode = multi_agent_mode.with_usage_hint(&usage_hint);
             world_state.add_section(usage_hint);
         }
         world_state.add_section(multi_agent_mode);
+        if step_context.tool_router.exposes_agent_model_lookup() {
+            // Observe mid-turn refreshes without reading the disk cache on every step.
+            let listing = agent_model_listing(self, turn_context, RefreshStrategy::InMemory).await;
+            world_state.add_section(ModelCatalogChange::new(&listing));
+        }
         let spawn_tool = match turn_context.multi_agent_version {
             MultiAgentVersion::Disabled => None,
             MultiAgentVersion::V1 => Some(ToolName::new(
@@ -545,6 +609,10 @@ impl Session {
                     .config
                     .features
                     .enabled(Feature::ModelCatalogInContext)
+                && !turn_context
+                    .config
+                    .features
+                    .enabled(Feature::HideModelCatalogInContext)
             {
                 ModelCatalogState::new(
                     &turn_context.available_models,

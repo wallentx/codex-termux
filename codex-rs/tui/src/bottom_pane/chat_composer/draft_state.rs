@@ -1,14 +1,64 @@
-//! Editable composer draft state kept separate from composer control flow.
+//! Editable composer draft state and restoration of its bound mentions.
 
+use super::find_next_mention_token_range;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use super::ChatComposer;
 use crate::bottom_pane::MentionBinding;
 use crate::bottom_pane::paste_burst::PasteBurst;
 use crate::bottom_pane::textarea::TextArea;
 use crate::bottom_pane::textarea::TextAreaState;
 
+/// How to interpret command prefixes when importing an entire draft.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CommandPrefixHandling {
+    /// Keep a leading bang as text when restoring a draft outside shell mode.
+    pub(super) literal_bang: bool,
+    /// Byte offset in the saved text, including the shell prompt's virtual bang.
+    pub(super) literal_slash: Option<usize>,
+}
+
+impl CommandPrefixHandling {
+    pub(crate) const NO_SHELL: Self = Self {
+        literal_bang: true,
+        literal_slash: None,
+    };
+
+    /// Resolve the slash only after history overrides and message merging have produced the draft.
+    pub(crate) fn for_recall(text: &str, literal: bool) -> Self {
+        let leading = text.trim_start();
+        Self {
+            literal_bang: literal,
+            literal_slash: (literal && leading.starts_with('/'))
+                .then_some(text.len() - leading.len()),
+        }
+    }
+}
+
+impl ChatComposer {
+    /// Returns true if the composer currently contains no user-entered input.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.draft.textarea.is_empty() && !self.draft.is_bash_mode && self.attachments.is_empty()
+    }
+
+    pub(super) fn slash_commands_enabled(&self) -> bool {
+        let textarea = &self.draft.textarea;
+        let starts_with_literal_slash = !self.draft.is_bash_mode
+            && textarea
+                .literal_slash
+                .is_some_and(|slash| textarea.text()[..slash].trim().is_empty());
+        self.config.slash_commands_enabled && !starts_with_literal_slash
+    }
+
+    pub(super) fn is_bang_shell_command(&self) -> bool {
+        self.config.shell_commands_enabled && self.draft.is_bash_mode
+    }
+}
+
 pub(super) struct DraftState {
+    /// Set only for a held character eligible to be painted over the rendered draft.
+    pub(super) preview_started: Option<std::time::Instant>,
     pub(super) textarea: TextArea,
     pub(super) textarea_state: RefCell<TextAreaState>,
     pub(super) is_bash_mode: bool,
@@ -24,8 +74,69 @@ pub(super) struct DraftState {
 }
 
 impl DraftState {
+    pub(super) fn bind_mentions_from_snapshot(&mut self, mention_bindings: Vec<MentionBinding>) {
+        self.mention_bindings.clear();
+        if mention_bindings.is_empty() {
+            return;
+        }
+
+        let text = self.textarea.text().to_string();
+        let mut scan_from = 0usize;
+        let mut pending = mention_bindings.into_iter();
+        while let Some(binding) = pending.next() {
+            let token = format!("{}{}", binding.sigil, binding.mention);
+            let task_mention = crate::task_mentions::valid_thread_path(&binding.path).is_some();
+            let mut range = None;
+            if task_mention || crate::mention_codec::is_cloud_plugin_mention_path(&binding.path) {
+                let mut matching = self
+                    .textarea
+                    .text_element_snapshots()
+                    .into_iter()
+                    .filter(|element| element.range.start >= scan_from && element.text == token);
+                let candidate = matching.next();
+                let later_spans = pending
+                    .as_slice()
+                    .iter()
+                    .filter(|later| {
+                        later.sigil == binding.sigil
+                            && later.mention == binding.mention
+                            && crate::task_mentions::valid_thread_path(&later.path).is_some()
+                    })
+                    .count();
+                range = candidate
+                    .filter(|_| task_mention || matching.count() >= later_spans)
+                    .map(|element| element.range);
+            }
+            if range.is_none() && !task_mention {
+                range = find_next_mention_token_range(text.as_str(), token.as_str(), scan_from);
+            }
+            let Some(range) = range else {
+                continue;
+            };
+
+            let id = if let Some(id) = self.textarea.add_element_range(range.clone()) {
+                Some(id)
+            } else {
+                self.textarea.element_id_for_exact_range(range.clone())
+            };
+
+            if let Some(id) = id {
+                self.mention_bindings.insert(
+                    id,
+                    ComposerMentionBinding {
+                        sigil: binding.sigil,
+                        mention: binding.mention,
+                        path: binding.path,
+                    },
+                );
+                scan_from = range.end;
+            }
+        }
+    }
+
     pub(super) fn new() -> Self {
         Self {
+            preview_started: None,
             textarea: TextArea::new(),
             textarea_state: RefCell::new(TextAreaState::default()),
             is_bash_mode: false,
@@ -37,6 +148,16 @@ impl DraftState {
             skill_completion_space: None,
             mention_bindings: HashMap::new(),
             recent_submission_mention_bindings: Vec::new(),
+        }
+    }
+
+    pub(super) fn command_prefix(&self) -> CommandPrefixHandling {
+        CommandPrefixHandling {
+            literal_bang: !self.is_bash_mode,
+            literal_slash: self
+                .textarea
+                .literal_slash
+                .map(|slash| slash + usize::from(self.is_bash_mode)),
         }
     }
 
