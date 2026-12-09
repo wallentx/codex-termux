@@ -83,7 +83,9 @@ impl PastedImages {
     }
 }
 
+/// Shared clipboard dispatch uses these errors on every platform.
 #[derive(Debug, Clone)]
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub enum PasteImageError {
     ClipboardUnavailable(String),
     NoImage(String),
