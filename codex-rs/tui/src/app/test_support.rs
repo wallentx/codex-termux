@@ -15,6 +15,16 @@ use codex_models_manager::test_support::get_model_offline_for_tests;
 pub(crate) use super::cloud_switch_wait::ClipboardHandoff;
 pub(crate) use super::cloud_switch_wait::wait_for_cloud_switch;
 
+/// Opt in to testing the original Command Center modal through the chat widget.
+pub(super) fn use_modal_agents_overview(app: &mut App) {
+    app.config
+        .features
+        .disable(Feature::TuiWorkspace)
+        .expect("disable TUI workspace for the modal fixture");
+    app.cli_kv_overrides
+        .push(("features.tui_workspace".to_owned(), false.into()));
+}
+
 pub(super) fn enable_side_retention(app: &mut App) -> Result<()> {
     app.config.features.enable(Feature::TuiWorkspace)?;
     app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
@@ -47,13 +57,16 @@ pub(crate) async fn make_test_app() -> Box<App> {
         statusline_metrics: Default::default(),
         provider_writes: HashMap::new(),
         feature_write_lock: Arc::default(),
+        voice_settings_pending: false,
         config_notification_test_generation: 0,
         config_notification_test_pending: None,
         model_catalog: chat_widget.model_catalog(),
         session_telemetry,
         terminal_size_tags: Vec::new(),
+        backend_event_generations: HashMap::new(),
         app_event_tx,
         backend_registry: Default::default(),
+        local_settings: chat_widget.local_settings.clone(),
         chat_widget,
         workspace_command_runner: None,
         backend_preference_context: backend_selection::BackendPreferenceContext::new(
@@ -62,9 +75,9 @@ pub(crate) async fn make_test_app() -> Box<App> {
         ),
         launch_cwd: config.cwd.to_path_buf(),
         runtime_working_directory_override: None,
-        local_settings: crate::local_settings::LocalSettings::from(&config),
         config,
         state_db: None,
+        realtime_call_client: Arc::default(),
         cli_kv_overrides: Vec::new(),
         harness_overrides: ConfigOverrides::default(),
         loader_overrides: LoaderOverrides::without_managed_config_for_tests(),
@@ -72,16 +85,11 @@ pub(crate) async fn make_test_app() -> Box<App> {
         runtime_approval_policy_override: None,
         runtime_approvals_reviewer_override: None,
         runtime_permission_profile_override: None,
-        pending_server_profiles: HashMap::new(),
         file_search,
         transcript_cells: Vec::new(),
         native_history: Default::default(),
-        turn_tips: Default::default(),
         transcript_view: Default::default(),
         conversation_frame: Default::default(),
-        last_rendered_history_tail: None,
-        last_thread_usage_status_cell: None,
-        pending_thread_usage_history_refresh: false,
         overlay: None,
         retained_analytics: None,
         deferred_history_lines: Vec::new(),
@@ -89,6 +97,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         transcript_reflow: TranscriptReflowState::default(),
         initial_history_replay_buffer: None,
         pending_thread_switch_resets: 0,
+        pending_input_drain: None,
         scrollback_has_older_history: false,
         enhanced_keys_supported: false,
         keymap: crate::keymap::RuntimeKeymap::defaults(),
@@ -107,11 +116,10 @@ pub(crate) async fn make_test_app() -> Box<App> {
         app_server_backend_id: None,
         pending_right_click_paste: None,
         right_click_paste_environment: super::right_click_paste::PasteEnvironment {
-            primary: false,
             platform_default: true,
             ssh: false,
             wsl: false,
-            vscode: crate::tui::VscodeDetection::Other,
+            owner: crate::terminal_capabilities::PasteOwner::Application,
         },
         reconnect: Default::default(),
         daemon_cli_executable: None,
@@ -120,38 +128,24 @@ pub(crate) async fn make_test_app() -> Box<App> {
         remote_control_pending: false,
         pending_shutdown_exit_thread_id: None,
         windows_sandbox: WindowsSandboxState::default(),
-        thread_event_channels: HashMap::new(),
-        pending_realtime_speech_replay: HashMap::new(),
-        pending_realtime_transcript_replay: HashMap::new(),
-        realtime_replay_order: VecDeque::new(),
+        threads: Default::default(),
         background_voice: None,
-        background_voice_error: None,
-        temporary_structured_requests: HashMap::new(),
         cloud_title_shutdown: Default::default(),
-        pending_thread_titles: HashMap::new(),
-        thread_event_listener_tasks: HashMap::new(),
-        agent_navigation: AgentNavigationState::default(),
         agents_overview: Default::default(),
-        side_threads: HashMap::new(),
         saved_openings: Default::default(),
-        sidebars: HashMap::new(),
-        side_companions: HashMap::new(),
+        model_preview_load: None,
         zoomed_thread: None,
         exact_sidebar_width: None,
         divider_drag: None,
         pane_resize: None,
         passive_link_drag: None,
         sidebar_press: None,
-        abandoned_side_threads: HashSet::new(),
         active_thread_id: None,
-        active_thread_rx: None,
         primary_thread_id: None,
         last_subagent_backfill_attempt: None,
         primary_session_configured: None,
         pending_primary_events: VecDeque::new(),
-        pending_app_server_requests: PendingAppServerRequests::default(),
         dynamic_tool_status_updates: tokio::sync::broadcast::channel(/*capacity*/ 64).0,
-        dynamic_tool_tasks: HashMap::new(),
         pending_startup_thread_start: false,
         pending_server_version_notice: None,
         pending_open_resume_picker: false,

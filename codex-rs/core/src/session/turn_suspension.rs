@@ -89,7 +89,6 @@ pub(super) async fn suspend_turn_and_shutdown(
         .record_pending_initial_input(
             &task.turn_context,
             &turn.turn_state,
-            task.pending_initial_input,
             /*abort_reason*/ None,
         )
         .await;
@@ -130,7 +129,9 @@ pub(super) async fn stop_tree_member(session: &Arc<Session>) -> bool {
     if let Some(root) = runtime.suspension_root()
         && session.live_thread().is_some()
         && (root == session.thread_id
-            || session.multi_agent_version() == Some(MultiAgentVersion::V2)
+            || session
+                .multi_agent_version()
+                .is_some_and(MultiAgentVersion::uses_v2_runtime)
                 && session
                     .state
                     .lock()

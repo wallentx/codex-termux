@@ -23,7 +23,8 @@ struct ModelCommand {
 }
 
 fn parse_model_command_args(args: &str) -> Result<ModelCommandArgs, String> {
-    let parsed = slash_command_args::parse(args, &["--reasoning", "--speed"], &[], &[])?;
+    let parsed =
+        slash_command_args::parse_settings(args, crate::slash_command::SlashCommand::Model)?;
     if let Some(unexpected) = parsed.positionals.get(1) {
         return Err(format!(
             "Unexpected argument '{unexpected}'. Use '--reasoning=<level>' or '--speed=<tier>'."
@@ -88,24 +89,15 @@ fn resolve_service_tier(
     if speed == "standard" {
         return Ok(Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string()));
     }
-    if speed == "flex" {
-        return Ok(Some("flex".to_string()));
+    if chat.allows_unadvertised_speed(speed) {
+        return Ok(Some(speed.to_owned()));
     }
-    let tier = model
-        .service_tiers
-        .iter()
-        .find(|tier| tier.id == speed || tier.name.eq_ignore_ascii_case(speed))
-        .filter(|tier| chat.config.features.service_tier_enabled(&tier.id));
+    let tier = chat
+        .model_speed_tiers(model)
+        .find(|tier| tier.id == speed || tier.name.eq_ignore_ascii_case(speed));
     tier.map(|tier| Some(tier.id.clone())).ok_or_else(|| {
         let available = std::iter::once("standard".to_string())
-            .chain(std::iter::once("flex".to_string()))
-            .chain(
-                model
-                    .service_tiers
-                    .iter()
-                    .filter(|tier| chat.config.features.service_tier_enabled(&tier.id))
-                    .map(|tier| tier.id.clone()),
-            )
+            .chain(chat.model_speed_tiers(model).map(|tier| tier.id.clone()))
             .collect::<Vec<_>>()
             .join(", ");
         format!(
@@ -134,7 +126,7 @@ fn resolve_model_command(chat: &ChatWidget, args: &str) -> Result<ModelCommand, 
         .clone()
         .unwrap_or_else(|| chat.selected_model().to_owned());
     let Some(model) =
-        chat.model_catalog.models.iter().find(|model| {
+        chat.model_catalog.models().iter().find(|model| {
             model.model == model_name && (args.model.is_none() || model.show_in_picker)
         })
     else {

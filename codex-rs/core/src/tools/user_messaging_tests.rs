@@ -55,7 +55,7 @@ fn capture_keeps_the_first_confirmed_rewritten_message(budgeting: ContextBudgeti
 
 fn messaging_result(name: &str, input: Value, success: bool) -> AnyToolResult {
     AnyToolResult {
-        call_id: "message-call".to_owned(),
+        call_id: "message-call".into(),
         payload: ToolPayload::Function {
             arguments: r#"{"text":"Original question before hooks"}"#.to_owned(),
         },
@@ -67,6 +67,7 @@ fn messaging_result(name: &str, input: Value, success: bool) -> AnyToolResult {
             tool_cwd: None,
             tool_name: HookToolName::new(name),
             tool_use_id: "message-call".to_owned(),
+            parent_tool_use_id: None,
             tool_input: input,
             tool_response: json!({}),
         }),

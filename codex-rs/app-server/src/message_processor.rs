@@ -94,6 +94,7 @@ use codex_feedback::CodexFeedback;
 use codex_goal_extension::GoalService;
 use codex_home::CodexHomeUserInstructionsProvider;
 use codex_login::AuthManager;
+use codex_mcp::ParentMcpBindings;
 use codex_models_manager::manager::ModelCatalogSettings;
 use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_protocol::ThreadId;
@@ -378,11 +379,12 @@ impl MessageProcessor {
                     Arc::clone(&extension_event_sink),
                 ))
             });
-            let startup = codex_core::build_startup_models(
+            let startup = codex_core::build_startup_models_with_runtime_auth(
                 config.as_ref(),
                 auth_manager.clone(),
                 installation_id,
                 Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
+                runtime_auth_slot.unwrap_or_default(),
             );
             let manager = ThreadManager::new(
                 config.as_ref(),
@@ -393,6 +395,7 @@ impl MessageProcessor {
                 thread_extensions(
                     config.as_ref(),
                     ThreadExtensionDependencies {
+                        thread_state_manager: thread_state_manager.clone(),
                         sample_responses: Arc::clone(&sample_responses),
                         event_sink: Arc::clone(&extension_event_sink),
                         auth_manager: auth_manager.clone(),
@@ -423,16 +426,18 @@ impl MessageProcessor {
                 None,
             )
             .with_guardian_policy_loader(Arc::new(config_manager.clone()));
+            let manager = match rpc_transport {
+                AppServerRpcTransport::Stdio => {
+                    manager.with_parent_mcp_bindings(ParentMcpBindings::from_launcher())
+                }
+                AppServerRpcTransport::Websocket | AppServerRpcTransport::InProcess => manager,
+            };
             match code_mode_session_provider {
                 Some(provider) => manager.with_code_mode_session_provider(provider),
                 None => manager,
             }
         });
         let runtime_auth = thread_manager.runtime_auth_manager();
-        if let (Some(slot), Some(runtime)) = (runtime_auth_slot, &runtime_auth) {
-            // Analytics starts before the harness. Bind its requests to the harness registration.
-            slot.get_or_init(|| Arc::clone(runtime));
-        }
         let model_catalog = Arc::new(crate::model_catalog::ModelCatalog::new(
             config_manager.clone(),
             startup_cwd,
@@ -1482,7 +1487,12 @@ impl MessageProcessor {
             }
             ClientRequest::ThreadSample { params, .. } => self
                 .thread_processor
-                .thread_sample(params, Arc::clone(&session.rpc_gate), request_context)
+                .thread_sample(
+                    &request_id,
+                    params,
+                    Arc::clone(&session.rpc_gate),
+                    request_context,
+                )
                 .await
                 .map(|response| Some(response.into())),
             ClientRequest::ThreadSampleCancel { params, .. } => {
@@ -2069,6 +2079,12 @@ impl MessageProcessor {
             }
             ClientRequest::GetAccountTokenUsage { params, .. } => {
                 self.account_processor.get_account_token_usage(params).await
+            }
+            ClientRequest::AccountVoiceSettingsRead { .. } => {
+                self.account_processor.read_voice_settings().await
+            }
+            ClientRequest::AccountVoiceSettingsWrite { params, .. } => {
+                self.account_processor.write_voice_settings(params).await
             }
             ClientRequest::GetWorkspaceMessages { .. } => {
                 self.account_processor.get_workspace_messages().await

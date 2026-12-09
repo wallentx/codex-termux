@@ -1914,6 +1914,7 @@ async fn send_provider_auth_request(server: &MockServer, auth: ModelProviderAuth
         name: "corp".into(),
         base_url: Some(format!("{}/v1", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,
@@ -2150,6 +2151,10 @@ async fn chatgpt_auth_sends_correct_request() {
     assert_eq!(request_originator, originator().value);
     assert_eq!(request_authorization, "Bearer Access Token");
     assert_eq!(request_chatgpt_account_id, "account_id");
+    assert_eq!(
+        request.header(codex_core::X_CODEX_INSTALLATION_ID_HEADER),
+        None
+    );
     assert_codex_client_metadata(
         &request_body,
         installation_id.as_str(),
@@ -3027,9 +3032,6 @@ async fn configured_reasoning_summary_is_sent() -> anyhow::Result<()> {
     let TestCodex { codex, .. } = test_codex()
         .with_config(|config| {
             config.model_reasoning_summary = Some(ReasoningSummary::Concise);
-            let _ = config
-                .features
-                .enable(Feature::ConcurrentReasoningSummaries);
         })
         .build(&server)
         .await?;
@@ -3624,6 +3626,7 @@ async fn azure_responses_request_does_not_store_and_preserves_prefixed_item_ids(
         name: "azure".into(),
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,
@@ -4469,6 +4472,7 @@ async fn azure_overrides_assign_properties_used_for_responses_url() {
         name: "custom".to_string(),
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         // Reuse the existing environment variable to avoid using unsafe code
         env_key: Some(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string()),
         experimental_bearer_token: None,
@@ -4560,6 +4564,7 @@ async fn env_var_overrides_loaded_auth() {
         name: ModelProviderInfo::create_openai_provider(/*base_url*/ None).name,
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         // Reuse the existing environment variable to avoid using unsafe code
         env_key: Some(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string()),
         query_params: Some(std::collections::HashMap::from([(
@@ -4576,7 +4581,10 @@ async fn env_var_overrides_loaded_auth() {
             "Custom-Header".to_string(),
             "Value".into(),
         )])),
-        env_http_headers: None,
+        env_http_headers: Some(std::collections::HashMap::from([(
+            "X-Codex-Exclude-Stream-Fields".to_string(),
+            EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string(),
+        )])),
         request_max_retries: None,
         stream_max_retries: None,
         stream_idle_timeout_ms: None,
@@ -4621,6 +4629,10 @@ async fn env_var_overrides_loaded_auth() {
         .find(|request| request.url.path() == "/openai/responses")
         .expect("missing provider request");
     assert_eq!(request.headers.get(X_CODEX_ROUTING_HINT_HEADER), None);
+    assert_eq!(
+        request.headers["x-codex-exclude-stream-fields"],
+        std::env::var(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE).unwrap()
+    );
 }
 
 fn create_dummy_codex_auth() -> CodexAuth {

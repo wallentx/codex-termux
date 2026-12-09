@@ -7,6 +7,7 @@ use crate::tools::executed_tool_calls::PendingResultBody;
 use crate::turn_diff_tracker::TurnDiffTracker;
 use crate::unified_exec::output::CapturedStream;
 use crate::unified_exec::resolve_max_tokens;
+use codex_code_mode::CodeModeToolResult;
 use codex_extension_api::ToolCallOutcome;
 use codex_protocol::ResponseItemId;
 use codex_protocol::mcp::CallToolResult;
@@ -17,6 +18,7 @@ use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::ToolResultMetadata;
 use codex_protocol::models::function_call_output_content_items_to_text;
+use codex_tool_call_id::ToolCallId;
 use codex_tools::LoadableToolSpec;
 use codex_tools::ToolName;
 use codex_utils_audio::estimate_tool_audio_tokens;
@@ -89,10 +91,13 @@ impl ToolEnvironments {
 
     pub(crate) fn single_id(&self) -> Option<&str> {
         match self {
-            Self::Arguments(args) => match args.as_slice() {
-                [(_, env)] => Some(&env.selection.environment_id),
-                _ => None,
-            },
+            Self::Arguments(args) => {
+                let mut ids = args
+                    .iter()
+                    .map(|(_, env)| env.selection.environment_id.as_str());
+                let first = ids.next()?;
+                ids.all(|id| id == first).then_some(first)
+            }
             Self::Terminal(terminal) => Some(&terminal.environment_id),
             Self::Mcp { owner, .. } => owner.as_deref(),
             Self::All => None,
@@ -100,12 +105,15 @@ impl ToolEnvironments {
     }
 
     pub(crate) fn hook_ids(&self) -> Vec<&str> {
+        if let Some(id) = self.single_id() {
+            return vec![id];
+        }
         match self {
             Self::Arguments(args) => args
                 .iter()
                 .map(|(_, env)| env.selection.environment_id.as_str())
                 .collect(),
-            _ => self.single_id().into_iter().collect(),
+            _ => Vec::new(),
         }
     }
 }
@@ -118,7 +126,7 @@ pub struct ToolInvocation {
     pub(crate) step_context: Arc<StepContext>,
     pub cancellation_token: CancellationToken,
     pub tracker: SharedTurnDiffTracker,
-    pub call_id: String,
+    pub call_id: ToolCallId,
     pub tool_name: ToolName,
     pub source: ToolCallSource,
     pub payload: ToolPayload,
@@ -126,6 +134,10 @@ pub struct ToolInvocation {
     pub native_call: Option<Arc<ResponseItem>>,
     /// Captured before PreToolUse and retained across input rewrites.
     pub(crate) environments: ToolEnvironments,
+}
+
+impl codex_tools::ToolInput for ToolInvocation {
+    type Call<'a> = Self;
 }
 
 /// Identity of the model call that started a tool invocation, retained across code-mode waits.
@@ -157,7 +169,7 @@ impl ToolInvocation {
             .find_map(|item| match item {
                 ResponseItem::FunctionCall { id, call_id, .. }
                 | ResponseItem::CustomToolCall { id, call_id, .. }
-                    if call_id == &self.call_id =>
+                    if call_id == self.call_id.as_str() =>
                 {
                     id.clone()
                 }
@@ -214,8 +226,12 @@ impl ToolOutput for McpToolOutput {
         }
     }
 
-    fn code_mode_result(&self, payload: &ToolPayload) -> JsonValue {
+    fn code_mode_result(&self, payload: &ToolPayload) -> CodeModeToolResult {
         self.result.code_mode_result(payload)
+    }
+
+    fn mcp_result(&self) -> Option<&CallToolResult> {
+        Some(&self.result)
     }
 
     fn tool_result_metadata(&self) -> ToolResultMetadata {
@@ -343,10 +359,6 @@ impl FunctionToolOutput {
             post_tool_use_response: None,
         }
     }
-
-    pub fn into_text(self) -> String {
-        function_call_output_content_items_to_text(&self.body).unwrap_or_default()
-    }
 }
 
 impl ToolOutput for FunctionToolOutput {
@@ -401,13 +413,34 @@ impl ToolOutput for ApplyPatchToolOutput {
         Some(JsonValue::String(self.text.clone()))
     }
 
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        JsonValue::Object(serde_json::Map::new())
+    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
+        CodeModeToolResult::from(JsonValue::Object(serde_json::Map::new()))
     }
 }
 
 pub struct AbortedToolOutput {
     pub message: String,
+}
+
+impl AbortedToolOutput {
+    pub(crate) fn by_user(tool_name: &ToolName, secs: f32) -> Self {
+        if tool_name.is_default_namespace() && tool_name.name == "exec_command" {
+            return Self::exec_command(secs);
+        }
+        Self::user(secs)
+    }
+
+    pub(crate) fn user(secs: f32) -> Self {
+        Self {
+            message: format!("aborted by user after {secs:.1}s"),
+        }
+    }
+
+    pub(crate) fn exec_command(secs: f32) -> Self {
+        Self {
+            message: format!("Wall time: {secs:.1} seconds\naborted by user"),
+        }
+    }
 }
 
 impl ToolOutput for AbortedToolOutput {
@@ -456,8 +489,8 @@ pub struct ExecCommandToolOutput {
     pub exit_code: Option<i32>,
     pub original_token_count: Option<usize>,
     pub hook_command: Option<String>,
-    /// Local execution cwd retained for PostToolUse, independent of the collecting
-    /// turn. Remote commands leave this unset to retain the host hook cwd.
+    /// Effective execution cwd retained for PostToolUse, independent of the collecting
+    /// turn. Hook dispatch retains the host fallback for remote tools' local hooks.
     pub tool_cwd: Option<PathUri>,
 }
 
@@ -513,7 +546,7 @@ impl ToolOutput for ExecCommandToolOutput {
         ))
     }
 
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
+    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
         #[derive(Serialize)]
         struct UnifiedExecCodeModeResult {
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -540,9 +573,10 @@ impl ToolOutput for ExecCommandToolOutput {
             },
         };
 
-        serde_json::to_value(result).unwrap_or_else(|err| {
+        let value = serde_json::to_value(result).unwrap_or_else(|err| {
             JsonValue::String(format!("failed to serialize exec result: {err}"))
-        })
+        });
+        CodeModeToolResult::from(value)
     }
 }
 

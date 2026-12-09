@@ -19,6 +19,7 @@ use codex_protocol::config_types::ServiceTier;
 use codex_protocol::openai_models::CatalogModel;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::SpawnServiceTierOverride;
 use codex_protocol::protocol::TurnContextItem;
 use std::sync::Arc;
 
@@ -33,6 +34,8 @@ pub(crate) struct StepSettings {
     pub(crate) reasoning_summary: Option<ReasoningSummary>,
     /// Normalized requested tier; resolution filters it against the pinned model.
     pub(crate) service_tier: Option<String>,
+    /// Present when this child owns its tier. Descendants inherit the saved preference.
+    pub(crate) spawn_service_tier_override: Option<SpawnServiceTierOverride>,
     pub(crate) personality: Option<Personality>,
     pub(crate) approval_policy: Constrained<AskForApproval>,
     pub(crate) approvals_reviewer: ApprovalsReviewer,
@@ -58,6 +61,10 @@ pub(crate) struct ResolvedStepSettings {
 }
 
 impl ResolvedStepSettings {
+    pub(crate) fn spawn_service_tier_override(&self) -> Option<&SpawnServiceTierOverride> {
+        self.selected.spawn_service_tier_override.as_ref()
+    }
+
     pub(crate) fn request_country(&self) -> &RequestCountry {
         &self.selected.request_country
     }
@@ -252,6 +259,7 @@ pub(crate) struct StepSettingsConstraints<'a> {
     pub(crate) requirements: &'a ConfigRequirements,
     pub(crate) guardian_approval_enabled: bool,
     pub(crate) trusted_guardian_reviewer: bool,
+    // TODO(anp): Track full disk write access per environment when validating step settings.
     pub(crate) has_full_disk_write_access: bool,
 }
 

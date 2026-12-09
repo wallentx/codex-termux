@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::suite::scenarios::guardian_direct_mcp::recorded_mcp_items;
+use crate::suite::scenarios::guardian_direct_review::assess_with_transcript_reviewer;
 use crate::suite::scenarios::guardian_direct_review::model_input;
 use codex_core::context::UserGoalUpdate;
 use codex_history::RolloutItem;
@@ -133,11 +134,9 @@ async fn live_and_recorded_mcp_reviews_use_the_server_owners_denied_paths() -> R
     let options = test.start_thread_options().await;
     let recorded = test.thread_manager.start_thread(options).await?;
     let items = recorded_mcp_items(&test.codex, prompt).await?;
+    let tool_call = items.last().expect("recorded call").clone();
     recorded.thread.inject_response_items(items).await?;
-    recorded
-        .thread
-        .guardian_review(&tokio_util::sync::CancellationToken::new())
-        .await?;
+    assess_with_transcript_reviewer(&recorded.thread, &tool_call).await?;
     let requests = responses.requests();
     let [review, _, replay] = requests.as_slice() else {
         anyhow::bail!("expected live review, parent completion, and recorded review");
@@ -428,6 +427,10 @@ async fn guardian_reviews_target_environment_and_reuses_prefix(tool: &str) -> Re
             .context("permission context")?;
         let permissions = &latest[start + 1];
         assert!(permissions.contains(&format!("environment {environment_id:?}")));
+        assert_eq!(
+            permissions.contains("The command stays sandboxed"),
+            tool == "exec_command" && environment_id == secondary_id
+        );
         if environment_id == secondary_id {
             assert!(permissions.contains(&denied.inferred_native_path_string()));
         } else {
@@ -467,7 +470,7 @@ async fn guardian_reviews_target_environment_and_reuses_prefix(tool: &str) -> Re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn guardian_reviews_with_offline_primary_executor() -> Result<()> {
+async fn guardian_reviews_with_offline_selected_executor() -> Result<()> {
     skip_if_no_network!(Ok(()));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let executor_url = format!("ws://{}", listener.local_addr()?);
@@ -482,9 +485,9 @@ async fn guardian_reviews_with_offline_primary_executor() -> Result<()> {
         connection,
         stop,
     )));
-    attach.send(()).expect("attach primary executor");
+    attach.send(()).expect("attach selected executor");
 
-    let environment_id = "guardian-primary";
+    let environment_id = "guardian-selected";
     let (request_permission, pending_permission) = tokio::sync::oneshot::channel();
     let (model, _) = start_streaming_sse_server(vec![
         vec![StreamingSseChunk {
@@ -528,7 +531,6 @@ async fn guardian_reviews_with_offline_primary_executor() -> Result<()> {
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
-            shadow_selection_enabled: false,
         }
     });
     let test = test_codex()
@@ -571,13 +573,13 @@ async fn guardian_reviews_with_offline_primary_executor() -> Result<()> {
     )?;
     manager
         .get_environment(environment_id)
-        .context("primary executor")?
+        .context("selected executor")?
         .wait_until_ready()
         .await?;
-    let mut primary = test.executor_environment().selection().clone();
-    primary.environment_id = environment_id.to_owned();
-    primary.config =
-        EnvironmentConfigState::Ready(environment_config_for_selection(&test.config, &primary));
+    let mut selected = test.executor_environment().selection().clone();
+    selected.environment_id = environment_id.to_owned();
+    selected.config =
+        EnvironmentConfigState::Ready(environment_config_for_selection(&test.config, &selected));
 
     test.codex
         .start_or_steer_turn(
@@ -589,7 +591,7 @@ async fn guardian_reviews_with_offline_primary_executor() -> Result<()> {
                 approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
                 environments: Some(TurnEnvironmentRequests::new(
                     test.config.cwd.clone(),
-                    vec![primary.into_request()],
+                    vec![selected.into_request()],
                 )),
                 ..Default::default()
             }),
@@ -601,7 +603,7 @@ async fn guardian_reviews_with_offline_primary_executor() -> Result<()> {
     )
     .await
     .context("parent must discover skills and reach the model while online")?;
-    disconnect.send(()).expect("disconnect primary executor");
+    disconnect.send(()).expect("disconnect selected executor");
     executor.await?;
     request_permission.send(()).expect("request permission");
 

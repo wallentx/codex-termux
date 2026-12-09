@@ -37,6 +37,7 @@ pub use codex_guardian_reviewer::GuardianReviewState;
 use codex_guardian_reviewer::GuardianTranscriptSource;
 use codex_guardian_reviewer::PendingNodeReplEvidenceAdmission;
 use codex_guardian_reviewer::ReviewModel;
+use codex_guardian_reviewer::ReviewResponseSelection;
 use codex_guardian_reviewer::ReviewSessionResult;
 use codex_guardian_reviewer::ReviewTurnResult;
 use codex_guardian_reviewer::SessionDisposition;
@@ -145,6 +146,8 @@ pub struct GuardianReviewSessionReuseKey {
     // history rewrites that invalidate existing reviewer context.
     parent_history_version: u64,
     parent_reset_version: u64,
+    // Never carry a recorded decision into a review with different or absent root evidence.
+    root_evidence: Option<Arc<codex_app_server_protocol::GuardianRootEvidence>>,
     root_review_version: Option<(crate::codex_thread::GuardianAuthorizationVersion, u64)>,
     node_repl_auto_review_required: bool,
     node_repl_policy: String,
@@ -179,6 +182,7 @@ impl GuardianReviewSessionReuseKey {
         context_mode: GuardianContextMode,
     ) -> Self {
         Self {
+            root_evidence: None,
             root_review_version: None,
             parent_reset_version: 0,
             parent_history_version: match ReviewContextPolicy::for_context(
@@ -243,6 +247,7 @@ pub(super) fn review_turn(
     items: Vec<codex_protocol::user_input::UserInput>,
     schema: Value,
 ) -> TurnInputRequest {
+    // TODO(anp): Preserve unavailable parent selections so readiness can't create a review default.
     let parent_turn_environments = context
         .environments()
         .turn_environments()
@@ -258,7 +263,8 @@ pub(super) fn review_turn(
     // parent environments do not fall back to the host-native config cwd.
     let parent_turn_legacy_fallback_cwd = context
         .environments()
-        .primary()
+        .resolve_env(/*target*/ None)
+        .ok()
         .and_then(|environment| environment.cwd().to_abs_path().ok())
         .unwrap_or_else(|| context.turn().config.cwd.clone());
 
@@ -793,13 +799,13 @@ impl GuardianReviewSession {
         analytics: &mut GuardianReviewAnalyticsResult,
     ) -> Result<(ReviewTurnResult, bool), GuardianReviewSessionOutcome> {
         let store = &self.session.services.thread_extension_data;
-        if self
-            .reuse_key
-            .features
-            .enabled(Feature::GuardianDenialReconsideration)
-        {
-            store.insert(codex_guardian_reviewer::DenialResample::default());
-        }
+        let selection = Arc::new(ReviewResponseSelection::new(
+            self.reuse_key
+                .features
+                .enabled(Feature::GuardianDenialReconsideration),
+        ));
+        store.insert_arc(Arc::clone(&selection));
+        analytics.reviewed_action_truncated = turn.evidence.context.planned_action_truncated;
         store.insert(turn.evidence);
         store.insert(super::PendingReviewRouting(context.parent_response.clone()));
         let mut observation =
@@ -825,14 +831,14 @@ impl GuardianReviewSession {
         }
         .await;
         store.remove::<super::PendingReviewRouting>();
+        store.remove::<ReviewResponseSelection>();
         let admitted = store.remove::<PendingReviewContext>().is_none();
-        let resample = store.remove::<codex_guardian_reviewer::DenialResample>();
         result.map(|turn| {
-            let turn = match resample {
-                Some(resample) => resample.finish(turn, &context.turn().session_telemetry),
-                None => turn,
-            };
-            (turn, admitted)
+            let telemetry = store
+                .get::<crate::guardian_review::ShadowReviewSession>()
+                .is_none()
+                .then_some(&context.turn().session_telemetry);
+            (selection.finish(turn, telemetry), admitted)
         })
     }
 

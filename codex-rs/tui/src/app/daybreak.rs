@@ -20,7 +20,7 @@ impl App {
         }
         if enabled
             && (!self.chat_widget.daybreak_account_eligible()
-                || !crate::daybreak::available(&self.chat_widget.model_catalog().models))
+                || !crate::daybreak::available(self.chat_widget.model_catalog().models()))
         {
             self.chat_widget.add_error_message(
                 "Daybreak availability could not be confirmed for this account.".into(),
@@ -67,7 +67,7 @@ impl App {
         {
             session.daybreak_enabled = enabled;
         }
-        if let Some(channel) = self.thread_event_channels.get(&thread_id) {
+        if let Some(channel) = self.threads.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
             if let Some(session) = store.session.as_mut() {
                 session.daybreak_enabled = enabled;

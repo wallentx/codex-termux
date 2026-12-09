@@ -27,7 +27,7 @@ impl App {
         deadline: tokio::time::Instant,
     ) -> Vec<String> {
         let mut warnings = Vec::new();
-        for (thread_id, outcome) in self.agents_overview.pending_archives.drain() {
+        for (thread_id, outcome) in self.threads.overview.pending_archives.drain() {
             match tokio::time::timeout_at(deadline, outcome).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(error))) => {
@@ -86,14 +86,27 @@ impl App {
                 self.chat_widget.rollout_path().as_deref(),
             ),
             disconnect_info,
-            archive_warnings: Vec::new(),
             update_action: self.pending_update_action,
             exit_reason,
+            ..Default::default()
         }
     }
 }
 
 impl AppExitInfo {
+    #[expect(
+        clippy::print_stdout,
+        reason = "The terminal is restored before the CLI prints the exit summary."
+    )]
+    pub fn print_exit_messages(self) {
+        // Formatting consumes self. Keep the listener alive through the last write.
+        #[cfg(windows)]
+        let _shutdown_ctrl_c = self.shutdown_ctrl_c.clone();
+        for line in self.format_exit_messages(crate::stdout_supports_color()) {
+            println!("{line}");
+        }
+    }
+
     /// Format the terminal summary for both the CLI and standalone TUI binaries.
     pub fn format_exit_messages(self, color_enabled: bool) -> Vec<String> {
         let color_command = |command: String| {

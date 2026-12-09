@@ -30,7 +30,7 @@ pub struct McpServerContributionContext<'a, C> {
     session_source: Option<&'a SessionSource>,
     /// Effective request originator for the active thread, when resolution is thread-scoped.
     originator: Option<&'a str>,
-    /// All selected environments captured for this projection, in priority order.
+    /// All selected environments captured for this projection.
     selected_environments: Option<&'a [TurnEnvironmentSelection]>,
     /// Selected roots resolved against ready environments for this exact step.
     ready_selected_capability_roots: Option<&'a [SelectedCapabilityRoot]>,
@@ -119,8 +119,7 @@ impl<'a, C> McpServerContributionContext<'a, C> {
 
     /// Attaches the same environment snapshot used to project MCP authority.
     ///
-    /// Preserve pending and failed selections: an unavailable primary executor
-    /// must not silently select a different ready executor for hosted tools.
+    /// Include pending and failed executors when checking whether a default exists.
     pub fn with_selected_environments(
         mut self,
         environments: &'a [TurnEnvironmentSelection],
@@ -212,6 +211,16 @@ pub struct SelectedPluginIdentity {
     pub plugin_id: PluginIdentity,
 }
 
+/// Whether a discovered plugin is enabled and how broadly a disable applies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginEnablement {
+    Enabled,
+    /// The source or executor excluded this installation. Other copies remain eligible.
+    DisabledForInstallation,
+    /// Suppress the shared plugin ID as well as this installation.
+    DisabledForThread,
+}
+
 /// An executor plugin and its deferred MCP data. Callers that only need the identity can drop
 /// `mcp` without loading server or connector configuration. A plugin still owns its skills when
 /// it has no MCP data.
@@ -219,7 +228,7 @@ pub struct SelectedPlugin<'a> {
     pub selected_root_id: String,
     pub plugin_id: String,
     pub identity: PluginIdentity,
-    pub enabled: bool,
+    pub enabled: PluginEnablement,
     pub mcp: ExtensionFuture<'a, SelectedPluginContribution>,
 }
 
@@ -248,6 +257,12 @@ pub enum McpServerContribution {
         name: String,
         config: Box<McpServerConfig>,
         protocol_mode: crate::McpProtocolMode,
+    },
+    /// Adds an HTTP server whose auth provider runs in process on the Core host.
+    SetWithAuthProvider {
+        name: String,
+        config: Box<McpServerConfig>,
+        auth_provider: crate::McpRequestAuthProvider,
     },
     /// Registers the controller-owned Apps server under its reserved name.
     HostedApps {

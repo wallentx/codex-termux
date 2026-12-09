@@ -46,6 +46,7 @@ fn layouts_refresh_for_width_animation_and_mutable_frames() {
                 &history,
                 width,
                 CellPresentation {
+                    bidi_layout: false,
                     summarized: false,
                     separated: false,
                     shares_prompt_background: false,
@@ -58,18 +59,18 @@ fn layouts_refresh_for_width_animation_and_mutable_frames() {
                 || TextLayout::new(history.transcript_hyperlink_lines(width), width),
             )
         };
-        cache.begin_frame();
+        cache.begin_frame(/*viewport_height*/ 24);
         get(&mut cache, /*width*/ 20);
         get(&mut cache, /*width*/ 20);
         assert_eq!(cell.renders.load(Ordering::Relaxed), 1);
-        cache.begin_frame();
+        cache.begin_frame(/*viewport_height*/ 24);
         get(&mut cache, /*width*/ 20);
         assert_eq!(
             cell.renders.load(Ordering::Relaxed),
             1 + usize::from(mutable)
         );
         cell.tick.store(/*val*/ 2, Ordering::Relaxed);
-        cache.begin_frame();
+        cache.begin_frame(/*viewport_height*/ 24);
         let next = get(&mut cache, /*width*/ 20);
         assert_eq!(next.text(), "tick 2");
         get(&mut cache, /*width*/ 10);
@@ -77,17 +78,29 @@ fn layouts_refresh_for_width_animation_and_mutable_frames() {
             cell.renders.load(Ordering::Relaxed),
             3 + usize::from(mutable)
         );
+        // A document drag wraps cached text across widths. On release, restore
+        // width-specific rendering even when the last preview had the same width.
+        let before_drag = cell.renders.load(Ordering::Relaxed);
+        cache.set_document_resize_preview(/*active*/ true);
+        let narrow = get(&mut cache, /*width*/ 4);
+        assert!(narrow.row_count() > 1);
+        let wide = get(&mut cache, /*width*/ 10);
+        assert_eq!(wide.row_count(), 1);
+        assert_eq!(cell.renders.load(Ordering::Relaxed), before_drag);
+        cache.set_document_resize_preview(/*active*/ false);
+        get(&mut cache, /*width*/ 10);
+        assert_eq!(cell.renders.load(Ordering::Relaxed), before_drag + 1);
         crate::terminal_palette::with_test_default_colors(
             crate::terminal_probe::DefaultColors {
                 fg: (12, 34, 56),
                 bg: (65, 43, 21),
             },
             || {
-                cache.begin_frame();
+                cache.begin_frame(/*viewport_height*/ 24);
                 get(&mut cache, /*width*/ 10);
                 assert_eq!(
                     cell.renders.load(Ordering::Relaxed),
-                    4 + usize::from(mutable)
+                    5 + usize::from(mutable)
                 );
             },
         );
@@ -98,13 +111,14 @@ fn layouts_refresh_for_width_animation_and_mutable_frames() {
 fn recent_entries_are_reused_and_old_entries_are_evicted() {
     let cells: Vec<_> = (0..100).map(|_| Arc::new(Cell::default())).collect();
     let mut cache = LayoutCache::default();
-    cache.begin_frame();
+    cache.begin_frame(/*viewport_height*/ 88);
     for cell in &cells {
         let history = cell.clone() as Arc<dyn HistoryCell>;
         cache.get(
             &history,
             /*width*/ 20,
             CellPresentation {
+                bidi_layout: false,
                 summarized: false,
                 separated: false,
                 shares_prompt_background: false,
@@ -122,12 +136,14 @@ fn recent_entries_are_reused_and_old_entries_are_evicted() {
             },
         );
     }
+    cache.begin_frame(/*viewport_height*/ 24);
     for index in [99, 98, 0] {
         let history = cells[index].clone() as Arc<dyn HistoryCell>;
         cache.get(
             &history,
             /*width*/ 20,
             CellPresentation {
+                bidi_layout: false,
                 summarized: false,
                 separated: false,
                 shares_prompt_background: false,
@@ -151,8 +167,146 @@ fn recent_entries_are_reused_and_old_entries_are_evicted() {
     );
 }
 
-#[test]
-fn fullscreen_image_previews_follow_layout_without_entering_text_surfaces() {
+#[tokio::test]
+async fn local_markdown_images_appear_at_their_labels_in_compact_replies() {
+    use crate::history_cell::AgentMarkdownCell;
+    use crate::pets::ImageProtocol;
+    use crate::transcript_view::tests::text;
+    use crate::tui::FrameRequester;
+    use crossterm::event::KeyModifiers;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("toolbar final.png");
+    image::RgbaImage::new(/*width*/ 1, /*height*/ 1)
+        .save(&path)
+        .unwrap();
+    std::fs::copy(&path, dir.path().join("trailing.png")).unwrap();
+    let markdown = format!(
+        "![Installed toolbar](<{}>)![](trailing.png)\n\n\
+         Before ![two\nlines][toolbar] after.\n\n\
+         - ![](toolbar%20final.png) caption\n\n\
+         ![remote](https://example.com/t.png) and ![missing](missing.png).\n\n\
+         Final ![trailing label](trailing.png)\n\n\
+         [toolbar]: toolbar%20final.png",
+        url::Url::from_file_path(&path).unwrap()
+    );
+    let cells: Vec<Arc<dyn HistoryCell>> =
+        vec![Arc::new(AgentMarkdownCell::new(markdown, dir.path()))];
+    let area = Rect::new(
+        /*x*/ 3, /*y*/ 4, /*width*/ 48, /*height*/ 32,
+    );
+    let mut buf = Buffer::empty(area);
+    let mut view = TranscriptView {
+        copy_on_select: true,
+        ..Default::default()
+    };
+    let (tx, mut rx) = tokio::sync::broadcast::channel(/*capacity*/ 1);
+    let frames = FrameRequester::new(tx);
+    view.render(area, &mut buf, &cells);
+    let original = view.layout(&cells, /*index*/ 0).unwrap();
+    assert!(text(&buf).contains("Installed toolbar"));
+
+    view.image_protocol = Some(ImageProtocol::Kitty);
+    view.render(area, &mut buf, &cells);
+    tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 10), async {
+        while view.image_placements().len() < 5 {
+            view.request_visible_images(&frames, async { true }, /*streaming*/ None);
+            rx.recv().await.unwrap();
+            view.render(area, &mut buf, &cells);
+        }
+    })
+    .await
+    .unwrap();
+    for placement in view.image_placements() {
+        buf[(placement.area.x, placement.area.y)].set_symbol("▣");
+    }
+    let displayed = crate::terminal_hyperlinks::strip_osc8(&text(&buf));
+    let layout = view.layout(&cells, /*index*/ 0).unwrap();
+    assert_eq!(layout.text(), original.text());
+    let search = Arc::clone(&layout).for_search();
+    assert_eq!(search.row_count(), original.row_count());
+    assert_eq!(images::regions(&search).count(), 0);
+    assert!(search.has_markdown_images);
+    assert_eq!(images::regions(&layout.rewrap(/*width*/ 1)).count(), 0);
+
+    let preview = view.image_placements().last().unwrap().area;
+    assert_eq!(preview.height, 1);
+    let before = (preview.x, preview.y - 1);
+    for (column, expected) in [
+        (preview.right() - 1, "Final "),
+        (preview.right(), "Final trailing label"),
+        (preview.right() + 2, "Final trailing label"),
+    ] {
+        let after = (column, preview.y);
+        for (from, to) in [(before, after), (after, before)] {
+            for (kind, (column, row)) in [
+                (MouseEventKind::Down(MouseButton::Left), from),
+                (MouseEventKind::Drag(MouseButton::Left), to),
+            ] {
+                view.handle_mouse(
+                    MouseEvent {
+                        kind,
+                        column,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    &cells,
+                );
+            }
+            let Some(ViewAction::CopyOnSelect(copied)) = view.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: to.0,
+                    row: to.1,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &cells,
+            ) else {
+                panic!("expected a copy on release for {from:?} → {to:?}");
+            };
+            assert_eq!(copied, expected, "{from:?} → {to:?}");
+        }
+    }
+    insta::assert_snapshot!("inline_markdown_images", displayed.trim_end());
+}
+
+#[tokio::test]
+async fn inspected_photo_requires_its_own_local_workspace_even_with_a_cached_namesake() {
+    use crate::history_cell::new_view_image_tool_call;
+    use crate::pets::ImageProtocol;
+    use codex_utils_path_uri::LegacyAppPathString;
+
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("photo.jpg");
+    image::RgbImage::new(16, 16).save(&photo).unwrap();
+    let (frames, mut rx) = crate::tui::FrameRequester::test_channel();
+    let area = Rect::new(0, 0, 48, 12);
+    let mut buf = Buffer::empty(area);
+    let mut view = TranscriptView {
+        detailed: true,
+        image_protocol: Some(ImageProtocol::Kitty),
+        ..Default::default()
+    };
+    // Two threads on the same daemon inspect the same path on different executors.
+    for (local, expected) in [(true, 1), (false, 0)] {
+        let cells: [Arc<dyn HistoryCell>; 1] = [Arc::new(new_view_image_tool_call(
+            "view-call".into(),
+            LegacyAppPathString::from_string(photo.to_string_lossy().into_owned()),
+        ))];
+        view.render(area, &mut buf, &cells);
+        assert!(view.image_placements().is_empty());
+        view.request_visible_images(&frames, async move { local }, /*streaming*/ None);
+        rx.recv().await.unwrap();
+        view.render(area, &mut buf, &cells);
+        assert_eq!(view.image_placements().len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn fullscreen_image_previews_follow_layout_without_entering_text_surfaces() {
     use crate::history_cell::new_image_generation_call;
     use crate::history_cell::new_view_image_tool_call;
     use crate::pets::ImageProtocol;
@@ -164,8 +318,9 @@ fn fullscreen_image_previews_follow_layout_without_entering_text_surfaces() {
     image::RgbaImage::from_pixel(480, 160, image::Rgba([255, 0, 0, 255]))
         .save(&path)
         .unwrap();
-    let square_path = dir.path().join("generated.png");
-    image::RgbImage::new(768, 768).save(&square_path).unwrap();
+    // The square needs 36 MiB at full resolution, above the preview budget.
+    let square_path = dir.path().join("generated.jpg");
+    image::RgbImage::new(3584, 3584).save(&square_path).unwrap();
     let cells: Vec<Arc<dyn HistoryCell>> = vec![
         Arc::new(new_view_image_tool_call(
             "view-call".to_string(),
@@ -208,6 +363,10 @@ fn fullscreen_image_previews_follow_layout_without_entering_text_surfaces() {
     view.render(area, &mut buf, &cells);
     view.sync_turn_details(&cells, /*enabled*/ true, /*active*/ None);
     view.render(area, &mut buf, &cells);
+    let (frames, mut rx) = crate::tui::FrameRequester::test_channel();
+    view.request_visible_images(&frames, async { true }, /*streaming*/ None);
+    rx.recv().await.unwrap();
+    view.render(area, &mut buf, &cells);
     let collapsed = frame(&buf);
     let collapsed_areas: Vec<_> = view.image_placements().iter().map(|p| p.area).collect();
     assert_eq!(collapsed_areas.len(), 1);
@@ -234,6 +393,9 @@ fn fullscreen_image_previews_follow_layout_without_entering_text_surfaces() {
         .map(|index| view.layout(&cells, index).unwrap().text().to_string())
         .collect();
     view.image_protocol = Some(ImageProtocol::Kitty);
+    view.render(area, &mut buf, &cells);
+    view.request_visible_images(&frames, async { true }, /*streaming*/ None);
+    rx.recv().await.unwrap();
     view.render(area, &mut buf, &cells);
     let expanded_areas: Vec<_> = view.image_placements().iter().map(|p| p.area).collect();
     insta::assert_snapshot!(
@@ -296,11 +458,16 @@ fn fullscreen_image_previews_follow_layout_without_entering_text_surfaces() {
     assert_eq!(buf, text_only);
     assert!(view.image_placements().is_empty());
 
-    // A tiny compressed file with a large decoded raster must also fall back to text.
-    image::RgbImage::new(4000, 3000).save(&path).unwrap();
+    // Only JPEG gets the scaled fallback. An oversized PNG keeps the text label.
+    image::RgbImage::new(4000, 3000)
+        .save_with_format(&square_path, image::ImageFormat::Png)
+        .unwrap();
     view.image_protocol = None;
     view.render(area, &mut buf, &cells);
     view.image_protocol = Some(ImageProtocol::Kitty);
+    view.render(area, &mut buf, &cells);
+    view.request_visible_images(&frames, async { true }, /*streaming*/ None);
+    rx.recv().await.unwrap();
     view.render(area, &mut buf, &cells);
     assert_eq!(buf, text_only);
     assert!(view.image_placements().is_empty());

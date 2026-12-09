@@ -10,7 +10,6 @@ use codex_exec_server_protocol::ExecutorCapabilityDiscoveryV2Snapshot;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::TokenUsageInfo;
-use codex_tools::ToolCall;
 use codex_tools::ToolExecutor;
 
 use crate::ExtensionData;
@@ -34,6 +33,7 @@ pub use approval_review::SynchronousApprovalReviewer;
 pub use context::TurnContextContributionInput;
 pub use mcp::McpServerContribution;
 pub use mcp::McpServerContributionContext;
+pub use mcp::PluginEnablement;
 pub use mcp::SelectedPlugin;
 pub use mcp::SelectedPluginContribution;
 pub use mcp::SelectedPluginIdentity;
@@ -54,6 +54,7 @@ pub use tool_lifecycle::CommandStartInput;
 pub use tool_lifecycle::McpToolContext;
 pub use tool_lifecycle::McpToolResultInput;
 pub use tool_lifecycle::McpToolSource;
+pub use tool_lifecycle::NativeRealtimeOrigin;
 pub use tool_lifecycle::ToolCallOutcome;
 pub use tool_lifecycle::ToolFinishInput;
 pub use tool_lifecycle::ToolLifecycleFuture;
@@ -64,6 +65,7 @@ pub use turn_input::TurnInputContext;
 pub use turn_input::TurnInputEnvironment;
 pub use turn_lifecycle::CatalogRefreshInput;
 pub use turn_lifecycle::CloudCatalogRefreshInput;
+pub use turn_lifecycle::CloudCatalogRefreshOutcome;
 pub use turn_lifecycle::TurnAbortInput;
 pub use turn_lifecycle::TurnErrorInput;
 pub use turn_lifecycle::TurnStartInput;
@@ -122,6 +124,11 @@ pub trait McpServerContributor<C: Sync>: Send + Sync {
 /// fragment: thread/session context for stable inputs, and turn context for
 /// fragments that depend on turn-local host state.
 pub trait ContextContributor: Send + Sync {
+    /// Identifies the implementation in telemetry. Keep the name independent of instance data.
+    fn trace_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Returns thread-scoped context using the supplied extension state.
     fn contribute_thread_context<'a>(
         &'a self,
@@ -249,16 +256,16 @@ pub trait TurnLifecycleContributor: Send + Sync {
     }
 
     /// Publishes cloud catalogs after explicit invalidation, without requiring a turn.
-    /// Core marks MCP dirty after publication. Accepted complete or partial catalogs
-    /// replace the previous result; failed or superseded discovery returns an error.
+    /// Report whether MCP needs updating so Core can start clients while other
+    /// providers are still running.
     /// Core invalidates resource keys before calling. MCP-backed catalogs record
     /// the new key only on acceptance, keeping failed or cancelled refreshes stale.
     /// Called under the same per-thread catalog lock as step preparation.
     fn refresh_cloud_catalog<'a>(
         &'a self,
         _input: CloudCatalogRefreshInput<'a>,
-    ) -> ExtensionFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    ) -> ExtensionFuture<'a, CloudCatalogRefreshOutcome> {
+        Box::pin(async { CloudCatalogRefreshOutcome::UNCHANGED })
     }
 
     /// Observes a completed item without changing it or delaying streamed deltas.
@@ -415,6 +422,11 @@ pub struct StepPreparationInput<'a> {
 
 /// Extension contribution that exposes native tools owned by a feature.
 pub trait ToolContributor: Send + Sync {
+    /// Identifies the concrete contributor in traces, without any per-instance data.
+    fn trace_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Prepares step state once, before tools are built and without rendering.
     /// Never publish partial state; discovery failures may report warnings.
     fn prepare_for_step<'a>(&'a self, _input: StepPreparationInput<'a>) -> ExtensionFuture<'a, ()> {
@@ -427,7 +439,7 @@ pub trait ToolContributor: Send + Sync {
         &self,
         _session_store: &ExtensionData,
         _thread_store: &ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         Vec::new()
     }
 
@@ -437,7 +449,7 @@ pub trait ToolContributor: Send + Sync {
         session_store: &ExtensionData,
         thread_store: &ExtensionData,
         _step_store: &ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         self.tools(session_store, thread_store)
     }
 }

@@ -104,6 +104,7 @@ fn test_model_info(
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
         multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers,
@@ -375,7 +376,7 @@ pub(super) async fn model_catalog_refresh_requests(
     let body = request.body_json();
     let namespace = match multi_agent_version {
         MultiAgentVersion::V1 => MULTI_AGENT_V1_NAMESPACE,
-        MultiAgentVersion::V2 => MULTI_AGENT_V2_NAMESPACE,
+        MultiAgentVersion::V2 | MultiAgentVersion::V3 => MULTI_AGENT_V2_NAMESPACE,
         MultiAgentVersion::Disabled => unreachable!("this scenario requires spawning"),
     };
     let description = spawn_agent_description(&body, namespace)

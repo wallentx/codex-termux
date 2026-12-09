@@ -25,7 +25,10 @@ use crate::session_log;
 #[derive(Clone, Debug)]
 pub(crate) struct AppEventSender {
     pub app_event_tx: UnboundedSender<AppEvent>,
+    pub(crate) pasted_images: Arc<crate::clipboard_paste::PastedImages>,
     pub(crate) voice_only: Arc<AtomicBool>,
+    pub(crate) backend_id: Option<crate::backend_id::BackendId>,
+    generation: Option<uuid::Uuid>,
 }
 
 impl AppEventSender {
@@ -33,6 +36,40 @@ impl AppEventSender {
         Self {
             app_event_tx,
             voice_only: Arc::default(),
+            pasted_images: Arc::default(),
+            backend_id: None,
+            generation: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_backend(&self, backend_id: crate::backend_id::BackendId) -> Self {
+        Self {
+            backend_id: Some(backend_id),
+            ..self.new_scope(self.app_event_tx.clone())
+        }
+    }
+
+    /// Reset callback routing without invalidating drafts from the same TUI session.
+    pub(crate) fn new_scope(&self, app_event_tx: UnboundedSender<AppEvent>) -> Self {
+        Self {
+            app_event_tx,
+            voice_only: Arc::default(),
+            pasted_images: self.pasted_images.clone(),
+            backend_id: None,
+            generation: None,
+        }
+    }
+
+    pub(crate) fn for_connection(
+        &self,
+        backend_id: crate::backend_id::BackendId,
+        generation: uuid::Uuid,
+    ) -> Self {
+        Self {
+            backend_id: Some(backend_id),
+            generation: Some(generation),
+            ..self.new_scope(self.app_event_tx.clone())
         }
     }
 
@@ -65,9 +102,21 @@ impl AppEventSender {
         if !matches!(event, AppEvent::CodexOp(_)) {
             session_log::log_inbound_app_event(&event);
         }
-        if let Err(e) = self.app_event_tx.send(event) {
-            tracing::error!("failed to send event: {e}");
+        if self.try_send_scoped(event).is_none() {
+            tracing::error!("failed to send event: channel closed");
         }
+    }
+
+    pub(crate) fn try_send_scoped(&self, event: AppEvent) -> Option<()> {
+        let event = match (self.backend_id, self.generation) {
+            (Some(backend_id), Some(generation)) => AppEvent::BackendCompletion {
+                backend_id,
+                generation,
+                event: Box::new(event),
+            },
+            _ => event,
+        };
+        self.app_event_tx.send(event).ok()
     }
 
     pub(crate) fn interrupt(&self) {

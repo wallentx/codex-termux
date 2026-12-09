@@ -47,6 +47,7 @@ const MAX_CONCURRENT_REQUESTS: usize = 16;
 
 /// Host-owned provider, authentication, and attribution for one Luna connection.
 pub struct LunaSamplerConfig {
+    pub quote_guardian_replies: bool,
     /// Provider and credentials selected for the owning thread.
     pub provider: SharedModelProvider,
     /// Provider and feature policy shared with ordinary model requests.
@@ -79,6 +80,13 @@ pub struct LunaSamplerConfig {
     pub metrics: Option<Arc<dyn ExtensionMetrics>>,
 }
 
+/// Shutdown must wait for a cancelled stream and any detached usage write.
+pub(super) struct ClassifierUsage {
+    pub(super) thread: Arc<codex_core::CodexThread>,
+    pub(super) parent_turn_id: String,
+    pub(super) _active: tokio::sync::watch::Receiver<bool>,
+}
+
 /// One tool-less Luna classification request.
 pub struct LunaSamplingRequest {
     /// Generator selected by the owning session for response items.
@@ -100,6 +108,7 @@ pub struct LunaSamplingRequest {
     pub parent_turn_id: String,
     /// Trusted causal root of the owning turn, absent when unknown or ambiguous.
     pub root_turn_id: Option<String>,
+    pub(super) usage: Option<Arc<ClassifierUsage>>,
     /// Sampling expiry remains active until its response finishes draining.
     pub(super) pending_score: Option<PendingScore>,
     /// Responses turn ID for this classifier execution.
@@ -110,6 +119,13 @@ pub struct LunaSamplingRequest {
 pub(super) struct ConversationSample {
     pub(super) input: PreparedRequest,
     pub(super) sampling: LunaSamplingRequest,
+}
+
+/// Usage belongs to the exact completed prefix that can be replayed on the next check.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RetainedHistory {
+    pub(super) items: Vec<ResponseItemEnvelope>,
+    pub(super) reported_tokens: Option<usize>,
 }
 
 /// Failures returned while connecting or sampling the Luna model.
@@ -133,6 +149,9 @@ pub enum LunaSamplerError {
     /// The classification expired, lost its owning generation, or was replaced at capacity.
     #[error("Luna request was superseded by a newer classification")]
     Superseded,
+    /// Root evidence could not be checked for this classification.
+    #[error("Guardian root evidence unavailable")]
+    RootEvidenceUnavailable,
     /// The complete classifier input exceeded the model allowance.
     #[error("Luna input exceeds the complete request budget")]
     InputTooLarge,
@@ -299,6 +318,7 @@ impl LunaSampler {
             parent_response_id: request.parent_response_id.clone(),
             parent_turn_id: request.parent_turn_id.clone(),
             root_turn_id: request.root_turn_id.clone(),
+            usage: request.usage.clone(),
         }
     }
 
@@ -307,7 +327,7 @@ impl LunaSampler {
         &self,
         sample: ConversationSample,
         ready: oneshot::Sender<Result<SampledScore, LunaSamplerError>>,
-    ) -> Option<Vec<ResponseItemEnvelope>> {
+    ) -> Option<RetainedHistory> {
         let ConversationSample {
             input: review_request,
             sampling,
@@ -317,6 +337,7 @@ impl LunaSampler {
             ready: Some(ready),
             output: Some(Vec::new()),
             early_score: None,
+            reported_tokens: None,
             remaining_tokens: review_request
                 .max_input_tokens
                 .saturating_sub(INPUT_TOKEN_MARGIN)
@@ -329,25 +350,39 @@ impl LunaSampler {
             .map(|envelope| (envelope.item, envelope.metadata))
             .unzip();
         let mut execution = self.execution(&sampling, input, auth_owner);
+        // Only the request sees tool outputs. Restore native replies for transcript deduplication.
+        let mut native_replies = Vec::new();
+        if self.config.quote_guardian_replies {
+            for (index, item) in execution.request.input.iter_mut().enumerate() {
+                if let Some(output) = codex_guardian_context::subagent_reply_output(item) {
+                    native_replies.push((index, std::mem::replace(item, output)));
+                }
+            }
+        }
         execution.request.include = vec!["reasoning.encrypted_content".to_owned()];
         let mut telemetry = telemetry::SamplingTelemetry::new(
             self.config.metrics.clone(),
             sampling.pending_score.clone(),
         );
         let result = execution.run(&mut completion, &mut telemetry).await;
+        for (index, item) in native_replies {
+            execution.request.input[index] = item;
+        }
+        let reported_tokens = completion.reported_tokens;
         execution
             .request
             .input
             .extend(completion.finish(result, &mut telemetry)?);
-        Some(
-            execution
+        Some(RetainedHistory {
+            items: execution
                 .request
                 .input
                 .into_iter()
                 .zip(metadata.into_iter().chain(std::iter::repeat(None)))
                 .map(|(item, metadata)| ResponseItemEnvelope { item, metadata })
                 .collect(),
-        )
+            reported_tokens,
+        })
     }
 }
 

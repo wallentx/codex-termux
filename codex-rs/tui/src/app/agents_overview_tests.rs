@@ -52,7 +52,7 @@ async fn overview_thread_colors_match_footer_and_respect_color_suppression() {
     let mut app = make_test_app().await;
     let id = ThreadId::from_u128(/*value*/ 42);
     let selected_id = ThreadId::from_u128(/*value*/ 43);
-    app.agents_overview.unread.extend([id, selected_id]);
+    app.threads.overview.unread.extend([id, selected_id]);
     let mut snapshot = Vec::new();
     for enabled in [true, false] {
         app.local_settings.tui.status_line_use_colors = enabled;
@@ -279,8 +279,8 @@ async fn overview_opens_a_search_only_task_on_the_search_backend() -> Result<()>
         app.backend_registry.owner(collision),
         Some(displayed.backend_id())
     );
-    assert!(!app.agents_overview.search_matches.contains_key(&collision));
-    assert!(!app.agents_overview.threads.contains_key(&hit));
+    assert!(!app.threads.overview.search_matches.contains_key(&collision));
+    assert!(!app.threads.overview.threads.contains_key(&hit));
 
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.select_agents_overview_thread(&mut tui, &mut displayed, hit)
@@ -321,7 +321,7 @@ async fn late_overview_page_only_refills_its_own_backend() {
     app.app_server_backend_id = Some(displayed);
     let id = ThreadId::new();
     assert!(app.backend_registry.observe(displayed, id));
-    app.agents_overview.threads.insert(
+    app.threads.overview.threads.insert(
         id,
         Some(overview_thread(
             id,
@@ -366,8 +366,10 @@ async fn late_overview_page_only_refills_its_own_backend() {
 }
 
 #[tokio::test]
-async fn queued_overview_page_survives_a_focus_change() {
+async fn queued_overview_page_survives_a_focus_change() -> Result<()> {
     let mut app = make_test_app().await;
+    app.config.features.enable(Feature::TuiWorkspace)?;
+    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
     let owner = BackendId::new();
     let other = BackendId::new();
     let (client, _commands, _events) = CloudClient::channel(/*capacity*/ 1);
@@ -387,8 +389,6 @@ async fn queued_overview_page_survives_a_focus_change() {
     app.show_more_agents_overview(&session);
 
     app.app_server_backend_id = Some(other);
-    app.chat_widget
-        .dismiss_provider_view(AGENTS_OVERVIEW_VIEW_ID);
     app.agents_overview.active_refresh = None;
     app.handle_polled_backend_event(
         &session,
@@ -400,18 +400,19 @@ async fn queued_overview_page_survives_a_focus_change() {
         },
     )
     .await;
-    assert!(app.agents_overview.refresh_recent_backends.contains(&owner));
+    // The dock stays visible, so the parked backend starts its queued page.
+    let (page, page_owner) = app.agents_overview.active_refresh.unwrap();
+    assert_eq!(page_owner, owner);
+
+    app.app_server_backend_id = Some(owner);
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.focus_workspace_composer(&mut tui);
     app.drain_agents_overview_refresh_queue();
+    assert_eq!(app.agents_overview.active_refresh, Some((page, owner)));
     assert_eq!(
         app.agents_overview.pending_refresh_backends.front(),
         Some(&owner)
     );
-    assert!(app.agents_overview.active_refresh.is_none());
-
-    app.app_server_backend_id = Some(owner);
-    app.open_agents_overview(&session);
-    let (page, page_owner) = app.agents_overview.active_refresh.unwrap();
-    assert_eq!(page_owner, owner);
     assert!(app.agents_overview.refresh_show_more);
     assert!(!app.agents_overview.active_refresh_recent);
     assert!(app.agents_overview.refresh_recent_backends.contains(&owner));
@@ -434,12 +435,13 @@ async fn queued_overview_page_survives_a_focus_change() {
             AppServerEvent::CloudInventoryChanged(Some(Box::new(lifecycle))),
         )
         .await;
-        assert_eq!(app.agents_overview.removed_threads.contains(&id), archived);
+        assert_eq!(app.threads.overview.removed_threads.contains(&id), archived);
     }
     app.poll_cloud_inventory(&session, /*attached*/ true);
     assert_eq!(app.agents_overview.active_refresh, Some((recent, owner)));
     assert!(app.agents_overview.cloud_inventory_dirty.contains(&owner));
     app.cancel_agents_overview_refresh(owner);
+    Ok(())
 }
 
 #[tokio::test]
@@ -450,7 +452,7 @@ async fn cloud_inventory_polls_when_visible_and_detached() {
     let owner = BackendId::new();
     let (session, _commands, _events) = overview_session_stub(owner, ThreadParamsMode::Cloud);
     app.backend_registry.connect(&session);
-    app.app_server_backend_id = Some(owner);
+    app.app_server_backend_id = Some(BackendId::new());
     app.agents_overview.initialized.insert(owner);
     app.poll_cloud_inventory(&session, /*attached*/ false);
     assert!(app.agents_overview.active_refresh.is_none());
@@ -474,6 +476,7 @@ async fn cloud_inventory_polls_when_visible_and_detached() {
 #[tokio::test]
 async fn overview_keeps_rows_and_routes_actions_to_the_owner() -> Result<()> {
     let mut app = make_test_app().await;
+    crate::app::test_support::use_modal_agents_overview(&mut app);
     let (mut displayed, mut commands, _events) =
         overview_session_stub(BackendId::new(), ThreadParamsMode::Cloud);
     let remote_owner = BackendId::new();
@@ -547,18 +550,18 @@ async fn overview_keeps_rows_and_routes_actions_to_the_owner() -> Result<()> {
         Some(&Some(Vec::new()))
     );
     assert!(!app.agents_overview.view_state.lock().unwrap().has_more);
-    assert_eq!(app.agents_overview.threads.len(), 2);
+    assert_eq!(app.threads.overview.threads.len(), 2);
     assert_eq!(app.backend_registry.owner(remote_id), Some(remote_owner));
     assert_eq!(
         app.backend_registry.owner(colliding_id),
         Some(displayed.backend_id())
     );
-    assert!(!app.agents_overview.threads.contains_key(&colliding_id));
+    assert!(!app.threads.overview.threads.contains_key(&colliding_id));
 
     app.handle_app_server_event(&displayed, name_updated(remote_id, /*thread_name*/ None))
         .await;
     assert_eq!(
-        app.agents_overview.threads[&remote_id].as_ref(),
+        app.threads.overview.threads[&remote_id].as_ref(),
         Some(&remote)
     );
 
@@ -580,7 +583,7 @@ async fn overview_keeps_rows_and_routes_actions_to_the_owner() -> Result<()> {
         ));
     }
     assert!(commands.try_recv().is_err());
-    assert!(app.agents_overview.threads.contains_key(&local_id));
+    assert!(app.threads.overview.threads.contains_key(&local_id));
     let mut view = app.agents_overview_view(vec![remote], Some(remote_id));
     assert!(!view.pin_action_supported);
     view.handle_key_event(KeyCode::Char('n').into());
@@ -648,6 +651,71 @@ async fn overview_keeps_rows_and_routes_actions_to_the_owner() -> Result<()> {
 }
 
 #[tokio::test]
+async fn overview_show_more_schedules_both_backends() {
+    let mut app = make_test_app().await;
+    let [
+        (first, _first_commands, _first_events),
+        (second, _second_commands, _second_events),
+    ] = [(); 2].map(|()| overview_session_stub(BackendId::new(), ThreadParamsMode::Cloud));
+    for session in [&first, &second] {
+        let owner = session.backend_id();
+        app.backend_registry.connect(session);
+        app.agents_overview.initialized.insert(owner);
+        app.agents_overview
+            .discovery
+            .insert(owner, Default::default());
+    }
+    let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
+    app.chat_widget.show_bottom_pane_view(Box::new(view));
+
+    app.show_more_agents_overview(&first);
+
+    assert!(app.agents_overview.active_refresh.is_some());
+    assert_eq!(app.agents_overview.pending_refresh_backends.len(), 1);
+    assert_eq!(app.agents_overview.show_more_backends.len(), 1);
+    let owner = app.agents_overview.active_refresh.unwrap().1;
+    let original_request = app.agents_overview.active_refresh;
+    let removed = ThreadId::new();
+    app.backend_registry.observe(owner, removed);
+    app.threads.overview.removed_threads.insert(removed);
+    app.agents_overview
+        .active_refresh_thread_ids
+        .insert(removed);
+    let (active, waiting) = if first.backend_id() == owner {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    // A pin on the waiting backend preserves the active read. A pin on the active
+    // backend restarts its read without requeueing an already removed thread.
+    for displayed in [waiting, active] {
+        let pin = Uuid::new_v4();
+        app.agents_overview.pending_pin_change = Some((pin, displayed.backend_id()));
+        app.complete_agents_overview_pin(
+            displayed,
+            displayed.backend_id(),
+            pin,
+            ThreadId::new(),
+            /*pinned*/ true,
+            Ok(()),
+        );
+        let overview = &app.agents_overview;
+        if displayed.backend_id() != owner {
+            assert_eq!(overview.active_refresh, original_request);
+        } else {
+            assert_ne!(overview.active_refresh, original_request);
+            assert!(!overview.active_refresh_thread_ids.contains(&removed));
+        }
+        assert!(!app.threads.overview.refresh_thread_ids.contains(&removed));
+        assert!(overview.refresh_show_more);
+        let waiting = &overview.show_more_backends;
+        assert_eq!(waiting.len(), 1);
+        let queued = &overview.pending_refresh_backends;
+        assert!(waiting.iter().all(|id| queued.contains(id)));
+    }
+}
+
+#[tokio::test]
 async fn overview_hides_show_more_when_only_paginated_backend_disconnects() {
     let mut app = make_test_app().await;
     let (client, _commands, _events) = CloudClient::channel(/*capacity*/ 1);
@@ -669,10 +737,7 @@ async fn overview_hides_show_more_when_only_paginated_backend_disconnects() {
     app.open_agents_overview(&session);
 
     assert!(app.backend_registry.request_handle(owner).is_none());
-    assert!(
-        !app.agents_overview
-            .has_more_for(&app.backend_registry, owner)
-    );
+    assert!(!app.agents_overview.has_more(&app.backend_registry));
     assert!(!app.agents_overview.view_state.lock().unwrap().has_more);
     app.show_more_agents_overview(&session);
     assert!(app.agents_overview.active_refresh.is_none());
@@ -772,6 +837,7 @@ pub(in crate::app) fn overview_thread(
         extra: None,
         project_id: None,
         daybreak_enabled: None,
+        daybreak_program_propagation_enrolled: None,
         session_id: parent_thread_id.unwrap_or(thread_id).to_string(),
         forked_from_id: None,
         attached_to_thread_id: None,
@@ -866,6 +932,7 @@ async fn shared_overview_keeps_rows_and_replays_changes_over_stale_reads() -> Re
             &mut tui,
             &mut app_server,
             AppEvent::DynamicToolThreadStarted {
+                backend_id: None,
                 thread,
                 task_tools_available: false,
                 registered,
@@ -875,7 +942,7 @@ async fn shared_overview_keeps_rows_and_replays_changes_over_stale_reads() -> Re
         registration.await?;
     }
     assert_eq!(
-        app.agents_overview.threads,
+        app.threads.overview.threads,
         HashMap::from([
             (retained, Some(retained_thread.clone())),
             (created, Some(created_thread.clone())),
@@ -908,7 +975,7 @@ async fn shared_overview_keeps_rows_and_replays_changes_over_stale_reads() -> Re
         (retained, Some(retained_thread.clone())),
         (created, Some(created_thread)),
     ]);
-    assert_eq!(app.agents_overview.threads, expected);
+    assert_eq!(app.threads.overview.threads, expected);
     assert_eq!(app.agents_overview.refill_count(app_server.backend_id()), 0);
 
     let request_id = Uuid::new_v4();
@@ -945,9 +1012,9 @@ async fn shared_overview_keeps_rows_and_replays_changes_over_stale_reads() -> Re
             pinned_thread_ids: None,
         }),
     );
-    assert_eq!(app.agents_overview.threads, expected);
+    assert_eq!(app.threads.overview.threads, expected);
     assert_eq!(
-        app.agents_overview.activity[&retained]
+        app.threads.overview.activity[&retained]
             .latest_prompt
             .as_deref(),
         Some("Current request")
@@ -960,7 +1027,7 @@ async fn shared_overview_keeps_rows_and_replays_changes_over_stale_reads() -> Re
         request_id,
         Err("temporarily unavailable".to_string()),
     );
-    assert_eq!(app.agents_overview.threads, expected);
+    assert_eq!(app.threads.overview.threads, expected);
 
     let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
     app.chat_widget.show_bottom_pane_view(Box::new(view));
@@ -975,11 +1042,11 @@ async fn shared_overview_keeps_rows_and_replays_changes_over_stale_reads() -> Re
     ] {
         let old_request = Uuid::new_v4();
         app.agents_overview.active_refresh = Some((old_request, app_server.backend_id()));
-        app.agents_overview.activity.entry(retained).or_default();
-        app.agents_overview.last_messages = stale_messages.clone();
+        app.threads.overview.activity.entry(retained).or_default();
+        app.threads.overview.last_messages = stale_messages.clone();
         app.handle_app_server_event(&app_server, event).await;
-        assert!(!app.agents_overview.activity.contains_key(&retained));
-        assert!(app.agents_overview.last_messages.is_empty());
+        assert!(!app.threads.overview.activity.contains_key(&retained));
+        assert!(app.threads.overview.last_messages.is_empty());
         // Fresh activity must survive an older read arriving after invalidation.
         app.track_agents_overview_notification(&reasoning_delta(
             retained,
@@ -1004,11 +1071,11 @@ async fn shared_overview_keeps_rows_and_replays_changes_over_stale_reads() -> Re
                     pinned_thread_ids: None,
                 }),
             );
-            assert!(app.agents_overview.last_messages.is_empty());
+            assert!(app.threads.overview.last_messages.is_empty());
         }
-        assert!(app.agents_overview.activity.contains_key(&retained));
+        assert!(app.threads.overview.activity.contains_key(&retained));
         assert_eq!(
-            app.agents_overview.activity[&retained]
+            app.threads.overview.activity[&retained]
                 .latest_prompt
                 .as_deref(),
             Some("Current request")
@@ -1033,7 +1100,7 @@ async fn shared_overview_keeps_rows_and_replays_changes_over_stale_reads() -> Re
         app.agents_overview.active_refresh.map(|(id, _)| id),
         Some(interrupted_request)
     );
-    assert!(app.agents_overview.removed_threads.contains(&retained));
+    assert!(app.threads.overview.removed_threads.contains(&retained));
     assert!(
         app.agents_overview
             .active_refresh_thread_ids
@@ -1054,7 +1121,7 @@ async fn shared_overview_keeps_rows_and_replays_changes_over_stale_reads() -> Re
         HashSet::from([created])
     );
     finish_overview_refresh(&mut app, &app_server, &mut events).await;
-    assert!(!app.agents_overview.threads.contains_key(&retained));
+    assert!(!app.threads.overview.threads.contains_key(&retained));
     app_server.shutdown().await?;
     Ok(())
 }
@@ -1062,6 +1129,7 @@ async fn shared_overview_keeps_rows_and_replays_changes_over_stale_reads() -> Re
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Result<()> {
     let mut app = make_test_app().await;
+    crate::app::test_support::use_modal_agents_overview(&mut app);
     trust_fixture_folders(&mut app);
     let mut ids = Vec::new();
     for day in 1..=12 {
@@ -1142,10 +1210,10 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
     let recent_ids: HashSet<_> = ids[2..].iter().copied().collect();
     let mut expected = recent_ids.clone();
     expected.insert(ids[0]);
-    let retained: HashSet<_> = app.agents_overview.threads.keys().copied().collect();
+    let retained: HashSet<_> = app.threads.overview.threads.keys().copied().collect();
     assert_eq!(retained, expected);
-    assert!(app.agents_overview.last_messages.is_empty());
-    let thread = app.agents_overview.threads[&ids[10]].as_ref().unwrap();
+    assert!(app.threads.overview.last_messages.is_empty());
+    let thread = app.threads.overview.threads[&ids[10]].as_ref().unwrap();
     assert_eq!(thread.status, ThreadStatus::NotLoaded);
 
     let created = app_server.start_thread(&config).await?.session.thread_id;
@@ -1163,7 +1231,7 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
         Some(crate::bottom_pane::ViewCompletion::Accepted);
     app.chat_widget.pre_draw_tick();
     finish_overview_refresh(&mut app, &app_server, &mut event_rx).await;
-    let retained: HashSet<_> = app.agents_overview.threads.keys().copied().collect();
+    let retained: HashSet<_> = app.threads.overview.threads.keys().copied().collect();
     assert_eq!(retained, expected);
 
     // A creation notification adds a session without attaching a local view.
@@ -1177,7 +1245,7 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
         }
     }).await.expect("creation notification received");
     expected.insert(created);
-    let retained: HashSet<_> = app.agents_overview.threads.keys().copied().collect();
+    let retained: HashSet<_> = app.threads.overview.threads.keys().copied().collect();
     assert_eq!(retained, expected);
 
     // Opening older history is a local addition, even without starting a turn.
@@ -1220,6 +1288,7 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
 
     // A fresh TUI/server has no in-memory additions; read-only resumes did not promote history.
     let mut restarted = make_test_app().await;
+    crate::app::test_support::use_modal_agents_overview(&mut restarted);
     restarted.app_server_target = app.app_server_target.clone();
     let app_server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1227,7 +1296,7 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
     restarted.backend_registry.connect(&app_server);
     restarted.refresh_agents_overview_threads(&app_server);
     finish_overview_refresh(&mut restarted, &app_server, &mut event_rx).await;
-    let retained: HashSet<_> = restarted.agents_overview.threads.keys().copied().collect();
+    let retained: HashSet<_> = restarted.threads.overview.threads.keys().copied().collect();
     assert_eq!(retained, recent_ids);
     restarted.open_agents_overview(&app_server);
     let rendered = render_bottom_popup(&restarted.chat_widget, /*width*/ 80)
@@ -1240,7 +1309,7 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
     assert!(
         restarted
             .agents_overview
-            .has_more_for(&restarted.backend_registry, app_server.backend_id())
+            .has_more(&restarted.backend_registry)
     );
     // Opening starts a metadata refresh; Show more queues behind it.
     restarted.show_more_agents_overview(&app_server);
@@ -1248,7 +1317,8 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
     finish_overview_refresh(&mut restarted, &app_server, &mut event_rx).await;
     assert_eq!(
         restarted
-            .agents_overview
+            .threads
+            .overview
             .threads
             .keys()
             .copied()
@@ -1258,7 +1328,7 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
     assert!(
         !restarted
             .agents_overview
-            .has_more_for(&restarted.backend_registry, app_server.backend_id())
+            .has_more(&restarted.backend_registry)
     );
     app_server.shutdown().await?;
     Ok(())
@@ -1313,7 +1383,8 @@ async fn check_hidden_thread_does_not_refresh_shared_overview(source: &str) {
     app.primary_thread_id = Some(parent_thread_id);
     app.active_thread_id = Some(parent_thread_id);
     app.ensure_thread_channel(parent_thread_id);
-    app.agents_overview
+    app.threads
+        .overview
         .dispatched_requests
         .insert(parent_thread_id, Vec::new());
 
@@ -1344,9 +1415,14 @@ async fn check_hidden_thread_does_not_refresh_shared_overview(source: &str) {
         ),
         (Some(request_id), false)
     );
-    assert!(!app.thread_event_channels.contains_key(&hidden_thread_id));
     assert!(
-        !app.agents_overview
+        !app.threads
+            .thread_event_channels
+            .contains_key(&hidden_thread_id)
+    );
+    assert!(
+        !app.threads
+            .overview
             .dispatched_requests
             .contains_key(&hidden_thread_id)
     );
@@ -1377,9 +1453,14 @@ async fn check_hidden_thread_does_not_refresh_shared_overview(source: &str) {
         ),
         (Some(request_id), true)
     );
-    assert!(app.thread_event_channels.contains_key(&visible_thread_id));
     assert!(
-        app.agents_overview
+        app.threads
+            .thread_event_channels
+            .contains_key(&visible_thread_id)
+    );
+    assert!(
+        app.threads
+            .overview
             .dispatched_requests
             .contains_key(&visible_thread_id)
     );
@@ -1388,7 +1469,7 @@ async fn check_hidden_thread_does_not_refresh_shared_overview(source: &str) {
 }
 
 #[tokio::test]
-async fn agents_overview_details_show_available_attention_without_expanding_rows() -> Result<()> {
+async fn agents_overview_details_show_available_attention() -> Result<()> {
     let mut app = make_test_app_with_chat().await;
     let app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let [root, failed_agent, child, unloaded] = std::array::from_fn(|_| ThreadId::new());
@@ -1424,18 +1505,18 @@ async fn agents_overview_details_show_available_attention_without_expanding_rows
     threads[2].reasoning_effort = Some(codex_protocol::openai_models::ReasoningEffort::Custom(
         "deliberate".repeat(12),
     ));
-    app.agents_overview.threads = threads
+    app.threads.overview.threads = threads
         .iter()
         .cloned()
         .map(|thread| (ThreadId::from_string(&thread.id).unwrap(), Some(thread)))
         .collect();
-    app.agents_overview.last_messages.insert(
+    app.threads.overview.last_messages.insert(
         unloaded,
         super::super::agents_overview_details::preview_text(
             &"Found the regression\nin the parser. ".repeat(20),
         ),
     );
-    app.agents_overview.dispatched_requests.insert(
+    app.threads.overview.dispatched_requests.insert(
         child,
         vec![ServerRequest::ToolRequestUserInput {
             request_id: RequestId::Integer(42),
@@ -1483,7 +1564,7 @@ async fn agents_overview_details_show_available_attention_without_expanding_rows
     let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 96);
     assert!(!rendered.contains("Which dependency version"));
     assert!(rendered.contains("Waiting for approval."));
-    assert!(app.thread_event_channels.is_empty());
+    assert!(app.threads.thread_event_channels.is_empty());
     assert!(app.agents_overview.active_refresh.is_none());
 
     let view = app.agents_overview_view(threads, Some(unloaded));
@@ -1522,11 +1603,12 @@ async fn agents_overview_details_render_markdown() {
         ThreadStatus::Idle,
     );
     thread.preview = "Review **parser** and `token` handling.".into();
-    app.agents_overview
+    app.threads
+        .overview
         .threads
         .insert(thread_id, Some(thread.clone()));
     let message = "## Findings\n\n- Fixed **parsing** and `tokens` with a long explanation that wraps.\n- Kept *compatibility*.\n\n```rust\nlet token = 1;\n```";
-    app.agents_overview.last_messages.insert(
+    app.threads.overview.last_messages.insert(
         thread_id,
         super::super::agents_overview_details::preview_markdown(message),
     );
@@ -1541,7 +1623,7 @@ async fn agents_overview_details_render_markdown() {
         normalize_agent_center_snapshot(&cached)
     );
 
-    app.agents_overview.last_messages.clear();
+    app.threads.overview.last_messages.clear();
     app.track_agents_overview_activity(
         thread_id,
         &ServerNotification::ItemCompleted(
@@ -1573,7 +1655,8 @@ async fn agents_overview_details_render_markdown() {
         },
     ));
     assert_eq!(
-        app.agents_overview
+        app.threads
+            .overview
             .last_messages
             .get(&thread_id)
             .map(String::as_str),
@@ -1581,8 +1664,8 @@ async fn agents_overview_details_render_markdown() {
     );
 
     thread.preview = format!("```\n{}\n```", "long prompt ".repeat(25));
-    app.agents_overview.activity.clear();
-    app.agents_overview.last_messages.insert(
+    app.threads.overview.activity.clear();
+    app.threads.overview.last_messages.insert(
         thread_id,
         "```\nlet explanation = \"A long code line should wrap inside the task details panel.\";\n```".into(),
     );
@@ -1594,7 +1677,7 @@ async fn agents_overview_details_render_markdown() {
         normalize_agent_center_snapshot(render_bottom_popup(&app.chat_widget, /*width*/ 96))
     );
 
-    app.agents_overview.last_messages.insert(
+    app.threads.overview.last_messages.insert(
         thread_id,
         "```md\n| Check | Result |\n| --- | --- |\n| Parser | Fixed |\n```".into(),
     );
@@ -1618,7 +1701,7 @@ async fn agents_overview_preview_links_survive_wrapping_and_clipping() {
     );
     let destination = "https://example.com/a/long/path/to/the/pull/request";
     thread.preview = "[Prompt](https://example.com/prompt)".into();
-    app.agents_overview.last_messages.insert(
+    app.threads.overview.last_messages.insert(
         thread_id,
         format!("Opened [a pull request with a label that wraps across rows]({destination}).\n\nMore context that should be clipped in a short preview.\n\nAdditional details."),
     );
@@ -1678,10 +1761,12 @@ async fn agents_overview_reasoning_uses_existing_events_and_expires_with_attachm
         },
     );
     thread.preview.clear();
-    app.agents_overview
+    app.threads
+        .overview
         .threads
         .insert(thread_id, Some(thread.clone()));
-    app.thread_event_channels
+    app.threads
+        .thread_event_channels
         .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 8));
     let view = app.agents_overview_view(vec![thread.clone()], Some(thread_id));
     app.agents_overview.visible_thread_ids = view.thread_ids();
@@ -1707,7 +1792,8 @@ async fn agents_overview_reasoning_uses_existing_events_and_expires_with_attachm
         thread.status.clone(),
     );
     let parent_id = ThreadId::from_string(&parent.id).unwrap();
-    app.agents_overview
+    app.threads
+        .overview
         .threads
         .insert(parent_id, Some(parent.clone()));
     app.track_agents_overview_notification(&ServerNotification::ItemCompleted(
@@ -1727,7 +1813,11 @@ async fn agents_overview_reasoning_uses_existing_events_and_expires_with_attachm
             /*completed_at_ms*/ 0,
         ),
     ));
-    let channel = app.thread_event_channels.remove(&thread_id).unwrap();
+    let channel = app
+        .threads
+        .thread_event_channels
+        .remove(&thread_id)
+        .unwrap();
     let details = app.agents_overview_details(
         &parent,
         &HashMap::from([(parent.id.clone(), vec![&thread])]),
@@ -1738,7 +1828,7 @@ async fn agents_overview_reasoning_uses_existing_events_and_expires_with_attachm
             .iter()
             .any(|line| line.to_string().contains("Checking cold-start regressions"))
     );
-    app.thread_event_channels.insert(thread_id, channel);
+    app.threads.thread_event_channels.insert(thread_id, channel);
 
     // A new, oversized header clears the previous one and cannot grow the parsing buffer indefinitely.
     for delta in [format!("**{}", "界".repeat(10_000)), "**".into()] {
@@ -1751,7 +1841,8 @@ async fn agents_overview_reasoning_uses_existing_events_and_expires_with_attachm
         "next",
         "**Running tests**",
     ));
-    app.thread_event_channels
+    app.threads
+        .thread_event_channels
         .get_mut(&thread_id)
         .unwrap()
         .mark_replay_only();
@@ -1762,12 +1853,13 @@ async fn agents_overview_reasoning_uses_existing_events_and_expires_with_attachm
             thread_id: thread_id.to_string(),
         },
     ));
-    assert!(!app.agents_overview.activity.contains_key(&thread_id));
+    assert!(!app.threads.overview.activity.contains_key(&thread_id));
 }
 
 #[tokio::test]
 async fn worktrees_overview_groups_by_project_or_directory() {
-    let mut app = make_test_app_with_chat().await;
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    attach_thread(&mut app, ThreadId::new());
     let root = tempfile::tempdir().unwrap();
     let primary = root.path().join("primary");
     let linked = root.path().join("linked");
@@ -1834,8 +1926,19 @@ async fn worktrees_overview_groups_by_project_or_directory() {
     });
     let width = 160;
     let view = app.agents_overview_view(threads, /*selected_thread_id*/ None);
+    app.agents_overview.visible_thread_ids = view.thread_ids();
+    for row in &view.rows {
+        app.threads
+            .overview
+            .threads
+            .insert(row.thread_id, Some(row.thread.clone()));
+    }
     app.chat_widget.show_bottom_pane_view(Box::new(view));
-    let project_popup = render_bottom_popup(&app.chat_widget, width);
+    let initial = render_bottom_popup(&app.chat_widget, width);
+    for (heading, _) in &directory_headings[..2] {
+        assert!(initial.contains(&format!("{heading}  2")), "{initial}");
+    }
+    let selected = app.overview_selected_thread_id().unwrap();
     let project_root = primary.join("");
     let project_headings = [
         (&project_root, "/tmp/worktree-root/primary"),
@@ -1851,14 +1954,23 @@ async fn worktrees_overview_groups_by_project_or_directory() {
             stable,
         )
     });
-    assert!(
-        project_popup.contains(&format!("{}  4", project_headings[0].0)),
-        "{project_popup}"
-    );
-    assert!(
-        project_popup.contains(&format!("{}  2", project_headings[1].0)),
-        "{project_popup}"
-    );
+    let mut project_popup = initial;
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 10), async {
+        while !project_popup.contains(&format!("{}  4", project_headings[0].0))
+            || !project_popup.contains(&format!("{}  2", project_headings[1].0))
+        {
+            if matches!(
+                events.recv().await.unwrap(),
+                AppEvent::AgentsOverviewGroupsUpdated
+            ) {
+                app.repaint_agents_overview();
+                project_popup = render_bottom_popup(&app.chat_widget, width);
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Timed out waiting for grouped worktrees\n{project_popup}"));
+    assert_eq!(app.overview_selected_thread_id(), Some(selected));
     let mut project_grouping = project_popup
         .lines()
         .map(|line| line.split('│').next().unwrap_or(line).trim_end())
@@ -1882,7 +1994,8 @@ async fn worktrees_overview_groups_by_project_or_directory() {
         .collect::<Vec<_>>()
         .join("\n");
     for (heading, stable) in directory_headings.iter().rev() {
-        directory_grouping = directory_grouping.replace(heading, stable);
+        // Long paths can truncate to the same heading for both worktrees.
+        directory_grouping = directory_grouping.replacen(heading, stable, 1);
     }
     let directory_grouping = directory_grouping.replace('\\', "/");
     insta::with_settings!({snapshot_path => "../snapshots"}, {
@@ -2030,7 +2143,7 @@ async fn shared_overview_shows_only_root_sessions() {
     threads.push(attached);
     let default_model = app
         .model_catalog
-        .models
+        .models()
         .first()
         .expect("test model catalog");
     threads[0].model = Some(default_model.model.clone());
@@ -2134,18 +2247,31 @@ async fn shared_overview_shows_only_root_sessions() {
             "Previous conversation",
         )]),
     ));
-    let mut tui = crate::tui::test_support::make_test_tui().expect("test terminal");
-    let screen_size = tui.terminal.last_known_screen_size;
-    app.render_chat_widget_frame(&mut tui, screen_size)
-        .expect("render full-screen dashboard");
+    let screen_size = Size::new(/*width*/ 200, /*height*/ 24);
+    let mut tui =
+        crate::tui::test_support::make_test_tui_with_size(screen_size).expect("test terminal");
+    app.local_settings.tui.max_conversation_width = Some(80);
+    for owned in [true, false] {
+        tui.set_owned_screen(owned).unwrap();
+        let dashboard = super::super::test_support::side_frame(&mut app, &mut tui, screen_size)
+            .expect("render full-screen dashboard");
+        assert!(
+            dashboard.lines().any(|row| row
+                .split_once("Task details")
+                .is_some_and(|(before, _)| before.chars().count() >= 80)),
+            "{dashboard}"
+        );
+    }
     assert_eq!(tui.terminal.viewport_area.height, screen_size.height);
     app.agents_overview.view_state.lock().unwrap().completion =
         Some(crate::bottom_pane::ViewCompletion::Accepted);
     app.chat_widget.pre_draw_tick();
-    app.render_chat_widget_frame(&mut tui, screen_size)
+    let chat = app
+        .render_chat_widget_frame(&mut tui, screen_size)
         .expect("restore conversation after closing dashboard");
+    assert_eq!(chat.width, 80);
     assert!(tui.terminal.viewport_area.height < screen_size.height);
-    assert!(app.last_rendered_history_tail.is_some());
+    assert!(app.has_emitted_history_lines);
 }
 
 #[tokio::test]
@@ -2252,7 +2378,7 @@ async fn failed_root_switch_keeps_background_requests_on_the_active_session() ->
     app.select_agents_overview_thread(&mut tui, &mut app_server, ThreadId::new())
         .await?;
 
-    assert!(app.agents_overview.dispatched_requests.is_empty());
+    assert!(app.threads.overview.dispatched_requests.is_empty());
     app_server.shutdown().await?;
     Ok(())
 }
@@ -2316,10 +2442,97 @@ async fn root_switch_preserves_vim_line_yank() -> Result<()> {
 }
 
 #[tokio::test]
+async fn new_session_selects_its_task_when_the_open_dock_receives_the_row() -> Result<()> {
+    let mut app = Box::pin(make_test_app()).await;
+    trust_fixture_folders(&mut app);
+    app.local_settings.tui.animations = false;
+    std::fs::write(
+        &app.local_settings.user_config_path,
+        "[features]\ntui_workspace = true\n[tui]\nanimations = false\n",
+    )?;
+    app.config.features.enable(Feature::TuiWorkspace)?;
+    let mut tui = crate::tui::test_support::make_test_tui_with_size(Size::new(
+        /*width*/ 100, /*height*/ 24,
+    ))?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    app.local_settings.transcript_mode = tui.transcript_mode();
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let previous = Box::pin(server.start_thread(&app.config)).await?;
+    let previous_id = previous.session.thread_id;
+    app.enqueue_primary_thread_session(previous.session, previous.turns)
+        .await?;
+    let previous_row = overview_thread(
+        previous_id,
+        /*parent_thread_id*/ None,
+        "Previous task",
+        ThreadStatus::Idle,
+    );
+    app.threads
+        .overview
+        .threads
+        .insert(previous_id, Some(previous_row));
+    app.open_agents_overview(&server);
+    app.focus_workspace_composer(&mut tui);
+    assert_eq!(app.overview_selected_thread_id(), Some(previous_id));
+
+    tui.pause_events();
+    Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::NewSession { name: None })).await?;
+    let new_id = app.current_displayed_thread_id().expect("new conversation");
+    assert_ne!(new_id, previous_id);
+    app.repaint_agents_overview();
+    let thread = server.thread_read(new_id, /*include_turns*/ false).await?;
+    let started = ServerNotification::ThreadStarted(ThreadStartedNotification { thread });
+    Box::pin(app.handle_app_server_event(
+        &server,
+        AppServerEvent::ServerNotification(Box::new(started)),
+    ))
+    .await;
+    assert_eq!(app.overview_selected_thread_id(), Some(new_id));
+    assert!(!app.workspace_center_owns_input());
+
+    app.render_chat_widget_frame(&mut tui, Size::new(/*width*/ 100, /*height*/ 24))?;
+    let screen = crate::app::owned_transcript::tests::buffer_text(tui.terminal.previous_buffer());
+    let selected_title = screen
+        .lines()
+        .filter_map(|line| line.split_once('│'))
+        .map(|(dock, _)| dock.trim())
+        .find(|line| line.starts_with('›'))
+        .expect("selected task in dock");
+    insta::assert_snapshot!(selected_title, @"› ○ Untitled task");
+
+    app.open_agents_overview(&server);
+    app.handle_workspace_key(&mut tui, &mut server, KeyCode::Down.into())
+        .await;
+    assert_eq!(app.overview_selected_thread_id(), Some(previous_id));
+    app.focus_workspace_composer(&mut tui);
+    app.repaint_agents_overview();
+    assert_eq!(app.overview_selected_thread_id(), Some(previous_id));
+
+    app.open_agents_overview(&server);
+    Box::pin(app.new_agents_overview_session(&mut tui, &mut server, /*cwd*/ None)).await?;
+    assert_ne!(app.current_displayed_thread_id(), Some(new_id));
+    assert!(app.agents_overview.workspace.is_open());
+    assert!(!app.workspace_center_owns_input());
+
+    // Read receipts follow the visible conversation, including while the wide dock has focus.
+    app.open_agents_overview(&server);
+    let displayed = app.current_displayed_thread_id().expect("new dock task");
+    for (width, visible) in [(100, Some(displayed)), (50, None)] {
+        let size = Size::new(width, /*height*/ 24);
+        tui.terminal.resize(size)?;
+        Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Resize(size))).await?;
+        assert_eq!(server.focused_conversation, visible);
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn root_switch_loads_local_preferences_from_disk() -> Result<()> {
     // Keep the large setup and root-switch futures off the test thread's stack.
     let mut app = Box::pin(make_test_app()).await;
     trust_fixture_folders(&mut app);
+    app.local_settings.tui.animations = false;
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(
         app.chat_widget.config_ref(),
     ))
@@ -2340,15 +2553,28 @@ async fn root_switch_loads_local_preferences_from_disk() -> Result<()> {
     )?;
     std::fs::write(
         app.local_settings.user_config_path.as_path(),
-        "[tui]\ntheme = \"dracula\"\nresume_cwd = \"session\"\n[history]\npersistence = \"none\"\n",
+        "[features]\ntui_workspace = true\n[tui]\nanimations = false\ntheme = \"dracula\"\nresume_cwd = \"session\"\n[history]\npersistence = \"none\"\n",
     )?;
     let config = Box::pin(app.rebuild_config_for_cwd(app.config.cwd.to_path_buf())).await?;
-    let expected = crate::local_settings::LocalSettings::from(&config);
-    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut tui = crate::tui::test_support::make_test_tui_with_size(Size::new(
+        /*width*/ 100, /*height*/ 24,
+    ))?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let expected = crate::test_support::client_settings(&config).for_tui(&tui);
+    app.config.features.enable(Feature::TuiWorkspace)?;
+    app.local_settings.transcript_mode = tui.transcript_mode();
+    app.open_agents_overview(&app_server);
 
-    Box::pin(app.select_agents_overview_thread(&mut tui, &mut app_server, target_thread_id))
-        .await?;
-
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut app_server,
+        AppEvent::SelectAgentsOverviewThread {
+            thread_id: target_thread_id,
+        },
+    ))
+    .await?;
+    assert!(app.agents_overview.workspace.is_open());
+    assert!(!app.workspace_center_owns_input());
     assert_eq!(app.current_displayed_thread_id(), Some(target_thread_id));
     assert_eq!(app.local_settings, expected);
     assert_eq!(app.chat_widget.local_settings, expected);
@@ -2393,7 +2619,7 @@ async fn root_switch_preserves_idle_root_with_running_subagent() -> Result<()> {
     app.upsert_agent_picker_thread(
         child_id, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
     );
-    app.agent_navigation.mark_running(child_id);
+    app.threads.agent_navigation.mark_running(child_id);
     app.active_thread_id = Some(child_id);
     let mut tui = crate::tui::test_support::make_test_tui()?;
 
@@ -2401,7 +2627,8 @@ async fn root_switch_preserves_idle_root_with_running_subagent() -> Result<()> {
         .await?;
 
     assert!(
-        app.agents_overview
+        app.threads
+            .overview
             .dispatched_requests
             .contains_key(&idle_child_id)
     );
@@ -2410,6 +2637,7 @@ async fn root_switch_preserves_idle_root_with_running_subagent() -> Result<()> {
         AppServerEvent::ServerRequest(Box::new(ServerRequest::DynamicToolCall {
             request_id: RequestId::Integer(99),
             params: DynamicToolCallParams {
+                supported_result_format: None,
                 thread_id: idle_child_id.to_string(),
                 turn_id: "turn".into(),
                 call_id: "call".into(),
@@ -2420,7 +2648,7 @@ async fn root_switch_preserves_idle_root_with_running_subagent() -> Result<()> {
         })),
     )
     .await;
-    assert!(app.agents_overview.dispatched_requests[&idle_child_id].is_empty());
+    assert!(app.threads.overview.dispatched_requests[&idle_child_id].is_empty());
     let response: ThreadUnsubscribeResponse = app_server
         .request_handle()
         .request_typed(ClientRequest::ThreadUnsubscribe {
@@ -2468,7 +2696,7 @@ async fn overview_selection_applies_user_permissions_only_to_unloaded_threads() 
     let mut app_server =
         Box::pin(crate::start_embedded_app_server_for_picker(&server_config)).await?;
     let loaded = Box::pin(app_server.resume_thread(
-        &crate::local_settings::LocalSettings::from(&server_config),
+        &crate::test_support::client_settings(&server_config),
         server_config.clone(),
         thread_ids[0],
         crate::app_server_session::ResumeModelSettings::RestoreFromThread,
@@ -2643,6 +2871,7 @@ async fn overview_cold_resume_honors_working_directory_selection() -> Result<()>
         ("current", false, false),
         ("session", true, false),
         ("session", true, true),
+        ("session", false, true),
         ("session", false, false),
     ] {
         // Keep the large setup and cold-resume futures off the Windows test stack.
@@ -2684,7 +2913,7 @@ async fn overview_cold_resume_honors_working_directory_selection() -> Result<()>
             }
         });
         app.runtime_working_directory_override = runtime_cwd.then(|| chosen.to_path_buf());
-        let expected_cwd = if mode == "current" || cli_cwd || runtime_cwd {
+        let expected_cwd = if mode == "current" || cli_cwd {
             chosen
         } else {
             test_path_buf("/").abs()
@@ -3164,11 +3393,7 @@ async fn check_resume_round_trip(round_trip: ResumeRoundTrip) -> Result<()> {
                 ),
             )
             .await?;
-            assert!(
-                app.active_thread_rx
-                    .as_ref()
-                    .is_some_and(|rx| !rx.is_empty())
-            );
+            assert!(app.active_thread_rx().is_some_and(|rx| !rx.is_empty()));
         }
         let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
         app.chat_widget.show_bottom_pane_view(Box::new(view));
@@ -3424,6 +3649,7 @@ async fn command_center_handles_resume_failure_and_success() -> Result<()> {
 #[tokio::test]
 async fn command_center_attach_conflict_opens_read_only_and_retries() -> Result<()> {
     let mut app = Box::pin(make_test_app()).await;
+    crate::app::test_support::use_modal_agents_overview(&mut app);
     trust_fixture_folders(&mut app);
     std::fs::write(
         app.config.codex_home.join("config.toml"),
@@ -3469,7 +3695,8 @@ async fn command_center_attach_conflict_opens_read_only_and_retries() -> Result<
             &app.app_server_target,
             /*server_version*/ None,
         );
-    app.agents_overview
+    app.threads
+        .overview
         .threads
         .insert(thread_id, Some(thread.clone()));
     app.chat_widget.insert_str("Retained task draft");
@@ -3479,7 +3706,7 @@ async fn command_center_attach_conflict_opens_read_only_and_retries() -> Result<
             .capture_thread_input_state()
             .expect("task draft"),
     );
-    app.agents_overview.dispatched_requests.insert(
+    app.threads.overview.dispatched_requests.insert(
         thread_id,
         vec![ServerRequest::ToolRequestUserInput {
             request_id: RequestId::Integer(42),
@@ -3527,15 +3754,18 @@ async fn command_center_attach_conflict_opens_read_only_and_retries() -> Result<
     assert_eq!(app.chat_widget.thread_id(), Some(thread_id));
     assert!(app.chat_widget.is_external_writer_view());
     assert_eq!(
-        app.thread_event_channels[&thread_id].attachment(),
+        app.threads.thread_event_channels[&thread_id].attachment(),
         ThreadEventAttachment::ExternalWriter
     );
-    assert_eq!(app.agents_overview.dispatched_requests[&thread_id].len(), 1);
+    assert_eq!(
+        app.threads.overview.dispatched_requests[&thread_id].len(),
+        1
+    );
     assert_eq!(
         app.chat_widget.composer_text_with_pending(),
         "Retained task draft"
     );
-    let turns = app.thread_event_channels[&thread_id]
+    let turns = app.threads.thread_event_channels[&thread_id]
         .store
         .lock()
         .await
@@ -3570,7 +3800,7 @@ async fn command_center_attach_conflict_opens_read_only_and_retries() -> Result<
         "Retained task draft"
     );
     assert_eq!(
-        app.thread_event_channels[&thread_id]
+        app.threads.thread_event_channels[&thread_id]
             .store
             .lock()
             .await
@@ -3607,7 +3837,8 @@ async fn command_center_attach_conflict_opens_read_only_and_retries() -> Result<
 
     // Buffered requests stay untouched while viewing; remove the synthetic request before retry.
     assert_eq!(
-        app.agents_overview
+        app.threads
+            .overview
             .dispatched_requests
             .remove(&thread_id)
             .unwrap()
@@ -3619,7 +3850,7 @@ async fn command_center_attach_conflict_opens_read_only_and_retries() -> Result<
     assert_eq!(app.chat_widget.thread_id(), Some(thread_id));
     assert!(!app.chat_widget.is_external_writer_view());
     assert_eq!(
-        app.thread_event_channels[&thread_id].attachment(),
+        app.threads.thread_event_channels[&thread_id].attachment(),
         ThreadEventAttachment::Live
     );
     assert_eq!(
@@ -3745,7 +3976,7 @@ async fn overview_fork_preserves_an_open_side_conversation() -> Result<()> {
     let mut app = Box::pin(make_test_app()).await;
     let side = ThreadId::new();
     app.active_thread_id = Some(side);
-    app.side_threads.insert(
+    app.threads.side_threads.insert(
         side,
         super::super::side::SideThreadState::new(ThreadId::new()),
     );
@@ -3765,7 +3996,7 @@ async fn overview_fork_preserves_an_open_side_conversation() -> Result<()> {
     ))
     .await?;
     assert_eq!(app.current_displayed_thread_id(), Some(side));
-    assert!(app.side_threads.contains_key(&side));
+    assert!(app.threads.side_threads.contains_key(&side));
     assert!(!app.chat_widget.fork_in_progress);
     assert_eq!(server.next_request_id(), RequestId::Integer(request + 1));
     insta::assert_snapshot!(render_bottom_popup(&app.chat_widget, /*width*/ 80));
@@ -3799,7 +4030,7 @@ async fn overview_fork_keeps_idle_source_input_queued() -> Result<()> {
         if cached_primary {
             Box::pin(app.select_agents_overview_thread(&mut tui, &mut server, source)).await?;
             assert_eq!(app.current_displayed_thread_id(), Some(source));
-            app.store_active_thread_receiver().await;
+            app.save_active_thread_state().await;
         }
         app.chat_widget
             .set_queue_autosend_suppressed(/*suppressed*/ true);
@@ -3859,6 +4090,12 @@ async fn overview_fork_keeps_idle_source_input_queued() -> Result<()> {
                 ready = Some(event);
             }
         }
+        if cached_primary {
+            tui.set_owned_screen(/*owned*/ true)?;
+            app.local_settings.transcript_mode = tui.transcript_mode();
+            app.config.features.enable(Feature::TuiWorkspace)?;
+            app.open_agents_overview(&server);
+        }
         // Failed reattachment can leave the source displayed as a saved replay.
         app.app_server_target = AppServerTarget::LocalDaemon {
             allow_embedded_fallback: true,
@@ -3877,9 +4114,12 @@ async fn overview_fork_keeps_idle_source_input_queued() -> Result<()> {
         assert_eq!(app.current_displayed_thread_id(), Some(source));
         assert_eq!(server.next_request_id(), RequestId::Integer(request + 1));
         assert!(!app.chat_widget.fork_in_progress);
+        assert_eq!(app.workspace_center_owns_input(), cached_primary);
         app.app_server_target = AppServerTarget::Embedded;
         Box::pin(app.handle_event(&mut tui, &mut server, ready.expect("fork continuation")))
             .await?;
+        assert_eq!(app.agents_overview.workspace.is_open(), cached_primary);
+        assert!(!app.workspace_center_owns_input());
         assert_ne!(app.current_displayed_thread_id(), Some(source));
         assert_eq!(app.agents_overview.input_states[&source], retained);
         assert!(app.chat_widget.queued_user_message_texts().is_empty());
@@ -3954,7 +4194,7 @@ async fn overview_grouping_persists_across_config_reloads() -> Result<()> {
             .loader_overrides(loader)
             .build()
             .await?;
-        app.local_settings = crate::local_settings::LocalSettings::from(&config);
+        app.local_settings = crate::test_support::client_settings(&config);
         assert_eq!(app.local_settings.tui.agents_overview_grouping, persisted);
         assert!(!app.local_settings.tui.animations);
     }

@@ -17,6 +17,7 @@ use pretty_assertions::assert_eq;
 #[tokio::test]
 async fn pin_action_updates_shared_section_state() -> Result<()> {
     let mut app = make_test_app().await;
+    crate::app::test_support::use_modal_agents_overview(&mut app);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     app.app_event_tx = AppEventSender::new(tx);
     let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
@@ -40,7 +41,8 @@ async fn pin_action_updates_shared_section_state() -> Result<()> {
             active_flags: Vec::new(),
         }));
         assert!(
-            app.agents_overview
+            app.threads
+                .overview
                 .refresh_notifications
                 .contains_key(&thread_id)
         );
@@ -78,7 +80,7 @@ async fn pin_action_updates_shared_section_state() -> Result<()> {
         app.open_agents_overview(&app_server);
         finish_overview_refresh(&mut app, &app_server, &mut rx).await;
         assert_eq!(
-            app.agents_overview.threads[&thread_id]
+            app.threads.overview.threads[&thread_id]
                 .as_ref()
                 .unwrap()
                 .status,
@@ -143,7 +145,7 @@ async fn cloud_archive_preserves_attached_child_and_other_tasks() -> Result<()> 
             )),
         ),
     ]);
-    app.agents_overview.threads = threads.clone();
+    app.threads.overview.threads = threads.clone();
     app.primary_thread_id = Some(child);
     app.active_thread_id = Some(child);
     app.chat_widget
@@ -197,7 +199,7 @@ async fn cloud_archive_preserves_attached_child_and_other_tasks() -> Result<()> 
     result?;
     let mut expected = threads;
     expected.remove(&parent);
-    assert_eq!(app.agents_overview.threads, expected);
+    assert_eq!(app.threads.overview.threads, expected);
     assert_eq!(
         (
             app.primary_thread_id,
@@ -257,7 +259,7 @@ async fn archive_confirmation_number_keys_act_immediately() {
     for key in ['1', '2'] {
         let (mut app, mut rx, _op_rx) = crate::app::tests::make_test_app_with_channels().await;
         let id = ThreadId::new();
-        app.agents_overview.threads.insert(
+        app.threads.overview.threads.insert(
             id,
             Some(overview_thread(
                 id,
@@ -364,6 +366,7 @@ async fn archiving_selects_the_next_displayed_task() -> Result<()> {
             for filtered in [false, true] {
                 let (mut app, mut rx, _op_rx) =
                     crate::app::tests::make_test_app_with_channels().await;
+                crate::app::test_support::use_modal_agents_overview(&mut app);
                 let mut app_server =
                     crate::start_embedded_app_server_for_picker(&app.config).await?;
                 let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -410,7 +413,10 @@ async fn archiving_selects_the_next_displayed_task() -> Result<()> {
                     thread.cwd = test_path_buf(&format!("/tmp/project-{index}")).abs().into();
                     thread.model = Some(format!("model-{index}"));
                     thread.updated_at = index as i64;
-                    app.agents_overview.threads.insert(id, Some(thread.clone()));
+                    app.threads
+                        .overview
+                        .threads
+                        .insert(id, Some(thread.clone()));
                     threads.push(thread);
                     ids.push(id);
                 }
@@ -561,11 +567,21 @@ async fn archiving_keeps_another_backends_page_in_flight() -> Result<()> {
     .await?;
 
     let overview = &app.agents_overview;
-    assert!(overview.removed_threads.contains(&thread_id));
+    assert!(app.threads.overview.removed_threads.contains(&thread_id));
     assert_eq!(overview.active_refresh, Some((foreign_request, foreign)));
     assert!(overview.refresh_show_more);
-    assert!(!overview.refresh_notifications.contains_key(&thread_id));
-    assert!(overview.refresh_notifications.contains_key(&foreign_thread));
+    assert!(
+        !app.threads
+            .overview
+            .refresh_notifications
+            .contains_key(&thread_id)
+    );
+    assert!(
+        app.threads
+            .overview
+            .refresh_notifications
+            .contains_key(&foreign_thread)
+    );
     assert!(
         overview
             .pending_refresh_backends
@@ -583,9 +599,9 @@ async fn archiving_keeps_another_backends_page_in_flight() -> Result<()> {
             pinned_thread_ids: None,
         }),
     );
-    assert!(app.agents_overview.removed_threads.contains(&thread_id));
-    assert!(!app.agents_overview.threads.contains_key(&thread_id));
-    assert!(app.agents_overview.threads.contains_key(&foreign_thread));
+    assert!(app.threads.overview.removed_threads.contains(&thread_id));
+    assert!(!app.threads.overview.threads.contains_key(&thread_id));
+    assert!(app.threads.overview.threads.contains_key(&foreign_thread));
     app_server.shutdown().await?;
     Ok(())
 }
@@ -617,7 +633,7 @@ async fn external_removals_preserve_adjacent_selection() {
                     thread
                 })
                 .collect::<Vec<_>>();
-            app.agents_overview.threads = ids
+            app.threads.overview.threads = ids
                 .into_iter()
                 .zip(threads.iter().cloned().map(Some))
                 .collect();
@@ -711,7 +727,7 @@ async fn hiding_tasks_keeps_selection_adjacent_in_display_order() -> Result<()> 
         })
         .collect::<Vec<_>>();
     app.primary_thread_id = Some(ThreadId::from_u128(/*value*/ 1));
-    app.agents_overview.threads = threads
+    app.threads.overview.threads = threads
         .iter()
         .map(|thread| {
             (
@@ -729,7 +745,7 @@ async fn hiding_tasks_keeps_selection_adjacent_in_display_order() -> Result<()> 
         AgentsOverviewGrouping::Model,
     ] {
         for filtered in [false, true] {
-            app.agents_overview.hidden_threads.clear();
+            app.threads.overview.hidden_threads.clear();
             app.agents_overview.view_state.lock().unwrap().grouping = grouping;
             let mut keymap = TuiKeymap::default();
             let hide_key = if filtered {
@@ -842,7 +858,7 @@ async fn hiding_rename_target_does_not_transfer_draft_to_neighbor() -> Result<()
         })
         .collect::<Vec<_>>();
     let target = ThreadId::from_string(&threads[0].id)?;
-    app.agents_overview.threads = threads
+    app.threads.overview.threads = threads
         .iter()
         .map(|thread| {
             (
@@ -892,7 +908,10 @@ async fn hidden_task_stays_hidden_through_activity_and_seed_until_explicit_resum
         "Hidden task",
         ThreadStatus::Idle,
     );
-    app.agents_overview.threads.insert(id, Some(thread.clone()));
+    app.threads
+        .overview
+        .threads
+        .insert(id, Some(thread.clone()));
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let view = app.agents_overview_view(vec![thread.clone()], Some(id));
     app.chat_widget.show_bottom_pane_view(Box::new(view));
@@ -1009,6 +1028,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
         };
         let (mut app, mut rx, _op_rx) =
             Box::pin(crate::app::tests::make_test_app_with_channels()).await;
+        crate::app::test_support::use_modal_agents_overview(&mut app);
         let (release, gate) = tokio::sync::oneshot::channel();
         let (server, _completions) = start_streaming_sse_server(vec![vec![
             StreamingSseChunk {
@@ -1085,7 +1105,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
                 )
                 .await
                 .expect("persist spawn edge");
-            app.agents_overview.threads.insert(
+            app.threads.overview.threads.insert(
                 child,
                 Some(overview_thread(
                     child,
@@ -1107,7 +1127,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
         .await?;
         app.enqueue_primary_thread_session(resumed.session, resumed.turns)
             .await?;
-        app.agents_overview.threads.insert(
+        app.threads.overview.threads.insert(
             id,
             Some(overview_thread(
                 id,
@@ -1190,7 +1210,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
             (child, Some(background)),
             (grandchild, Some(child)),
         ] {
-            app.agents_overview.threads.insert(
+            app.threads.overview.threads.insert(
                 target,
                 Some(overview_thread(
                     target,
@@ -1203,7 +1223,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
         // Cached details and approval state are invalidated as a group after success.
         let request_id = Uuid::new_v4();
         app.agents_overview.active_refresh = Some((request_id, app_server.backend_id()));
-        let stale_threads = app.agents_overview.threads.clone();
+        let stale_threads = app.threads.overview.threads.clone();
         Box::pin(app.run_agents_overview_action(&mut tui, &mut app_server, background, action))
             .await?;
         app.apply_agents_overview_thread_refresh(
@@ -1227,7 +1247,8 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
         );
         assert_eq!(app.agents_overview.visible_thread_ids, vec![id]);
         assert_eq!(
-            app.agents_overview
+            app.threads
+                .overview
                 .threads
                 .keys()
                 .copied()
@@ -1305,7 +1326,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
             .expect("confirmation requests lifecycle action");
         if attach_child {
             // Removal must not depend on the overview having the primary or its ancestors cached.
-            app.agents_overview.threads.remove(&primary);
+            app.threads.overview.threads.remove(&primary);
         }
         crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, primary);
         // Canceling pagination must allow automatic refill to finish after removing the last task.

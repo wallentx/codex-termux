@@ -253,6 +253,28 @@ chatgpt_base_url = "https://managed.example/backend-api/"
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_requirements_read_reports_effective_allow_local() -> Result<()> {
+    for (toml, expected) in [
+        ("allow_local = false", false),
+        ("allow_local = true", true),
+        ("allow_remote_control = false", true),
+    ] {
+        let codex_home = TempDir::new()?;
+        std::fs::write(codex_home.path().join("requirements.toml"), toml)?;
+        let mut server = TestAppServer::builder()
+            .with_codex_home(codex_home.path())
+            .without_auto_env()
+            .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+            .await?;
+        let id = server.send_config_requirements_read_request().await?;
+        let response: serde_json::Value =
+            timeout(DEFAULT_READ_TIMEOUT, server.read_response(id)).await??;
+        assert_eq!(response["requirements"]["allowLocal"], json!(expected));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_requirements_read_includes_remote_control_and_managed_hooks() -> Result<()> {
     let codex_home = TempDir::new()?;
     std::fs::write(
@@ -277,6 +299,7 @@ tool = "scan"
 input = { path = "${tool_input.file_path}", metadata = { enabled = true, retries = 2 } }
 timeout = 30
 statusMessage = "Scanning file"
+additionalContextLimit = 8000
 onFailure = "continue"
 "#,
     )?;
@@ -322,6 +345,7 @@ onFailure = "continue"
                 timeout_sec: Some(30),
                 status_message: Some("Scanning file".to_string()),
                 on_failure: Some(codex_app_server_protocol::ConfiguredHookFailurePolicy::Continue),
+                additional_context_limit: Some(8_000),
             },
         ]
     );

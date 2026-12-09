@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Weak;
 
-use super::AdditionalContextStore;
 use super::auto_compact_window::AutoCompactWindow;
 use super::auto_compact_window::AutoCompactWindowIds;
 use super::auto_compact_window::AutoCompactWindowSnapshot;
@@ -24,6 +23,7 @@ use crate::session::PreviousTurnSettings;
 use crate::session::session::SessionConfiguration;
 use crate::session::startup_prewarm::SessionStartupPrewarmHandle;
 use crate::session::time_reminder::CurrentTimeReminderState;
+use crate::session::turn_context::TurnContext;
 use codex_history::ResponseItemEnvelope;
 use codex_history::TurnAttribution;
 use codex_protocol::SessionId;
@@ -88,6 +88,8 @@ pub(crate) struct SessionState {
     /// Persisted origin of the session base instructions, when known.
     pub(crate) base_instructions_provenance: Option<BaseInstructionsProvenance>,
     pub(crate) history: ContextManager,
+    /// Durable injected mail awaiting an ordinary mailbox wake; never re-enqueued as input.
+    pub(crate) pending_recorded_mail_sequence: u64,
     /// Newly recorded files awaiting best-effort lookup after the input batch is durable.
     pub(crate) pending_audio_duration_ids: BTreeSet<String>,
     /// Cancels work bound to discarded history or a superseded Guardian evidence policy.
@@ -95,7 +97,6 @@ pub(crate) struct SessionState {
     pub(crate) latest_rate_limits: Option<RateLimitSnapshot>,
     pub(crate) latest_token_usage_record: Option<TokenUsageRecord>,
     pub(crate) mcp_dependency_prompted: HashSet<String>,
-    pub(crate) additional_context: AdditionalContextStore,
     /// Settings used by the latest regular user turn, used for turn-to-turn
     /// model/realtime handling on subsequent regular turns (including full-context
     /// reinjection after resume or `/compact`).
@@ -109,6 +110,7 @@ pub(crate) struct SessionState {
     pub(crate) restored_turn_routing: Option<(String, Vec<String>)>,
     /// Runtime accounting state for the active auto-compaction window.
     auto_compact_window: AutoCompactWindow,
+    pub(crate) last_sampling_cot_removed: Option<bool>,
     pub(crate) async_compaction: crate::session::async_compaction::AsyncCompactionState,
     /// Original request effort for the current model while configuration updates remain active.
     pub(crate) reasoning_effort_pin: ReasoningEffortPin,
@@ -152,11 +154,12 @@ impl SessionState {
             base_instructions_provenance: None,
             history,
             pending_audio_duration_ids: BTreeSet::new(),
+            pending_recorded_mail_sequence: 0,
             history_reset: CancellationToken::new(),
             latest_rate_limits: None,
             latest_token_usage_record: None,
+            last_sampling_cot_removed: None,
             mcp_dependency_prompted: HashSet::new(),
-            additional_context: AdditionalContextStore::default(),
             previous_turn_settings: None,
             last_started_turn_id: None,
             turn_attribution: None,
@@ -229,6 +232,7 @@ impl SessionState {
         reference_context_item: Option<TurnContextItem>,
         replacement: HistoryReplacement,
     ) {
+        self.last_sampling_cot_removed = None;
         let invalidate_reviews = match replacement {
             HistoryReplacement::Compaction {
                 reviewer_compaction_hash,
@@ -238,6 +242,7 @@ impl SessionState {
             HistoryReplacement::Reset => {
                 self.turn_attribution = None;
                 self.restored_turn_routing = None;
+                self.pending_recorded_mail_sequence = 0;
                 self.history.replace_annotated(items);
                 true
             }
@@ -257,16 +262,16 @@ impl SessionState {
     pub(crate) fn record_token_usage(
         &mut self,
         thread_id: ThreadId,
-        turn_id: &str,
+        turn: &TurnContext,
         session_id: SessionId,
-        root_turn_id: String,
         response_id: String,
+        sampling_model: Option<&str>,
         usage: &TokenUsage,
     ) -> TokenUsageRecord {
         let mut turn_token_usage = self
             .latest_token_usage_record
             .as_ref()
-            .filter(|record| record.turn_id == turn_id)
+            .filter(|record| record.turn_id == turn.sub_id)
             .map_or_else(TokenUsage::default, |record| {
                 record.turn_token_usage.clone()
             });
@@ -280,10 +285,15 @@ impl SessionState {
         thread_token_usage.add_assign(usage);
         let record = TokenUsageRecord {
             thread_id,
-            turn_id: turn_id.to_string(),
+            turn_id: turn.sub_id.clone(),
             session_id,
-            root_turn_id,
+            root_turn_id: turn.root_turn_id(),
             response_id,
+            model: Some(
+                sampling_model
+                    .unwrap_or(&turn.turn_metadata_state.turn_model)
+                    .to_owned(),
+            ),
             usage: usage.clone(),
             turn_token_usage,
             thread_token_usage,
@@ -305,7 +315,10 @@ impl SessionState {
             .turn_attribution
             .as_ref()
             .filter(|attribution| attribution.turn_id == turn_id)
-            .map(TurnAttribution::start_options)
+            .map(|attribution| TurnStartOptions {
+                client_turn_id: attribution.client_turn_id.clone(),
+                ..attribution.start_options()
+            })
             .unwrap_or_default();
         if let Some(context) = self
             .reference_context_item()

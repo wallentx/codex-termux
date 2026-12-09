@@ -33,7 +33,7 @@ pub(super) enum SlashValidation {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SlashPopupInputMode {
     Normal,
-    UnavailableThread,
+    Restricted,
 }
 
 pub(super) enum SubmissionValidation {
@@ -172,9 +172,15 @@ impl<'a> SlashInput<'a> {
         has_slash_command_prefix(name, self.command_flags, self.service_tier_commands)
     }
 
-    pub(super) fn command_popup(&self, filter_text: &str) -> CommandPopup {
+    pub(super) fn command_popup(
+        &self,
+        filter_text: &str,
+        disconnected: bool,
+        usage: &crate::bottom_pane::picker_usage::SelectionHistory,
+    ) -> CommandPopup {
         let mut command_popup = CommandPopup::new(
             CommandPopupFlags {
+                disconnected,
                 collaboration_modes_enabled: self.command_flags.collaboration_modes_enabled,
                 connectors_enabled: self.command_flags.connectors_enabled,
                 plugins_command_enabled: self.command_flags.plugins_command_enabled,
@@ -188,7 +194,8 @@ impl<'a> SlashInput<'a> {
                 side_conversation_active: self.command_flags.side_conversation_active,
             },
             self.service_tier_commands.to_vec(),
-        );
+        )
+        .with_frequencies(usage.frequencies());
         command_popup.on_composer_text_change(filter_text.to_string());
         command_popup
     }
@@ -333,7 +340,7 @@ impl ChatComposer {
                 if has_visible_items && !has_selectable_item {
                     return (InputResult::None, true);
                 }
-                if self.is_task_running {
+                if self.is_task_running && mode == SlashPopupInputMode::Normal {
                     return self.handle_submission(/*should_queue*/ true);
                 }
                 (InputResult::None, true)
@@ -383,6 +390,9 @@ impl ChatComposer {
                 ..
             } => {
                 if let Some(sel) = popup.selected_item() {
+                    if self.guard_pending_image() {
+                        return (InputResult::None, true);
+                    }
                     if self.blocks_direct_input && mode == SlashPopupInputMode::Normal {
                         let command_is_allowed = match &sel {
                             CommandItem::Builtin(cmd) => {
@@ -421,7 +431,10 @@ impl ChatComposer {
                         true,
                     );
                 }
-                // Fallback to default newline handling if no command selected.
+                // A selection lost on disconnect must not submit the raw draft after reconnect.
+                if popup.blocks_submit_fallback() {
+                    return (InputResult::None, true);
+                }
                 self.handle_key_event_without_popup(key_event)
             }
             input => self.handle_input_basic(input),
@@ -561,7 +574,7 @@ pub(super) fn command_popup_filter_text(first_line: &str, cursor: usize) -> Opti
 
 /// If the cursor is currently within a slash command on the first line,
 /// extract the command fragment before the cursor and the rest of the line after it.
-fn command_under_cursor(first_line: &str, cursor: usize) -> Option<(&str, &str)> {
+pub(super) fn command_under_cursor(first_line: &str, cursor: usize) -> Option<(&str, &str)> {
     if !first_line.starts_with('/') {
         return None;
     }
@@ -631,7 +644,7 @@ mod tests {
     fn unavailable_side_conversation_command_still_opens_popup() {
         let mut composer = test_composer();
         composer.set_side_conversation_active(/*active*/ true);
-        composer.draft.textarea.set_text_clearing_elements("/arch");
+        composer.draft.textarea.set_text_clearing_elements("/comp");
         composer.draft.textarea.set_cursor(/*pos*/ 5);
         composer.sync_popups();
 
@@ -647,7 +660,7 @@ mod tests {
         composer.sync_popups();
 
         assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
-        assert_eq!(composer.draft.textarea.text(), "/agents ");
+        assert_eq!(composer.draft.textarea.text(), "/archive ");
     }
 
     #[test]
@@ -655,12 +668,12 @@ mod tests {
         let mut composer = test_composer();
         composer.set_side_conversation_active(/*active*/ true);
         composer.set_task_running(/*running*/ true);
-        composer.draft.textarea.set_text_clearing_elements("/arch");
+        composer.draft.textarea.set_text_clearing_elements("/comp");
         composer.draft.textarea.set_cursor(/*pos*/ 5);
         composer.sync_popups();
 
         assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
-        assert_eq!(composer.draft.textarea.text(), "/arch");
+        assert_eq!(composer.draft.textarea.text(), "/comp");
     }
 
     #[test]

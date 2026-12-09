@@ -363,6 +363,7 @@ impl PreparedMcpCall {
             env_http_headers,
             bearer_token_env_var: None,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         } = &config.transport
         else {
             return false;
@@ -521,12 +522,9 @@ impl PreparedMcpCall {
                         .call_tool(
                             tool_name.clone(),
                             arguments,
-                            |capabilities| {
-                                let meta = policy_meta(capabilities)?;
-                                admit()?;
-                                Ok(meta)
-                            },
+                            policy_meta,
                             remaining_timeout,
+                            admit,
                         )
                         .await
                         .with_context(|| {

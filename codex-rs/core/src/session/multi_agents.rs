@@ -7,7 +7,6 @@ use codex_prompts::ResolvedModelMessages;
 use codex_prompts::ResolvedMultiAgentMessages;
 use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::openai_models::ReasoningEffort;
-use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 
@@ -15,12 +14,14 @@ const HOSTED_MULTI_AGENT_SKILL_GUIDANCE: &str = "Before calling any multi-agent 
 
 pub(super) fn usage_hint_text(step_context: &StepContext) -> Option<MultiAgentRoleInstructions> {
     let turn_context = step_context.turn.as_ref();
-    if turn_context.multi_agent_version != MultiAgentVersion::V2 {
+    if !turn_context.multi_agent_version.uses_v2_runtime() {
         return None;
     }
 
-    let multi_agent_messages =
-        ResolvedModelMessages::from_model(&step_context.settings.model_info).multi_agent();
+    let multi_agent_messages = ResolvedMultiAgentMessages::for_roles(
+        turn_context.multi_agent_version,
+        Some(&step_context.settings.model_info),
+    );
     let snapshot = resolve_usage_hints(
         &turn_context.config.multi_agent_v2,
         multi_agent_messages,
@@ -55,9 +56,12 @@ pub(crate) fn resolve_usage_hints(
             return None;
         }
         if config.disable_native_tools {
-            return None;
+            return Some(MultiAgentRoleInstructions::concurrency_only(
+                config.max_concurrent_threads_per_session,
+            ));
         }
         Some(MultiAgentRoleInstructions::Composed {
+            version: multi_agent_messages.role_version,
             base: base.to_owned(),
             omit_update_plan_instructions,
             max_concurrency: config.max_concurrent_threads_per_session,
@@ -81,7 +85,7 @@ pub(crate) fn resolve_usage_hints(
 pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<MultiAgentMode> {
     let turn_context = step_context.turn.as_ref();
     let settings = &step_context.settings;
-    if turn_context.multi_agent_version != MultiAgentVersion::V2 {
+    if !turn_context.multi_agent_version.uses_v2_runtime() {
         return None;
     }
 
@@ -96,7 +100,7 @@ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<M
         .multi_agent_mode_hint_text
         .as_deref()
         .or(multi_agent_messages.hint);
-    let multi_agent_mode = match hint {
+    let mut multi_agent_mode = match hint {
         Some(text) => MultiAgentMode::Custom(text.to_owned()),
         None => {
             let (message, builtin) =
@@ -112,9 +116,7 @@ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<M
                 let policy = message
                     .text()
                     .replace("collaboration tools", "multi-agent tools");
-                MultiAgentMode::Custom(format!(
-                    "\n{policy}\n\n{HOSTED_MULTI_AGENT_SKILL_GUIDANCE}\n"
-                ))
+                MultiAgentMode::Custom(format!("\n{policy}"))
             } else {
                 match message {
                     ResolvedMessage::Catalog(text) => MultiAgentMode::Custom(text.to_owned()),
@@ -123,6 +125,15 @@ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<M
             }
         }
     };
+
+    if config.disable_native_tools
+        && let MultiAgentMode::Custom(text) = &mut multi_agent_mode
+        && !text.contains(HOSTED_MULTI_AGENT_SKILL_GUIDANCE)
+    {
+        text.push_str(if text.is_empty() { "\n" } else { "\n\n" });
+        text.push_str(HOSTED_MULTI_AGENT_SKILL_GUIDANCE);
+        text.push('\n');
+    }
 
     match &turn_context.session_source {
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })

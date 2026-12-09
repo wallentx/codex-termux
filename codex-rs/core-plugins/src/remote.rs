@@ -33,8 +33,12 @@ use codex_plugin::PluginCapabilitySummary;
 use codex_plugin::PluginId;
 use codex_plugin::app_connector_ids_from_declarations;
 use codex_plugin::prompt_safe_plugin_description;
+use codex_plugin_archive_verification::ArchiveVerificationFailure;
+use codex_plugin_archive_verification::RemotePluginArchiveDownload;
+use codex_plugin_archive_verification::SigningKeyCache;
 use codex_runtime_agent_instance::RuntimeAuthSlot;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use futures::future::BoxFuture;
 use http::HeaderMap;
 use http::Method;
 use http::StatusCode;
@@ -53,10 +57,15 @@ use std::time::Duration;
 use tracing::instrument;
 use url::Url;
 
+mod account_skills;
 mod catalog_cache;
 mod plugin_capabilities;
 mod remote_installed_plugin_sync;
 mod search;
+
+pub use account_skills::AccountSkill;
+pub use account_skills::fetch_cloud_account_skills;
+pub use account_skills::is_account_skill_uri;
 mod share;
 
 #[cfg(test)]
@@ -157,6 +166,7 @@ pub struct RemotePluginServiceConfig {
     pub(crate) product_sku: String,
     pub(crate) http_clients: Arc<dyn HttpClientSelector>,
     pub(crate) runtime_auth: Option<(RuntimeAuthSlot, RuntimeAuthMode)>,
+    pub(crate) signing_key_cache: Arc<SigningKeyCache>,
 }
 
 impl RemotePluginServiceConfig {
@@ -186,6 +196,7 @@ impl RemotePluginServiceConfig {
             product_sku: product_sku.unwrap_or_else(|| CODEX_PRODUCT_SKU.to_string()),
             http_clients,
             runtime_auth: None,
+            signing_key_cache: Arc::default(),
         }
     }
 
@@ -225,19 +236,25 @@ impl RemotePluginServiceConfig {
         config
     }
 
+    pub(crate) async fn authenticated_request(
+        &self,
+        method: Method,
+        url: &str,
+        auth: &CodexAuth,
+    ) -> Result<RequestBuilder, codex_api::AuthError> {
+        let (request, headers) = self
+            .prepare_authenticated_request(method, url, auth)
+            .await?;
+        Ok(request.headers(headers))
+    }
+
     // Keep runtime registration out of callers' async stack frames.
-    pub(crate) fn authenticated_request<'a>(
+    fn prepare_authenticated_request<'a>(
         &'a self,
         method: Method,
         url: &'a str,
         auth: &'a CodexAuth,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<RequestBuilder, codex_api::AuthError>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> BoxFuture<'a, Result<(RequestBuilder, HeaderMap), codex_api::AuthError>> {
         Box::pin(async move {
             if self.runtime_auth.is_some() {
                 codex_model_provider::validate_runtime_destination(Some(&self.chatgpt_base_url))
@@ -279,7 +296,7 @@ impl RemotePluginServiceConfig {
                 None => self.http_clients.request(method, url),
             };
             let headers = resolved.auth.apply_auth_headers(HeaderMap::new()).await?;
-            Ok(request.headers(default_headers()).headers(headers))
+            Ok((request.headers(default_headers()), headers))
         })
     }
 
@@ -427,7 +444,7 @@ pub struct RemotePluginDetail {
     pub share_url: Option<String>,
     pub description: Option<String>,
     pub release_version: Option<String>,
-    pub bundle_download_url: Option<String>,
+    pub archive_download: RemotePluginArchiveDownload,
     pub app_manifest: Option<JsonValue>,
     pub skills: Vec<RemotePluginSkill>,
     pub onboarding_skill_name: Option<String>,
@@ -755,10 +772,12 @@ struct RemotePluginReleaseInterfaceResponse {
 struct RemotePluginReleaseResponse {
     #[serde(default)]
     version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requires_local_executor: Option<bool>,
     display_name: String,
     description: String,
-    #[serde(default)]
-    bundle_download_url: Option<String>,
+    #[serde(flatten)]
+    archive_download: RemotePluginArchiveDownload,
     #[serde(default)]
     app_ids: Vec<String>,
     #[serde(default)]
@@ -1408,6 +1427,37 @@ pub(crate) async fn fetch_remote_installed_plugins(
     .await
 }
 
+/// Reads the signed-in account's Cloud-compatible installations without materializing bundles.
+pub async fn fetch_cloud_installed_plugin_marketplaces(
+    config: &RemotePluginServiceConfig,
+    auth: &CodexAuth,
+) -> Result<Vec<RemoteMarketplace>, RemotePluginCatalogError> {
+    let auth = ensure_chatgpt_auth(Some(auth))?;
+    let plugins = fetch_installed_plugins(
+        config,
+        auth,
+        RemoteInstalledPluginScope::All,
+        /*include_download_urls*/ false,
+        InstalledPluginDisplayAssets::Skip,
+    )
+    .await?
+    .into_iter()
+    .filter(|item| {
+        item.enabled
+            && item.plugin.availability == PluginAvailability::Available
+            && item.plugin.disabled_reason.is_none()
+            && item.plugin.release.requires_local_executor != Some(true)
+            && is_valid_remote_plugin_id(&item.plugin.id)
+    })
+    .map(|item| remote_installed_plugin_to_cache_entry(&item))
+    .collect::<Result<Vec<_>, _>>()?;
+    let marketplaces = REMOTE_INSTALLED_MARKETPLACE_DISPLAY_ORDER.map(|(name, _)| name);
+    Ok(group_remote_installed_plugins_by_marketplaces(
+        &plugins,
+        &marketplaces,
+    ))
+}
+
 pub(crate) async fn fetch_remote_installed_plugins_with_display_assets(
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
@@ -1632,7 +1682,7 @@ async fn build_remote_plugin_detail(
         share_url: plugin.share_url,
         description: non_empty_string(Some(&plugin.release.description)),
         release_version: plugin.release.version,
-        bundle_download_url: plugin.release.bundle_download_url,
+        archive_download: plugin.release.archive_download,
         app_manifest: plugin.release.app_manifest,
         skills,
         onboarding_skill_name: plugin.release.onboarding_skill_name,
@@ -2485,13 +2535,36 @@ async fn authenticated_request(
     url: &str,
     auth: &CodexAuth,
 ) -> Result<RequestBuilder, RemotePluginCatalogError> {
-    Ok(config
+    let request = config
         .authenticated_request(method, url, auth)
         .await
         .map_err(std::io::Error::other)
-        .map_err(RemotePluginCatalogError::AuthToken)?
+        .map_err(RemotePluginCatalogError::AuthToken)?;
+    Ok(with_catalog_request_options(config, request))
+}
+
+/// Pair the selected transport with the exact credentials used to scope the signing-key cache.
+pub(crate) async fn prepare_signing_key_request(
+    config: &RemotePluginServiceConfig,
+    url: String,
+    auth: Option<&CodexAuth>,
+) -> Result<(RequestBuilder, HeaderMap), ArchiveVerificationFailure> {
+    let auth = ensure_chatgpt_auth(auth)
+        .map_err(|_| ArchiveVerificationFailure::AuthenticationRequired)?;
+    let (request, headers) = config
+        .prepare_authenticated_request(Method::GET, &url, auth)
+        .await
+        .map_err(|_| ArchiveVerificationFailure::AuthenticationRequired)?;
+    Ok((with_catalog_request_options(config, request), headers))
+}
+
+fn with_catalog_request_options(
+    config: &RemotePluginServiceConfig,
+    request: RequestBuilder,
+) -> RequestBuilder {
+    request
         .timeout(REMOTE_PLUGIN_CATALOG_TIMEOUT)
-        .header(OAI_PRODUCT_SKU_HEADER, &config.product_sku))
+        .header(OAI_PRODUCT_SKU_HEADER, &config.product_sku)
 }
 
 async fn send_and_decode<T: for<'de> Deserialize<'de>>(

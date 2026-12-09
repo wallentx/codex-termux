@@ -83,8 +83,19 @@ pub enum SpendLimitScope {
     Organization,
 }
 
+/// A producer-supplied reason retained for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexErrorSubreason {
+    ModelNotInAccessibleCatalog,
+    UnsupportedValue,
+    RouteRateLimitExceeded,
+    RequestAuthorizationDenied,
+}
+
 pub struct CodexErr {
     details: CodexErrorDetails,
+    subreason: Option<CodexErrorSubreason>,
     retry_after: Option<RetryAfter>,
     agent_context: Option<AgentErrorContext>,
 }
@@ -322,6 +333,7 @@ impl From<CodexErrorDetails> for CodexErr {
     fn from(details: CodexErrorDetails) -> Self {
         Self {
             details,
+            subreason: None,
             retry_after: None,
             agent_context: None,
         }
@@ -387,6 +399,7 @@ macro_rules! codex_err_unit_constructors {
             #[allow(non_upper_case_globals)]
             pub const $variant: Self = Self {
                 details: CodexErrorDetails::$variant,
+                subreason: None,
                 retry_after: None,
                 agent_context: None,
             };
@@ -467,6 +480,15 @@ impl CodexErr {
     /// Returns the semantic failure and its diagnostic payload.
     pub fn details(&self) -> &CodexErrorDetails {
         &self.details
+    }
+
+    pub fn subreason(&self) -> Option<CodexErrorSubreason> {
+        self.subreason
+    }
+
+    pub fn with_subreason(mut self, subreason: Option<CodexErrorSubreason>) -> Self {
+        self.subreason = subreason;
+        self
     }
 
     /// Whether retrying this request requires switching from WebSocket to HTTP.
@@ -651,7 +673,6 @@ impl CodexErr {
         ErrorEvent {
             message,
             codex_error_info: Some(self.to_codex_protocol_error()),
-            rejected_audio_file_ids: Vec::new(),
             misalignment: match &self.details {
                 CodexErrorDetails::MisalignmentPolicyViolation { misalignment, .. } => {
                     misalignment.clone()

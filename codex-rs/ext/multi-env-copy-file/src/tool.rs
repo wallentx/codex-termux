@@ -39,7 +39,7 @@ impl CopyFileArgs {
     }
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for CopyFileTool {
+impl ToolExecutor for CopyFileTool {
     fn tool_name(&self) -> ToolName {
         ToolName::plain(TOOL_NAME)
     }
@@ -89,7 +89,7 @@ impl<'call> ToolExecutor<ToolCall<'call>> for CopyFileTool {
     fn environment_arguments(
         &self,
         payload: &ToolPayload,
-    ) -> Result<Vec<(&'static str, String)>, FunctionCallError> {
+    ) -> Result<Vec<(&'static str, Option<String>)>, FunctionCallError> {
         let ToolPayload::Function { arguments } = payload else {
             return Err(FunctionCallError::Fatal(
                 "expected copy arguments".to_string(),
@@ -102,15 +102,12 @@ impl<'call> ToolExecutor<ToolCall<'call>> for CopyFileTool {
             ));
         }
         Ok(vec![
-            ("source_environment_id", args.source_environment_id),
-            ("target_environment_id", args.target_environment_id),
+            ("source_environment_id", Some(args.source_environment_id)),
+            ("target_environment_id", Some(args.target_environment_id)),
         ])
     }
 
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+    fn handle<'a>(&'a self, call: ToolCall<'a>) -> codex_tools::ToolExecutorFuture<'a> {
         Box::pin(async move {
             let args = CopyFileArgs::parse(call.function_arguments()?)?;
             let [source, target] = call.environments.as_slice() else {

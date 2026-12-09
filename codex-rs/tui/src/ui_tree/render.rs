@@ -1,18 +1,15 @@
-//! Lay out prepared text and nested rows within a terminal viewport.
+//! Lay out prepared text, rows, and columns within a terminal viewport.
 
+mod flex;
 mod prepare;
 mod text;
 
 use self::prepare::NodeKind;
 use self::prepare::PreparedNode;
-use self::prepare::RowPaint;
 use self::text::Chunk;
 use self::text::Paint;
 use self::text::visit_chunks;
 use super::MAX_TEXT_BYTES;
-use super::RowJustify;
-use super::RowProps;
-use super::RowWrap;
 use super::TextProps;
 use super::TextWeight;
 use super::UiTree;
@@ -23,7 +20,9 @@ use ratatui::layout::Rect;
 use ratatui::layout::Size;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
+use std::borrow::Cow;
 use syntect::highlighting::Theme;
+use unicode_segmentation::UnicodeSegmentation;
 use vtparse::CollectingVTActor;
 use vtparse::VTAction;
 use vtparse::VTParser;
@@ -80,28 +79,136 @@ impl PreparedUiTree {
 #[derive(Clone, Copy)]
 enum Fragment<'a> {
     Text(&'a [Chunk], usize),
+    /// An outside marker is positioned by the nearest list.
+    ListMarker(&'a str, &'a Paint),
+    MarkerCell(&'a str, &'a Paint, &'a Paint),
     Padding(usize, &'a Paint),
     Gap(usize, &'a Paint),
+    /// The visible background of a flex item counts even on an otherwise blank line.
+    Background(usize, &'a Paint),
+    /// A vertical gap takes up a line without advancing the horizontal position.
+    BlankLine,
+    Ellipsis(&'a Paint),
 }
 
 impl<'a> Fragment<'a> {
     fn width(self) -> usize {
         match self {
-            Self::Text(_, width) | Self::Padding(width, _) | Self::Gap(width, _) => width,
+            Self::Text(_, width)
+            | Self::Padding(width, _)
+            | Self::Gap(width, _)
+            | Self::Background(width, _) => width,
+            Self::ListMarker(..) | Self::BlankLine => 0,
+            Self::MarkerCell(..) | Self::Ellipsis(_) => 1,
         }
     }
 
-    fn visit(self, limit: usize, mut draw: impl FnMut(usize, &str, usize, &'a Paint)) -> usize {
+    fn occupies_line(self) -> bool {
+        self.width() > 0 || matches!(self, Self::ListMarker(..))
+    }
+
+    fn has_content(self) -> bool {
+        self.width() > 0
+            && !matches!(
+                self,
+                Self::Padding(..) | Self::Gap(..) | Self::Background(..) | Self::MarkerCell(..)
+            )
+    }
+
+    fn prefix(self, limit: usize, cut: text::Cut) -> Self {
+        if self.width() <= limit {
+            return self;
+        }
         match self {
-            Self::Text(chunks, _) => visit_chunks(chunks, limit, draw),
-            Self::Padding(width, paint) | Self::Gap(width, paint) => {
+            Self::Text(chunks, _) => {
+                Self::Text(chunks, visit_chunks(chunks, limit, cut, |_, _, _, _| {}))
+            }
+            Self::Padding(_, paint) => Self::Padding(limit, paint),
+            Self::Gap(_, paint) => Self::Gap(limit, paint),
+            Self::Background(_, paint) => Self::Background(limit, paint),
+            Self::MarkerCell(..) | Self::ListMarker(..) | Self::Ellipsis(_) | Self::BlankLine => {
+                Self::BlankLine
+            }
+        }
+    }
+
+    fn visit(
+        self,
+        limit: usize,
+        cut: text::Cut,
+        mut draw: impl FnMut(usize, &str, usize, Cow<'a, Paint>),
+    ) -> usize {
+        match self {
+            Self::Ellipsis(paint) => {
+                if limit > 0 {
+                    draw(0, "…", 1, Cow::Borrowed(paint));
+                    1
+                } else {
+                    0
+                }
+            }
+            Self::MarkerCell(glyph, paint, surface) => {
+                if limit == 0 {
+                    return 0;
+                }
+                draw(
+                    0,
+                    glyph,
+                    1,
+                    Cow::Owned(Paint {
+                        background: surface.background,
+                        inline_code: surface.inline_code,
+                        ..paint.clone()
+                    }),
+                );
+                1
+            }
+            Self::Text(chunks, width) => {
+                visit_chunks(chunks, limit.min(width), cut, |x, text, cells, paint| {
+                    draw(x, text, cells, Cow::Borrowed(paint))
+                })
+            }
+            Self::ListMarker(..) | Self::BlankLine => 0,
+            Self::Padding(width, paint)
+            | Self::Gap(width, paint)
+            | Self::Background(width, paint) => {
                 const SPACES: &str = "                                ";
                 let end = width.min(limit);
                 for start in (0..end).step_by(SPACES.len()) {
                     let n = (end - start).min(SPACES.len());
-                    draw(start, &SPACES[..n], n, paint);
+                    draw(start, &SPACES[..n], n, Cow::Borrowed(paint));
                 }
                 end
+            }
+        }
+    }
+}
+
+/// Reclaim the marker lane from a list indent, flex gap or alignment padding.
+/// Preserve preceding text when the browser would paint over it.
+fn place_marker<'a>(line: &mut Vec<Fragment<'a>>, label: &'a str, paint: &'a Paint) {
+    // Bullets, digits, periods and the separator each occupy a single cell.
+    let mut glyphs = std::iter::once(" ")
+        .chain(label.graphemes(true).rev())
+        .peekable();
+    let mut cells = Vec::new();
+    for i in (0..line.len()).rev() {
+        let surface = match line[i] {
+            Fragment::Background(_, paint)
+            | Fragment::Gap(_, paint)
+            | Fragment::Padding(_, paint)
+            | Fragment::MarkerCell(_, _, paint) => paint,
+            _ => return,
+        };
+        for remaining in (0..line[i].width()).rev() {
+            if let Some(glyph) = glyphs.next() {
+                cells.push(Fragment::MarkerCell(glyph, paint, surface));
+            }
+            if glyphs.peek().is_none() {
+                line[i] = line[i].prefix(remaining, text::Cut::Viewport);
+                line.truncate(i + usize::from(remaining > 0));
+                line.extend(cells.into_iter().rev());
+                return;
             }
         }
     }
@@ -112,9 +219,11 @@ type Visit<'a, 'b> = dyn FnMut(usize, Fragment<'a>) + 'b;
 /// Only the fragment that reaches the right edge must wait until overflow is known.
 #[derive(Default)]
 struct Row<'a> {
+    ends_in_marker: bool,
+    content_before_edge: bool,
     width: usize,
     edge: Option<(usize, Fragment<'a>)>,
-    last_paint: Option<&'a Paint>,
+    last_paint: Option<Cow<'a, Paint>>,
 }
 
 type Draw<'a> = dyn FnMut(usize, usize, &str, usize, &Paint) + 'a;
@@ -122,8 +231,35 @@ type Draw<'a> = dyn FnMut(usize, usize, &str, usize, &Paint) + 'a;
 #[derive(Clone, Copy)]
 struct AvailableWidth {
     cells: usize,
-    // A centered or end-aligned group leaves wholly blank lines unpainted, even in nested rows.
-    align_content_only: bool,
+    // Cells remaining in the viewport after ancestor offsets, before flex sizing.
+    visible: usize,
+    in_aligned_row: bool,
+    // A row used as a flex item has an allocated width, unlike the root viewport.
+    fill_background: bool,
+    height: Height,
+}
+
+#[derive(Clone, Copy)]
+enum Height {
+    // Intrinsic height only. Count gaps arithmetically and skip nested stretch passes.
+    Measure,
+    Grow(usize),
+}
+
+impl Height {
+    fn extra(self) -> usize {
+        match self {
+            Self::Grow(extra) => extra,
+            Self::Measure => 0,
+        }
+    }
+
+    fn with_extra(self, extra: usize) -> Self {
+        match self {
+            Self::Grow(_) => Self::Grow(extra),
+            Self::Measure => Self::Measure,
+        }
+    }
 }
 
 fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<'_>>) -> Size {
@@ -138,29 +274,49 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
     let mut rows = Vec::<Row>::new();
     let available = AvailableWidth {
         cells: width,
-        align_content_only: false,
+        visible: width,
+        in_aligned_row: false,
+        fill_background: false,
+        height: Height::Grow(0),
     };
-    let total = layout_visible(root, available, height, &mut |y, fragment| {
-        if rows.len() <= y {
-            rows.resize_with(y + 1, Row::default);
-        }
-        let row = &mut rows[y];
-        let start = row.width;
-        row.width += fragment.width();
-        if start < width {
-            if row.width >= width {
-                row.edge = Some((start, fragment));
-            } else if let Some(draw) = draw.as_deref_mut() {
-                fragment.visit(usize::MAX, |offset, text, cells, paint| {
-                    draw(y, start + offset, text, cells, paint);
-                    row.last_paint = Some(paint);
-                });
+    let total = layout_visible(
+        root,
+        available,
+        height,
+        /*marker*/ None,
+        &mut |y, fragment| {
+            if rows.len() <= y {
+                rows.resize_with(y + 1, Row::default);
             }
-        }
-    });
+            let row = &mut rows[y];
+            let start = row.width;
+            row.width += fragment.width();
+            if fragment.width() > 0 {
+                row.ends_in_marker = matches!(fragment, Fragment::Ellipsis(_));
+            }
+            if row.width < width {
+                row.content_before_edge |= fragment.has_content();
+            }
+            if start < width {
+                if row.width >= width {
+                    row.edge = Some((start, fragment));
+                } else if let Some(draw) = draw.as_deref_mut() {
+                    fragment.visit(
+                        usize::MAX,
+                        text::Cut::Viewport,
+                        |offset, text, cells, paint| {
+                            draw(y, start + offset, text, cells, &paint);
+                            row.last_paint = Some(paint);
+                        },
+                    );
+                }
+            }
+        },
+    );
     let mut measured = Size::new(0, total.min(height) as u16);
     for (y, row) in rows.into_iter().enumerate() {
-        let clipped = row.width > width || (y + 1 == height && total > height);
+        let clipped =
+            row.width > width || (y + 1 == height && total > height && !row.ends_in_marker);
         let mut end = row.width;
         let mut last_paint = row.last_paint;
         if clipped && width == 1 {
@@ -170,17 +326,24 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
             && (clipped || draw.is_some())
         {
             let limit = width - usize::from(clipped) - start;
+            let cut = if clipped {
+                text::Cut::LineClamp {
+                    prior_content: row.content_before_edge,
+                }
+            } else {
+                text::Cut::Viewport
+            };
             end = start
-                + edge.visit(limit, |offset, text, cells, paint| {
+                + edge.visit(limit, cut, |offset, text, cells, paint| {
                     if let Some(draw) = draw.as_deref_mut() {
-                        draw(y, start + offset, text, cells, paint);
+                        draw(y, start + offset, text, cells, &paint);
                     }
                     last_paint = Some(paint);
                 });
         }
         if clipped {
             if let Some(draw) = draw.as_deref_mut() {
-                let mut paint = last_paint.cloned().unwrap_or_default();
+                let mut paint = last_paint.map(Cow::into_owned).unwrap_or_default();
                 paint.href = None;
                 draw(y, end, "…", 1, &paint);
             }
@@ -197,6 +360,7 @@ fn layout_visible<'a>(
     root: &'a PreparedNode,
     width: AvailableWidth,
     height: usize,
+    marker: Option<&'a Paint>,
     visit: &mut Visit<'a, '_>,
 ) -> usize {
     let mut tail = Vec::new();
@@ -208,22 +372,43 @@ fn layout_visible<'a>(
         }
         if y + 1 == height {
             last_width += fragment.width();
-            if matches!(fragment, Fragment::Padding(..)) {
+            if matches!(fragment, Fragment::Padding(cells, _) if cells > 0) {
                 padding = Some(tail.len());
             }
-            if padding.is_some() {
+            if marker.is_some() || padding.is_some() {
                 tail.push(fragment);
                 return;
             }
         }
         visit(y, fragment);
     });
-    if total > height
+    let marked = tail
+        .iter()
+        .rev()
+        .find(|f| f.width() > 0)
+        .is_some_and(|f| matches!(f, Fragment::Ellipsis(_)));
+    let clipped = total > height && (!marked || last_width > width.cells);
+    if clipped
         && last_width == width.cells
         && let Some(index) = padding
         && let Fragment::Padding(cells, _) = &mut tail[index]
     {
         *cells -= 1;
+    }
+    if let Some(marker) = marker.filter(|_| clipped && width.cells > 0) {
+        let mut remaining = width.cells - 1;
+        let mut prior_content = false;
+        for fragment in tail {
+            let prefix = fragment.prefix(remaining, text::Cut::LineClamp { prior_content });
+            prior_content |= prefix.has_content();
+            visit(height - 1, prefix);
+            remaining -= prefix.width();
+            if prefix.width() < fragment.width() {
+                break;
+            }
+        }
+        visit(height - 1, Fragment::Ellipsis(marker));
+        return height;
     }
     for fragment in tail {
         visit(height - 1, fragment);
@@ -238,125 +423,91 @@ fn layout_node<'a>(
     visit: &mut Visit<'a, '_>,
 ) -> usize {
     match &node.kind {
-        NodeKind::Empty => 0,
+        NodeKind::Empty | NodeKind::Spacer => 0,
+        NodeKind::ListItem {
+            prefix,
+            body,
+            paint,
+        } => {
+            if !prefix.is_empty() {
+                visit(0, Fragment::ListMarker(prefix, paint));
+            }
+            layout_node(body, width, limit, visit).max(usize::from(!prefix.is_empty()))
+        }
+        NodeKind::List {
+            indent,
+            body,
+            paint,
+        } => {
+            let content = AvailableWidth {
+                cells: width.cells.saturating_sub(*indent),
+                visible: width.visible.saturating_sub(*indent),
+                ..width
+            };
+            if matches!(width.height, Height::Measure) || *indent == 0 {
+                return layout_node(body, content, limit, visit);
+            }
+            // Position outside markers in the free cells immediately before
+            // each label, including labels placed side by side in a row.
+            let mut lines = Vec::new();
+            let total = layout_node(body, content, limit, &mut |y, part| {
+                if y >= lines.len() {
+                    lines.resize_with(y + 1, Vec::new);
+                }
+                if !part.occupies_line() {
+                    return;
+                }
+                let line = &mut lines[y];
+                if line.is_empty() {
+                    line.push(Fragment::Gap(*indent, paint));
+                }
+                if let Fragment::ListMarker(label, paint) = part {
+                    place_marker(line, label, paint);
+                } else {
+                    line.push(part);
+                }
+            });
+            for (y, mut line) in lines.into_iter().enumerate() {
+                if matches!(line.last(), Some(Fragment::MarkerCell(" ", ..))) {
+                    line.pop();
+                }
+                if line.is_empty() {
+                    visit(y, Fragment::BlankLine);
+                }
+                for part in line {
+                    visit(y, part);
+                }
+            }
+            total
+        }
+        NodeKind::Clamped {
+            content,
+            max_lines,
+            marker,
+        } => {
+            if *max_lines >= limit as u64 {
+                layout_node(content, width, limit, visit)
+            } else {
+                let height = *max_lines as usize;
+                if matches!(width.height, Height::Measure) {
+                    layout_node(content, width, height, visit)
+                } else {
+                    layout_visible(content, width, height, Some(marker), visit).min(height)
+                }
+            }
+        }
         NodeKind::Text(text) => text.layout(width, limit, visit),
+        NodeKind::Col {
+            children,
+            gap,
+            spacers,
+        } => flex::column(children, *gap, *spacers, width, limit, visit),
         NodeKind::Row {
             children,
             props,
             paint,
-        } => {
-            let width = AvailableWidth {
-                align_content_only: width.align_content_only
-                    || matches!(props.justify, Some(RowJustify::Center | RowJustify::End)),
-                ..width
-            };
-            let gap = props.gap.min((width.cells + 1) as u64) as usize;
-            let mut place_band = |children: &'a [PreparedNode], used, y| {
-                layout_band(
-                    children,
-                    width,
-                    limit - y,
-                    props,
-                    width.cells.saturating_sub(used),
-                    paint,
-                    &mut |row, part| visit(y + row, part),
-                )
-            };
-            let mut y = 0;
-            let mut start = 0;
-            let mut used = 0;
-            for (i, child) in children.iter().enumerate() {
-                let preferred = child.widths.preferred.min((width.cells + 1) as u64) as usize;
-                if props.wrap == RowWrap::Wrap && i > start && used + gap + preferred > width.cells
-                {
-                    y += place_band(&children[start..i], used, y);
-                    if y == limit {
-                        return y;
-                    }
-                    start = i;
-                    used = 0;
-                }
-                if i > start {
-                    used += gap;
-                }
-                used += preferred;
-            }
-            y + place_band(&children[start..], used, y)
-        }
+        } => flex::row(children, props, paint, width, limit, visit),
     }
-}
-
-fn layout_band<'a>(
-    children: &'a [PreparedNode],
-    width: AvailableWidth,
-    limit: usize,
-    props: &RowProps,
-    spare: usize,
-    paint: &'a RowPaint,
-    visit: &mut Visit<'a, '_>,
-) -> usize {
-    let bounded = |cells: u64| cells.min((width.cells + 1) as u64) as usize;
-    let gap = bounded(props.gap);
-    let (leading, between) = match props.justify.unwrap_or_default() {
-        RowJustify::Start => (0, 0),
-        RowJustify::Center => (spare / 2, 0),
-        RowJustify::End => (spare, 0),
-        RowJustify::Between => (0, spare),
-    };
-    let gaps = children.len().saturating_sub(1);
-    // Round each item's cumulative share to the nearest cell, keeping both edges fixed.
-    let share = |i: usize| {
-        (i * between + gaps / 2)
-            .checked_div(gaps)
-            .unwrap_or_default()
-    };
-    let mut reserved = children
-        .iter()
-        .map(|c| bounded(c.widths.minimum))
-        .sum::<usize>()
-        + gap * gaps
-        + share(gaps);
-    let mut offset = leading;
-    let mut ends = Vec::new();
-    for (i, child) in children.iter().enumerate() {
-        let minimum = bounded(child.widths.minimum);
-        reserved -= minimum;
-        let available = bounded(child.widths.preferred)
-            .min(width.cells.saturating_sub(offset + reserved))
-            .max(minimum);
-        let child_width = AvailableWidth {
-            cells: available.clamp(1, width.cells),
-            ..width
-        };
-        layout_node(child, child_width, limit, &mut |y, part| {
-            if y >= ends.len() {
-                ends.resize(y + 1, 0);
-            }
-            let end = &mut ends[y];
-            let start = offset.min(width.cells + 1);
-            if part.width() > 0 && *end == 0 && leading > 0 {
-                visit(y, Fragment::Padding(leading, &paint.leading));
-                *end = leading;
-            }
-            if start > *end && (!width.align_content_only || *end > 0 || part.width() > 0) {
-                visit(y, Fragment::Gap(start - *end, &paint.gap));
-                *end = start;
-            }
-            // Forward blank lines so ancestors count them toward the height limit.
-            if offset <= width.cells || part.width() == 0 {
-                visit(y, part);
-                *end += part.width();
-            }
-        });
-        let next_gap = if i < gaps {
-            gap + share(i + 1) - share(i)
-        } else {
-            0
-        };
-        offset += available + next_gap;
-        reserved = reserved.saturating_sub(next_gap);
-    }
-    ends.len()
 }
 
 pub(crate) fn sanitize_leaf(mut raw: String) -> String {
@@ -385,6 +536,7 @@ pub(crate) fn sanitize_leaf(mut raw: String) -> String {
 
 impl TextProps {
     fn apply_to(&self, paint: &mut Paint) {
+        paint.preserve_whitespace |= self.preserve_whitespace && self.max_lines.is_none();
         if let Some(color) = self.color {
             paint.foreground = Some(color);
         }

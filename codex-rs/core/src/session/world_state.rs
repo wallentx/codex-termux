@@ -8,6 +8,7 @@ use crate::agent::host::AgentRuntimeServices;
 use crate::agent::host::AgentSessionReader;
 use crate::connectors;
 use crate::context::TokenBudgetContext;
+use crate::context::world_state::AdditionalContextState;
 use crate::context::world_state::AgentsMdState;
 use crate::context::world_state::AppsInstructionsState;
 use crate::context::world_state::CollaborationModeState;
@@ -34,6 +35,7 @@ use codex_connectors::AppToolPolicyEvaluator;
 use codex_extension_api::WorldStateContributionInput;
 use codex_features::Feature;
 use codex_file_system::FileSystemSandboxContext;
+use codex_history::ResponseItemEnvelope;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_prompts::ApprovalPromptContext;
 use codex_prompts::ResolvedModelMessages;
@@ -41,17 +43,51 @@ use codex_prompts::render_model_instructions;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructionsProvenance;
 use codex_protocol::models::ContentItemNamespace;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 
 impl Session {
+    pub(super) async fn record_input_world_state(
+        &self,
+        turn_context: &TurnContext,
+        model_info: &ModelInfo,
+        section: AdditionalContextState,
+    ) {
+        let (snapshot, updates, patch) = self
+            .state
+            .lock()
+            .await
+            .history
+            .render_input_world_state(section);
+        let items = crate::context_manager::updates::merge_world_state_updates(updates)
+            .into_iter()
+            .map(|item| {
+                let mut envelope = ResponseItemEnvelope::new(item);
+                if matches!(envelope.item, ResponseItem::FunctionCallOutput { .. }) {
+                    envelope
+                        .metadata
+                        .get_or_insert_default()
+                        .additional_context_tool_output = true;
+                }
+                self.annotate_client_response_item(envelope)
+            })
+            .collect::<Vec<_>>();
+        if !items.is_empty() {
+            self.record_annotated_conversation_items(turn_context, model_info, items)
+                .await;
+        }
+        self.commit_world_state(snapshot, patch).await;
+    }
+
     pub(super) fn host_roster_reader(
         &self,
         turn_context: &TurnContext,
     ) -> Option<&Arc<dyn AgentSessionReader>> {
         if turn_context.config.include_environment_context
-            && turn_context.multi_agent_version == MultiAgentVersion::V2
+            && turn_context.multi_agent_version.uses_v2_runtime()
             && let AgentRuntimeServices::Host(services) = &self.agent_runtime
         {
             services.session_reader.as_ref()
@@ -157,7 +193,7 @@ impl Session {
             && matches!(self.agent_runtime, AgentRuntimeServices::Controller)
         {
             match turn_context.multi_agent_version {
-                MultiAgentVersion::V2 => format_agent_paths(
+                MultiAgentVersion::V2 | MultiAgentVersion::V3 => format_agent_paths(
                     self.services
                         .agent_control
                         .child_agent_paths(self.thread_id)
@@ -175,32 +211,16 @@ impl Session {
             String::new()
         };
         let mut world_state = WorldState::default();
-        if turn_context
-            .config
-            .features
-            .enabled(Feature::CommandSessionsWorldState)
-        {
-            let mut sessions =
-                crate::unified_exec::command_sessions_state(&self.services.unified_exec_manager)
-                    .await;
-            if step_context
-                .tool_router
-                .exposes_tool(&ToolName::plain("write_stdin"))
-            {
-                world_state.add_section(sessions);
-            } else {
-                sessions.polling_unavailable = true;
-                world_state.add_section(crate::context::world_state::DisabledCommandSessionsState(
-                    sessions,
-                ));
-            }
-        } else {
-            world_state
-                .add_section(crate::context::world_state::DisabledCommandSessionsState::default());
-        }
+        let mut sessions =
+            crate::unified_exec::command_sessions_state(&self.services.unified_exec_manager).await;
+        sessions.polling_unavailable = !step_context
+            .tool_router
+            .exposes_tool(&ToolName::plain("write_stdin"));
+        world_state.add_section(sessions);
         let extension_metrics = super::extension_metrics::from_session_telemetry(
             step_context.session_telemetry.clone(),
         );
+        // Prediction forks keep the parent's tool declarations and announce disabled MCP separately.
         let preserve_parent_tool_declarations =
             !new_window && self.preserve_parent_tool_declarations();
         if incremental_tools && !preserve_parent_tool_declarations {
@@ -272,14 +292,18 @@ impl Session {
                 .config
                 .features
                 .enabled(Feature::PerEnvironmentContext);
-            let mut environments = step_context
-                .environments
-                .turn_environments()
-                .map(Some)
-                .collect::<Vec<_>>();
-            if !per_environment {
-                environments.truncate(1);
-            }
+            let mut environments = if per_environment {
+                step_context
+                    .environments
+                    .turn_environments()
+                    .map(Some)
+                    .collect::<Vec<_>>()
+            } else {
+                // TODO(anp): Include each environment's effective policy in the shared instructions.
+                vec![EnvironmentsState::legacy_display_environment(
+                    &step_context.environments,
+                )]
+            };
             // Until a computer is ready, describe the thread defaults without assigning
             // those permissions to a computer whose configuration is still unknown.
             if environments.is_empty() {
@@ -392,8 +416,9 @@ impl Session {
                     turn_context,
                     &step_context.environments,
                     current_date,
+                    /*mapping*/ None,
                 )
-                .await
+                .await?
                 .with_subagents(environment_subagents),
             );
         }
@@ -445,16 +470,18 @@ impl Session {
             .config
             .features
             .enabled(Feature::DeferredToolWorldState)
+            && !preserve_parent_tool_declarations
         {
             world_state.add_section(ToolsState::new(
                 step_context.tool_router.deferred_tool_namespaces(),
                 Arc::clone(&extension_metrics),
             ));
         }
-        let environments = step_context.environments.to_selections();
+        let environments = step_context.environments.all_selections();
         let previous_world_state = self.state.lock().await.history.world_state_checkpoint();
         for contributor in self.services.extensions.context_contributors() {
-            for section in contributor
+            let started = std::time::Instant::now();
+            let sections = contributor
                 .contribute_world_state(WorldStateContributionInput {
                     thread_id: self.thread_id(),
                     turn_id: turn_context.sub_id.as_str(),
@@ -467,8 +494,11 @@ impl Session {
                     step_store: &step_context.extension_data,
                     previous_world_state: previous_world_state.as_ref().map(|state| &state.state),
                 })
-                .await
-            {
+                .await;
+            turn_context
+                .turn_timing_state
+                .add_world_state_wait(contributor.trace_name(), started.elapsed());
+            for section in sections {
                 world_state.add_extension_section(section);
             }
         }
@@ -496,7 +526,7 @@ impl Session {
                 Some(MULTI_AGENT_V1_NAMESPACE.to_string()),
                 "spawn_agent",
             )),
-            MultiAgentVersion::V2 => turn_context
+            MultiAgentVersion::V2 | MultiAgentVersion::V3 => turn_context
                 .config
                 .multi_agent_v2
                 .expose_spawn_agent_model_overrides
@@ -526,7 +556,7 @@ impl Session {
             .with_namespace(match turn_context.multi_agent_version {
                 MultiAgentVersion::Disabled => None,
                 MultiAgentVersion::V1 => Some(ContentItemNamespace::MultiAgentV1),
-                MultiAgentVersion::V2 => Some(v2_namespace),
+                MultiAgentVersion::V2 | MultiAgentVersion::V3 => Some(v2_namespace),
             }),
         );
         if !crate::guardian::is_basic_session_source(&turn_context.session_source) {

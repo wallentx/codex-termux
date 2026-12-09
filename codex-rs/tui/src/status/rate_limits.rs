@@ -10,6 +10,7 @@ use crate::chatwidget::limit_label_for_window;
 use crate::clock_format::ClockFormat;
 use crate::text_formatting::capitalize_first;
 
+use super::format::StatusFieldId;
 use super::helpers::format_reset_timestamp;
 use chrono::DateTime;
 use chrono::Duration as ChronoDuration;
@@ -27,6 +28,7 @@ const STATUS_LIMIT_BAR_EMPTY: &str = "░";
 
 #[derive(Debug, Clone)]
 pub(crate) struct StatusRateLimitRow {
+    pub field_id: Option<StatusFieldId>,
     /// Human-readable row label, such as `"5h limit"`, `"Monthly limit"`, or `"Credits"`.
     pub label: String,
     /// Value payload for the row.
@@ -68,6 +70,7 @@ pub(crate) const RATE_LIMIT_STALE_THRESHOLD_MINUTES: i64 = 15;
 /// Display-friendly representation of one usage window from a snapshot.
 #[derive(Debug, Clone)]
 pub(crate) struct RateLimitWindowDisplay {
+    pub captured_at: DateTime<Local>,
     /// Percent used for the window.
     pub used_percent: f64,
     /// Unix time from the server, before formatting for the local clock.
@@ -92,6 +95,7 @@ impl RateLimitWindowDisplay {
             resets_at_utc.map(|dt| format_reset_timestamp(dt, captured_at, clock_format));
 
         Self {
+            captured_at,
             used_percent: f64::from(window.used_percent),
             resets_at_unix: window.resets_at,
             resets_at,
@@ -103,6 +107,8 @@ impl RateLimitWindowDisplay {
 #[derive(Debug, Clone)]
 pub(crate) struct RateLimitSnapshotDisplay {
     /// Canonical limit identifier (for example: `codex` or `codex_other`).
+    pub limit_id: String,
+    /// Display name used in model-specific headings.
     pub limit_name: String,
     /// Optional normal model associated with this account-read quota alias.
     pub normal_model_slug: Option<String>,
@@ -164,6 +170,7 @@ pub(crate) fn rate_limit_snapshot_display_for_limit(
     clock_format: ClockFormat,
 ) -> RateLimitSnapshotDisplay {
     RateLimitSnapshotDisplay {
+        limit_id: snapshot.limit_id.clone().unwrap_or_else(|| "codex".into()),
         normal_model_slug: snapshot.normal_model_slug.clone(),
         limit_name,
         captured_at,
@@ -239,11 +246,11 @@ pub(crate) fn compose_rate_limit_data_many(
     let mut ordered_snapshots = snapshots.iter().collect::<Vec<_>>();
     ordered_snapshots.sort_by_key(|snapshot| !snapshot.limit_name.eq_ignore_ascii_case("codex"));
     for snapshot in ordered_snapshots {
-        let credit_row = snapshot.credits.as_ref().and_then(credit_status_row);
+        let credit_value = snapshot.credits.as_ref().and_then(credit_status_value);
         // Metadata-only buckets have no visible values and should not leave an empty heading.
         if snapshot.primary.is_none()
             && snapshot.secondary.is_none()
-            && credit_row.is_none()
+            && credit_value.is_none()
             && snapshot.individual_limit.is_none()
         {
             continue;
@@ -279,6 +286,7 @@ pub(crate) fn compose_rate_limit_data_many(
 
         if show_limit_prefix && !combine_non_codex_single_limit {
             rows.push(StatusRateLimitRow {
+                field_id: None,
                 label: format!("{limit_bucket_label} limit"),
                 value: StatusRateLimitValue::Text(String::new()),
             });
@@ -302,6 +310,10 @@ pub(crate) fn compose_rate_limit_data_many(
                 )
             };
             rows.push(StatusRateLimitRow {
+                field_id: Some(StatusFieldId::Primary(
+                    snapshot.limit_id.clone(),
+                    primary.window_minutes,
+                )),
                 label,
                 value: StatusRateLimitValue::Window {
                     percent_used: primary.used_percent,
@@ -329,6 +341,10 @@ pub(crate) fn compose_rate_limit_data_many(
                 )
             };
             rows.push(StatusRateLimitRow {
+                field_id: Some(StatusFieldId::Secondary(
+                    snapshot.limit_id.clone(),
+                    secondary.window_minutes,
+                )),
                 label,
                 value: StatusRateLimitValue::Window {
                     percent_used: secondary.used_percent,
@@ -338,11 +354,16 @@ pub(crate) fn compose_rate_limit_data_many(
             });
         }
 
-        if let Some(row) = credit_row {
-            rows.push(row);
+        if let Some(value) = credit_value {
+            rows.push(StatusRateLimitRow {
+                field_id: Some(StatusFieldId::Credits(snapshot.limit_id.clone())),
+                label: "Credits".to_string(),
+                value: StatusRateLimitValue::Text(value),
+            });
         }
         if let Some(individual_limit) = snapshot.individual_limit.as_ref() {
             rows.push(StatusRateLimitRow {
+                field_id: Some(StatusFieldId::Monthly(snapshot.limit_id.clone())),
                 label: "Monthly credit limit".to_string(),
                 value: StatusRateLimitValue::Window {
                     percent_used: 100.0 - individual_limit.percent_remaining,
@@ -391,15 +412,12 @@ pub(crate) fn format_status_limit_summary(percent_remaining: f64) -> String {
     format!("{percent_remaining:.0}% left")
 }
 
-/// Builds a single `StatusRateLimitRow` when workspace credits are available.
+/// Formats the value of the workspace credits field when available.
 /// Unlimited credits are shown explicitly; finite credits show their rounded
 /// balance or `Available` when the balance is hidden.
-fn credit_status_row(credits: &CreditsSnapshotDisplay) -> Option<StatusRateLimitRow> {
+fn credit_status_value(credits: &CreditsSnapshotDisplay) -> Option<String> {
     if credits.unlimited {
-        return Some(StatusRateLimitRow {
-            label: "Credits".to_string(),
-            value: StatusRateLimitValue::Text("Unlimited".to_string()),
-        });
+        return Some("Unlimited".to_string());
     }
     if !credits.has_credits {
         return None;
@@ -412,10 +430,7 @@ fn credit_status_row(credits: &CreditsSnapshotDisplay) -> Option<StatusRateLimit
             || "Available".to_string(),
             |display_balance| format!("{display_balance} credits"),
         );
-    Some(StatusRateLimitRow {
-        label: "Credits".to_string(),
-        value: StatusRateLimitValue::Text(value),
-    })
+    Some(value)
 }
 
 fn format_credit_balance(raw: &str) -> Option<String> {
@@ -461,6 +476,7 @@ mod tests {
 
     fn window(used_percent: f64) -> RateLimitWindowDisplay {
         RateLimitWindowDisplay {
+            captured_at: Local::now(),
             used_percent,
             resets_at_unix: None,
             resets_at: Some("soon".to_string()),
@@ -472,6 +488,7 @@ mod tests {
     fn non_codex_single_limit_renders_combined_row() {
         let now = Local::now();
         let codex = RateLimitSnapshotDisplay {
+            limit_id: "codex".to_string(),
             limit_name: "codex".to_string(),
             normal_model_slug: None,
             captured_at: now,
@@ -485,6 +502,7 @@ mod tests {
             individual_limit: None,
         };
         let other = RateLimitSnapshotDisplay {
+            limit_id: "codex-other".to_string(),
             limit_name: "codex-other".to_string(),
             normal_model_slug: None,
             captured_at: now,
@@ -520,16 +538,19 @@ mod tests {
     fn non_codex_multi_limit_keeps_group_row() {
         let now = Local::now();
         let other = RateLimitSnapshotDisplay {
+            limit_id: "codex-other".to_string(),
             limit_name: "codex-other".to_string(),
             normal_model_slug: None,
             captured_at: now,
             primary: Some(RateLimitWindowDisplay {
+                captured_at: now,
                 used_percent: 20.0,
                 resets_at_unix: None,
                 resets_at: Some("soon".to_string()),
                 window_minutes: Some(60),
             }),
             secondary: Some(RateLimitWindowDisplay {
+                captured_at: now,
                 used_percent: 40.0,
                 resets_at_unix: None,
                 resets_at: Some("later".to_string()),

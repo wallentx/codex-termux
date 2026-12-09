@@ -6,19 +6,27 @@ use super::WorldStateUpdate;
 use super::WorldStateUpdateContent;
 use crate::context::ContextualUserFragment;
 use crate::context::environment_context::FileSystemContext;
+use crate::context::environment_context::FileSystemFormat;
 use crate::context::environment_context::NetworkContext;
 use crate::context::environment_context::push_xml_escaped_text;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::environment_selection::TurnEnvironmentState;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_context::TurnEnvironment;
 use crate::shell::ShellType;
+use codex_environment_id::ModelEnvironmentId;
+use codex_environment_id::RegisteredEnvironmentId;
 use codex_features::Feature;
 use codex_protocol::AgentPath;
+use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::input_text;
 use codex_protocol::protocol::NetworkAccess;
+use codex_state::SessionModelIdMapping;
+use codex_utils_output_truncation::ErrorContextBudget;
 use codex_utils_path_uri::PathUri;
+use entries::Environments;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -30,34 +38,65 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+mod entries;
+
 static POWERSHELL_VERSIONS: LazyLock<Mutex<BTreeMap<PathBuf, Option<String>>>> =
     LazyLock::new(Mutex::default);
+
+const ENVIRONMENT_CONTEXT_KIND: &str = "environments.environment_context";
 
 /// Environment values visible to the model.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EnvironmentsState {
-    environments: BTreeMap<String, EnvironmentState>,
+    environments: Environments,
     // Keep each environment named and its rules grouped together, even when there is only one.
     per_environment: bool,
+    // TODO(anp): Report shell versions alongside the environments that run those shells.
     shell_version: Option<String>,
     current_date: Option<String>,
     current_date_is_utc: bool,
     timezone: Option<String>,
     network: Option<NetworkContext>,
+    // TODO(anp): Render one filesystem context per selected environment in the shared layout.
     filesystem: Option<FileSystemContext>,
     subagents: Option<String>,
 }
 
 impl EnvironmentsState {
+    /// The legacy prompt has one shared policy and marks its owner. Choose by ID
+    /// so input order cannot change the display. This never selects an executor.
+    pub(crate) fn legacy_display_environment(
+        snapshot: &TurnEnvironmentSnapshot,
+    ) -> Option<&TurnEnvironment> {
+        snapshot
+            .turn_environments()
+            .min_by_key(|env| &env.selection.environment_id)
+    }
+
     pub(crate) async fn from_turn_context_with_environments(
         turn_context: &TurnContext,
         environments: &TurnEnvironmentSnapshot,
         current_date: Option<String>,
-    ) -> Self {
+        mapping: Option<&SessionModelIdMapping>,
+    ) -> CodexResult<Self> {
         let per_environment = turn_context
             .config
             .features
             .enabled(Feature::PerEnvironmentContext);
+        let legacy_environment = if per_environment {
+            None
+        } else {
+            Self::legacy_display_environment(environments)
+        };
+        let filesystem_format = if turn_context
+            .config
+            .features
+            .enabled(Feature::CompactFilesystemContext)
+        {
+            FileSystemFormat::Compact
+        } else {
+            FileSystemFormat::Full
+        };
         let shell_version = if turn_context
             .config
             .features
@@ -70,8 +109,21 @@ impl EnvironmentsState {
         } else {
             None
         };
-        Self {
-            environments: environment_states(environments, per_environment),
+        let states = environment_states(
+            environments,
+            per_environment,
+            legacy_environment,
+            filesystem_format,
+        );
+        let states = match mapping {
+            Some(mapping) => {
+                let ids = environments.environment_ids(mapping).await?;
+                ids.into_iter().zip(states).collect()
+            }
+            None => environments.registered_ids().zip(states).collect(),
+        };
+        Ok(Self {
+            environments: states,
             per_environment,
             shell_version,
             current_date_is_utc: current_date.is_some()
@@ -85,17 +137,15 @@ impl EnvironmentsState {
                 .clone()
                 .filter(|_| turn_context.config.include_environment_context_time),
             network: network_from_turn_context(turn_context),
-            filesystem: environments
-                .primary()
-                .filter(|_| !per_environment)
-                .map(|environment| {
-                    FileSystemContext::from_permission_profile(
-                        environment.permission_profile(),
-                        environment.workspace_roots(),
-                    )
-                }),
+            filesystem: legacy_environment.map(|environment| {
+                FileSystemContext::from_permission_profile(
+                    environment.permission_profile(),
+                    environment.workspace_roots(),
+                    filesystem_format,
+                )
+            }),
             subagents: None,
-        }
+        })
     }
 
     pub(crate) fn with_subagents(mut self, subagents: String) -> Self {
@@ -117,17 +167,53 @@ impl EnvironmentsState {
         })
     }
 
+    fn snapshot(&self) -> EnvironmentsSnapshot {
+        let multiple_environments = self.environments.len() > 1;
+        let environments = self
+            .environments
+            .iter()
+            .map(|(registered, model_id, environment)| {
+                let snapshot = EnvironmentSnapshot {
+                    model_id,
+                    cwd: environment.cwd.inferred_native_path_string(),
+                    status: environment.status,
+                    error: environment.error.clone(),
+                    shell: environment.shell.clone(),
+                    legacy_designation: multiple_environments && environment.legacy_designation,
+                    filesystem: environment.filesystem.clone(),
+                    network_access: environment.network_access,
+                };
+                (registered.clone(), snapshot)
+            })
+            .collect();
+        EnvironmentsSnapshot {
+            uses_model_ids: matches!(self.environments, Environments::Assigned(_)),
+            per_environment: self.per_environment,
+            environments,
+            shell_version: self.shell_version.clone(),
+            current_date: self.current_date.clone(),
+            current_date_is_utc: self.current_date_is_utc,
+            timezone: self.timezone.clone(),
+            network: self.rendered_network(),
+            filesystem: self.filesystem.as_ref().map(FileSystemContext::render),
+            subagents: self.subagents.clone(),
+        }
+    }
+
     fn rendered_full(&self) -> RenderedEnvironments {
         RenderedEnvironments {
             updates: self
                 .environments
                 .iter()
-                .map(|(id, environment)| {
-                    (id.clone(), EnvironmentUpdate::Current(environment.clone()))
+                .map(|(registered, model_id, environment)| {
+                    (
+                        display_name(registered, model_id),
+                        EnvironmentUpdate::Current(environment.clone()),
+                    )
                 })
                 .collect(),
             legacy_single: !self.per_environment && is_legacy_single(&self.environments),
-            include_primary: self.environments.len() > 1,
+            legacy_labels: !self.per_environment && self.environments.len() > 1,
             shell_version: self.shell_version.clone(),
             shell_version_removed: false,
             current_date: self.current_date.clone(),
@@ -149,42 +235,65 @@ impl WorldStateSection for EnvironmentsState {
         &self,
         previous: PreviousSectionState<'_, Self::Snapshot>,
     ) -> SectionTransition<Self::Snapshot> {
-        let current = EnvironmentsSnapshot {
-            per_environment: self.per_environment,
-            environments: self
-                .environments
-                .iter()
-                .map(|(id, environment)| {
-                    (
-                        id.clone(),
-                        EnvironmentSnapshot {
-                            cwd: environment.cwd.inferred_native_path_string(),
-                            status: environment.status,
-                            error: environment.error.clone(),
-                            shell: environment.shell.clone(),
-                            is_primary: self.environments.len() > 1 && environment.is_primary,
-                            filesystem: environment.filesystem.clone(),
-                            network_access: environment.network_access,
-                        },
-                    )
-                })
-                .collect(),
-            shell_version: self.shell_version.clone(),
-            current_date: self.current_date.clone(),
-            current_date_is_utc: self.current_date_is_utc,
-            timezone: self.timezone.clone(),
-            network: self.rendered_network(),
-            filesystem: self.filesystem.as_ref().map(FileSystemContext::render),
-            subagents: self.subagents.clone(),
-        };
         let empty = EnvironmentsSnapshot::default();
+        // The host roster is attached later and may be the only initial content.
+        let initial = !matches!(previous, PreviousSectionState::Known(_));
         let previous = match previous {
-            PreviousSectionState::Known(previous) => previous,
+            PreviousSectionState::Known(previous) => {
+                // An inconsistent saved section cannot tell us which names to remove.
+                if previous
+                    .environments
+                    .values()
+                    .all(|entry| entry.model_id.is_some() == previous.uses_model_ids)
+                {
+                    previous
+                } else {
+                    tracing::warn!("ignoring environment snapshot with inconsistent model IDs");
+                    &empty
+                }
+            }
             PreviousSectionState::Absent | PreviousSectionState::Unknown => &empty,
         };
+        let current = self.snapshot();
         let shell_version_added =
             current.shell_version.is_some() && previous.shell_version.is_none();
-        let format_changed = current.per_environment != previous.per_environment;
+        let format_changed = current.per_environment != previous.per_environment
+            || (current.per_environment
+                && previous
+                    .environments
+                    .values()
+                    .any(|env| env.legacy_designation));
+        let multiple_environments = current.environments.len() > 1;
+        let previous_multiple_environments = previous.environments.len() > 1;
+        let mut updates = BTreeMap::new();
+        // Record removals first so a current entry wins if it reuses a displayed name.
+        for (registered, old) in &previous.environments {
+            if current
+                .environments
+                .get(registered)
+                .is_none_or(|entry| entry.model_id != old.model_id)
+            {
+                updates.insert(
+                    display_name(registered, old.model_id),
+                    EnvironmentUpdate::Unavailable,
+                );
+            }
+        }
+        // A singleton snapshot omits the legacy label, but a transition from
+        // multiple environments still needs to announce it in the shared layout.
+        for (registered, model_id, environment) in self.environments.iter() {
+            if previous.environments.get(registered).is_none_or(|old| {
+                format_changed
+                    || multiple_environments != previous_multiple_environments
+                    || (shell_version_added && old.shell.is_none())
+                    || !current.environments[registered].has_same_diff_value(old)
+            }) {
+                updates.insert(
+                    display_name(registered, model_id),
+                    EnvironmentUpdate::Current(environment.clone()),
+                );
+            }
+        }
         let turn_context_values_changed = format_changed
             || current.shell_version != previous.shell_version
             || current.current_date != previous.current_date
@@ -192,39 +301,17 @@ impl WorldStateSection for EnvironmentsState {
             || current.timezone != previous.timezone
             || current.network != previous.network
             || current.filesystem != previous.filesystem;
-        let multiple_environments = self.environments.len() > 1;
-        let previous_multiple_environments = previous.environments.len() > 1;
-        let mut updates = self
-            .environments
-            .iter()
-            .filter(|(id, _)| {
-                let environment = &current.environments[*id];
-                previous.environments.get(*id).is_none_or(|previous| {
-                    format_changed
-                        || multiple_environments != previous_multiple_environments
-                        || (shell_version_added && previous.shell.is_none())
-                        || !environment.has_same_diff_value(previous)
-                })
-            })
-            .map(|(id, environment)| (id.clone(), EnvironmentUpdate::Current(environment.clone())))
-            .collect::<BTreeMap<_, _>>();
-        updates.extend(
-            previous
-                .environments
-                .keys()
-                .filter(|id| !self.environments.contains_key(*id))
-                .map(|id| (id.clone(), EnvironmentUpdate::Unavailable)),
-        );
         let legacy_single = !self.per_environment
             && is_legacy_single(&self.environments)
             && updates
                 .values()
                 .all(|update| matches!(update, EnvironmentUpdate::Current(_)));
-        let fragment = (!updates.is_empty() || turn_context_values_changed).then(|| {
+        let fragment = (initial || !updates.is_empty() || turn_context_values_changed).then(|| {
             let environment = Box::new(RenderedEnvironments {
                 updates,
                 legacy_single,
-                include_primary: multiple_environments || previous_multiple_environments,
+                legacy_labels: !self.per_environment
+                    && (multiple_environments || previous_multiple_environments),
                 shell_version: self.shell_version.clone(),
                 shell_version_removed: self.shell_version.is_none()
                     && previous.shell_version.is_some(),
@@ -237,7 +324,7 @@ impl WorldStateSection for EnvironmentsState {
                     previous.current_date_is_utc
                 },
                 timezone: self.timezone.clone(),
-                network: self.rendered_network(),
+                network: current.network.clone(),
                 filesystem: self.filesystem.clone(),
                 subagents: self.subagents.clone(),
             });
@@ -252,7 +339,7 @@ impl WorldStateSection for EnvironmentsState {
 
 impl ContextualUserFragment for EnvironmentsState {
     fn content_kind(&self) -> ContentItemKind {
-        ContentItemKind("environments.environment_context".to_string())
+        ContentItemKind(ENVIRONMENT_CONTEXT_KIND.to_string())
     }
 
     fn role(&self) -> &'static str {
@@ -275,7 +362,7 @@ impl ContextualUserFragment for EnvironmentsState {
 pub(crate) struct RenderedEnvironments {
     updates: BTreeMap<String, EnvironmentUpdate>,
     legacy_single: bool,
-    include_primary: bool,
+    legacy_labels: bool,
     shell_version: Option<String>,
     shell_version_removed: bool,
     current_date: Option<String>,
@@ -287,6 +374,20 @@ pub(crate) struct RenderedEnvironments {
     pub(crate) subagents: Option<String>,
 }
 
+impl RenderedEnvironments {
+    pub(super) fn is_empty(&self) -> bool {
+        self.updates.is_empty()
+            && self.shell_version.is_none()
+            && !self.shell_version_removed
+            && self.current_date.is_none()
+            && !self.current_date_removed
+            && self.timezone.is_none()
+            && self.network.is_none()
+            && self.filesystem.is_none()
+            && self.subagents.is_none()
+    }
+}
+
 enum EnvironmentUpdate {
     Current(EnvironmentState),
     Unavailable,
@@ -294,7 +395,7 @@ enum EnvironmentUpdate {
 
 impl ContextualUserFragment for RenderedEnvironments {
     fn content_kind(&self) -> ContentItemKind {
-        ContentItemKind("environments.environment_context".to_string())
+        ContentItemKind(ENVIRONMENT_CONTEXT_KIND.to_string())
     }
 
     fn role(&self) -> &'static str {
@@ -323,8 +424,8 @@ impl ContextualUserFragment for RenderedEnvironments {
                         rendered.push_str("    <environment id=\"");
                         push_xml_escaped_text(&mut rendered, id);
                         rendered.push('"');
-                        if self.include_primary {
-                            rendered.push_str(if environment.is_primary {
+                        if self.legacy_labels {
+                            rendered.push_str(if environment.legacy_designation {
                                 " primary=\"true\""
                             } else {
                                 " primary=\"false\""
@@ -438,14 +539,26 @@ struct EnvironmentState {
     status: EnvironmentStatus,
     shell: Option<String>,
     error: Option<String>,
-    is_primary: bool,
+    legacy_designation: bool,
     filesystem: Option<String>,
     network_access: Option<NetworkAccess>,
 }
 
+fn display_name(
+    registered: &RegisteredEnvironmentId,
+    model_id: Option<ModelEnvironmentId>,
+) -> String {
+    model_id.map_or_else(|| registered.to_string(), |id| id.to_string())
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct EnvironmentsSnapshot {
-    environments: BTreeMap<String, EnvironmentSnapshot>,
+    // Remember the window's naming mode even after the last executor detaches.
+    // TODO(anp): Once registered-only windows are retired, require model_id and drop this flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    uses_model_ids: bool,
+    // Keep the registered keys stable for legacy rollouts and their merge patches.
+    environments: BTreeMap<RegisteredEnvironmentId, EnvironmentSnapshot>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     per_environment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -462,13 +575,21 @@ pub(crate) struct EnvironmentsSnapshot {
 
 #[derive(Deserialize, Serialize)]
 struct EnvironmentSnapshot {
+    // Removals must use the recorded name even when the executor is no longer selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_id: Option<ModelEnvironmentId>,
     cwd: String,
     status: EnvironmentStatus,
     shell: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    is_primary: bool,
+    // Retain the wire name so older readers can resume the shared layout.
+    #[serde(
+        default,
+        rename = "is_primary",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    legacy_designation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     filesystem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -477,10 +598,11 @@ struct EnvironmentSnapshot {
 
 impl EnvironmentSnapshot {
     fn has_same_diff_value(&self, other: &Self) -> bool {
-        self.cwd == other.cwd
+        self.model_id == other.model_id
+            && self.cwd == other.cwd
             && self.status == other.status
             && self.error == other.error
-            && self.is_primary == other.is_primary
+            && self.legacy_designation == other.legacy_designation
             && self.filesystem == other.filesystem
             && self.network_access == other.network_access
             && self
@@ -539,96 +661,76 @@ async fn powershell_version(shell_path: &Path) -> Option<String> {
     version
 }
 
-fn environment_states(
-    snapshot: &TurnEnvironmentSnapshot,
+/// Project every selection in order, so either set of IDs can be paired with the result.
+fn environment_states<'a>(
+    snapshot: &'a TurnEnvironmentSnapshot,
     per_environment: bool,
-) -> BTreeMap<String, EnvironmentState> {
-    let mut environments = snapshot
-        .turn_environments()
-        .enumerate()
-        .map(|(index, environment)| {
-            (
-                environment.selection.environment_id.clone(),
-                EnvironmentState {
-                    cwd: environment.cwd().clone(),
-                    status: EnvironmentStatus::Available,
-                    error: None,
-                    shell: environment
-                        .shell
-                        .as_ref()
-                        .map(|shell| shell.name().to_string()),
-                    is_primary: index == 0,
-                    // These are this captured environment's rules, not the primary's defaults.
-                    filesystem: per_environment.then(|| {
-                        FileSystemContext::from_permission_profile(
-                            environment.permission_profile(),
-                            environment.workspace_roots(),
-                        )
-                        .render()
-                    }),
-                    network_access: per_environment.then(|| {
-                        if environment
-                            .permission_profile()
-                            .network_sandbox_policy()
-                            .is_enabled()
-                        {
-                            NetworkAccess::Enabled
-                        } else {
-                            NetworkAccess::Restricted
-                        }
-                    }),
-                },
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    for environment in snapshot.starting() {
-        environments
-            .entry(environment.selection.environment_id.clone())
-            .or_insert_with(|| EnvironmentState {
-                cwd: environment.selection.cwd.clone(),
-                status: EnvironmentStatus::Starting,
+    legacy_environment: Option<&'a TurnEnvironment>,
+    filesystem_format: FileSystemFormat,
+) -> impl Iterator<Item = EnvironmentState> + 'a {
+    let mut error_budget = ErrorContextBudget::default();
+    snapshot.environments.iter().map(move |state| match state {
+        TurnEnvironmentState::Ready(environment) => {
+            let permissions = environment.permission_profile();
+            EnvironmentState {
+                cwd: environment.cwd().clone(),
+                status: EnvironmentStatus::Available,
                 error: None,
+                shell: environment
+                    .shell
+                    .as_ref()
+                    .map(|shell| shell.name().to_string()),
+                legacy_designation: legacy_environment.is_some_and(|legacy| {
+                    legacy.selection.environment_id == environment.selection.environment_id
+                }),
+                filesystem: per_environment.then(|| {
+                    FileSystemContext::from_permission_profile(
+                        permissions,
+                        environment.workspace_roots(),
+                        filesystem_format,
+                    )
+                    .render()
+                }),
+                network_access: per_environment.then(|| {
+                    if permissions.network_sandbox_policy().is_enabled() {
+                        NetworkAccess::Enabled
+                    } else {
+                        NetworkAccess::Restricted
+                    }
+                }),
+            }
+        }
+        TurnEnvironmentState::Starting(environment) => EnvironmentState {
+            cwd: environment.selection.cwd.clone(),
+            status: EnvironmentStatus::Starting,
+            error: None,
+            shell: None,
+            legacy_designation: false,
+            filesystem: None,
+            network_access: None,
+        },
+        TurnEnvironmentState::Failed {
+            selection, error, ..
+        } => {
+            let detail = error_budget.take(error);
+            EnvironmentState {
+                cwd: selection.cwd.clone(),
+                status: EnvironmentStatus::Failed,
                 shell: None,
-                is_primary: false,
+                error: (!detail.is_empty()).then(|| detail.to_owned()),
+                legacy_designation: false,
                 filesystem: None,
                 network_access: None,
-            });
-    }
-    // Bound the additional model context even when many selected environments fail.
-    const MAX_ERROR_BYTES: usize = 256;
-    const MAX_TOTAL_ERROR_BYTES: usize = 512;
-    let mut remaining_error_bytes = MAX_TOTAL_ERROR_BYTES;
-    for environment in &snapshot.environments {
-        if let TurnEnvironmentState::Failed {
-            selection, error, ..
-        } = environment
-        {
-            let detail = error
-                [..error.floor_char_boundary(remaining_error_bytes.min(MAX_ERROR_BYTES))]
-                .to_string();
-            remaining_error_bytes -= detail.len();
-            environments.insert(
-                selection.environment_id.clone(),
-                EnvironmentState {
-                    cwd: selection.cwd.clone(),
-                    status: EnvironmentStatus::Failed,
-                    shell: None,
-                    error: (!detail.is_empty()).then_some(detail),
-                    is_primary: false,
-                    filesystem: None,
-                    network_access: None,
-                },
-            );
+            }
         }
-    }
-    environments
+    })
 }
 
-fn is_legacy_single(environments: &BTreeMap<String, EnvironmentState>) -> bool {
-    environments.len() == 1
-        && environments
-            .values()
-            .all(|environment| environment.status == EnvironmentStatus::Available)
+fn is_legacy_single(environments: &Environments) -> bool {
+    let Environments::Registered(entries) = environments else {
+        return false;
+    };
+    matches!(entries.as_slice(), [(_, state)] if state.status == EnvironmentStatus::Available)
 }
 
 fn environment_context_markers() -> (&'static str, &'static str) {

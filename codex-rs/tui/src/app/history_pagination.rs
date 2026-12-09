@@ -18,6 +18,8 @@ use codex_app_server_protocol::ThreadItemsListResponse;
 #[path = "history_completion.rs"]
 mod completion;
 
+const SCROLLBACK_REFILL_MAX_WAIT: Duration = Duration::from_secs(5);
+
 impl App {
     /// Start one bounded page request shared by scrollback refill and the transcript overlay.
     pub(crate) fn request_older_history_page(
@@ -73,7 +75,7 @@ impl App {
         // The widget can already belong to the destination while the transcript still replays.
         let parked = self.chat_widget.thread_id() != Some(thread_id);
         if self.awaiting_side_replay(tui)
-            || (parked && !self.side_companions.contains_key(&thread_id))
+            || (parked && !self.threads.side_companions.contains_key(&thread_id))
             || (!parked && tui.is_owned_screen() && !self.scrollback_has_older_history)
         {
             app_server.cancel_older_history_page(thread_id, cursor);
@@ -81,6 +83,7 @@ impl App {
         }
         let page = result.map_err(|err| color_eyre::eyre::eyre!(err))?;
         let Some(store) = self
+            .threads
             .thread_event_channels
             .get(&thread_id)
             .map(|channel| Arc::clone(&channel.store))
@@ -121,6 +124,7 @@ impl App {
             })
             .filter(|_| self.local_settings.transcript_mode.is_owned());
         let existing = self
+            .threads
             .side_companions
             .get(&thread_id)
             .filter(|_| parked)
@@ -128,7 +132,7 @@ impl App {
                 pane.cells.as_slice()
             });
         let split_insertion = split_image_insertion(existing, split_turn);
-        let (cells, split_images) = self.project_older_history_cells(
+        let (mut cells, split_images) = self.project_older_history_cells(
             items,
             &turns,
             &hidden_item_ids,
@@ -137,7 +141,17 @@ impl App {
             visibility,
             split_insertion.is_some(),
         );
-        if let Some(pane) = self.side_companions.get_mut(&thread_id).filter(|_| parked) {
+        for cell in &mut cells {
+            if let Some(cell) = Arc::get_mut(cell) {
+                self.prepare_collab_history(app_server, cell);
+            }
+        }
+        if let Some(pane) = self
+            .threads
+            .side_companions
+            .get_mut(&thread_id)
+            .filter(|_| parked)
+        {
             let images = split_insertion.and_then(|index| {
                 if split_images.is_empty() {
                     return None;
@@ -232,7 +246,7 @@ impl App {
             .map(|((hidden, _), cell)| (hidden, cell))
             .collect();
         if self.chat_widget.thread_id() != Some(thread_id)
-            && let Some(pane) = self.side_companions.get_mut(&thread_id)
+            && let Some(pane) = self.threads.side_companions.get_mut(&thread_id)
         {
             for index in hidden_transcript_indices(&pane.cells, persisted_user_cells) {
                 pane.splice_older_cells(index..index + 1, Vec::new());
@@ -286,7 +300,7 @@ impl App {
     )]
     fn project_older_history_cells(
         &mut self,
-        items: Vec<(String, ThreadItemPayload)>,
+        mut items: Vec<(String, ThreadItemPayload)>,
         turns: &[Turn],
         hidden_item_ids: &HashSet<(&str, &str)>,
         thread_id: ThreadId,
@@ -298,6 +312,9 @@ impl App {
             && self.chat_widget.thread_id() == Some(thread_id);
         let mut unfinished = HashSet::new();
         if cloud {
+            // A live cell can outlast its notification. Keep the row in the store,
+            // but don't prepend it again when paging across the recovery window.
+            items.retain(|(turn, item)| !self.chat_widget.has_rendered_cloud_text(turn, item.id()));
             for (turn_id, item) in items.iter().rev().filter(|(turn, item)| {
                 matches!(item, ThreadItemPayload::AgentMessage { .. })
                     && !hidden_item_ids.contains(&(turn.as_str(), item.id()))
@@ -369,7 +386,8 @@ impl App {
             {
                 cells[start..].sort_by_key(|cell| generated_image(cell.as_ref()).is_some());
             }
-            if turn.status == TurnStatus::Interrupted && !self.side_threads.contains_key(&thread_id)
+            if turn.status == TurnStatus::Interrupted
+                && !self.threads.side_threads.contains_key(&thread_id)
             {
                 cells.push(Arc::new(history_cell::InterruptionNotice(Some(
                     turn.id.clone(),
@@ -377,7 +395,7 @@ impl App {
             }
             if turn.status == TurnStatus::Completed
                 && let Some(completion) = if let Some(pane) =
-                    self.side_companions.get_mut(&thread_id)
+                    self.threads.side_companions.get_mut(&thread_id)
                     && self.chat_widget.thread_id() != Some(thread_id)
                 {
                     history_cell::FinalMessageSeparator::from_turn_once(
@@ -467,7 +485,7 @@ impl App {
         tui.frame_requester().schedule_frame();
     }
 
-    /// Preserve the legacy overlay and inline scrollback refill behavior.
+    /// Update the overlay per page and batch native scrollback replays.
     fn finish_inline_history_page(
         &mut self,
         tui: &mut tui::Tui,
@@ -484,18 +502,30 @@ impl App {
             });
             continue_to_start = previous_state == TranscriptHistoryState::LoadingBeginning
                 && self.scrollback_has_older_history;
+            // Finish a deferred refill if the overlay opened between pages.
+            if self.transcript_reflow.refill_deadline.take().is_some() {
+                self.schedule_immediate_resize_reflow(tui);
+            }
         } else {
             let wrap_width = self.chat_widget.history_wrap_width(width);
             let rendered_rows = self
                 .render_transcript_lines_for_reflow(wrap_width)
                 .lines
                 .len();
-            self.schedule_immediate_resize_reflow(tui);
             if self.scrollback_history_needs_top_up(rendered_rows)
                 && self.request_older_history_page(app_server, thread_id)
             {
+                // Bound the wait from the first buffered page, even if later requests stall.
+                if self.transcript_reflow.refill_deadline.is_none() {
+                    self.transcript_reflow.refill_deadline =
+                        Some(Instant::now() + SCROLLBACK_REFILL_MAX_WAIT);
+                    tui.frame_requester()
+                        .schedule_frame_in(SCROLLBACK_REFILL_MAX_WAIT);
+                }
                 return;
             }
+            self.transcript_reflow.refill_deadline = None;
+            self.schedule_immediate_resize_reflow(tui);
         }
         if continue_to_start
             && self.request_older_history_page(app_server, thread_id)
@@ -604,7 +634,7 @@ fn hidden_transcript_indices(
 }
 
 /// Preserve events received while the request was in flight and deduplicate overlapping pages.
-fn merge_older_turns(current_turns: &mut Vec<Turn>, mut older_turns: Vec<Turn>) {
+pub(super) fn merge_older_turns(current_turns: &mut Vec<Turn>, mut older_turns: Vec<Turn>) {
     older_turns.retain_mut(|turn| {
         let Some(current) = current_turns
             .iter_mut()

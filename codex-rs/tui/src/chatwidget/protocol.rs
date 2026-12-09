@@ -99,9 +99,28 @@ impl ChatWidget {
                 self.on_thread_goal_cleared(notification.thread_id.as_str());
             }
             ServerNotification::ThreadSettingsUpdated(notification) => {
-                self.on_thread_settings_updated(notification);
+                self.apply_thread_settings(notification, replay_kind);
+            }
+            ServerNotification::ThreadStatusChanged(notification) => {
+                // Idle has no turn ID. Only retire activity restored from history;
+                // a newer live turn must finish through its own completion event.
+                if notification.status == codex_app_server_protocol::ThreadStatus::Idle
+                    && self.turn_lifecycle.agent_turn_running
+                    && self.turn_lifecycle.running_from_history
+                {
+                    self.turn_lifecycle.elapsed_at_idle = self
+                        .turn_lifecycle
+                        .last_turn_id
+                        .clone()
+                        .zip(self.bottom_pane.status_elapsed());
+                    self.reset_review_mode();
+                    self.turn_lifecycle.finish();
+                    self.update_task_running_state();
+                    self.request_redraw();
+                }
             }
             ServerNotification::TurnStarted(notification) => {
+                self.awaiting_cloud_turn &= replay_kind.is_some();
                 self.turn_lifecycle.has_turn_history = true;
                 if self
                     .bottom_pane
@@ -138,6 +157,7 @@ impl ChatWidget {
                 }
             }
             ServerNotification::TurnCompleted(notification) => {
+                self.awaiting_cloud_turn &= replay_kind.is_some();
                 self.restore_realtime_transcripts_before_turn(&notification.turn.id);
                 self.handle_turn_completed_notification(notification, replay_kind);
             }
@@ -375,11 +395,6 @@ impl ChatWidget {
                     self.on_shutdown_complete();
                 }
             }
-            ServerNotification::ThreadRealtimeSdp(notification) => {
-                if !from_replay {
-                    self.on_realtime_conversation_sdp(notification.sdp);
-                }
-            }
             ServerNotification::ThreadRealtimeStarted(_) => {
                 if !from_replay {
                     self.on_realtime_conversation_started();
@@ -410,7 +425,6 @@ impl ChatWidget {
             | ServerNotification::GatewayOAuthChanged(_)
             | ServerNotification::AccountRateLimitsUpdated(_)
             | ServerNotification::ThreadStarted(_)
-            | ServerNotification::ThreadStatusChanged(_)
             | ServerNotification::ThreadReadStateChanged(_)
             | ServerNotification::ThreadSectionChanged(_)
             | ServerNotification::ThreadReverted(_)
@@ -425,6 +439,7 @@ impl ChatWidget {
             | ServerNotification::CommandExecOutputDelta(_)
             | ServerNotification::ProcessOutputDelta(_)
             | ServerNotification::ProcessExited(_)
+            | ServerNotification::ThreadSampleTextDelta(_)
             | ServerNotification::McpServerEventStream(_)
             | ServerNotification::FileChangePatchUpdated(_)
             | ServerNotification::McpToolCallProgress(_)
@@ -438,6 +453,7 @@ impl ChatWidget {
             | ServerNotification::ThreadSearchPartial(_)
             | ServerNotification::FuzzyFileSearchSessionUpdated(_)
             | ServerNotification::FuzzyFileSearchSessionCompleted(_)
+            | ServerNotification::ThreadRealtimeSdp(_)
             | ServerNotification::ThreadRealtimeItemAdded(_)
             | ServerNotification::ThreadRealtimeItemStarted(_)
             | ServerNotification::ThreadRealtimeItemTranscriptDelta(_)
