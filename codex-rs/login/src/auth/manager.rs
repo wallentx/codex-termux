@@ -212,6 +212,19 @@ impl Debug for ApiKeyAuth {
     }
 }
 
+/// Account metadata from the selected workload identity exchange.
+pub enum WorkloadIdentityAccount {
+    Chatgpt {
+        principal_id: String,
+        workspace_id: String,
+        email: Option<String>,
+    },
+    Api {
+        service_account_id: String,
+        project_id: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatgptAuth {
     state: ChatgptAuthState,
@@ -2299,6 +2312,11 @@ pub struct AuthRuntimeConfig {
     pub auth_route_config: AuthRouteConfig,
 }
 
+enum NetworkPolicyOwnership {
+    Primary,
+    Shared,
+}
+
 impl Debug for AuthManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthManager")
@@ -3250,6 +3268,19 @@ impl AuthManager {
         self.install_external_auth(external_auth).await
     }
 
+    async fn with_initial_external_auth(
+        mut self,
+        external_auth: Arc<dyn ExternalAuth>,
+    ) -> Result<Self, RefreshTokenError> {
+        // Hydrate startup credentials before this manager is shared. Initial WIF
+        // selection must not revoke policy composed for those credentials.
+        let owns_network_policy = self.owns_network_policy;
+        self.owns_network_policy = false;
+        self.install_external_auth(external_auth).await?;
+        self.owns_network_policy = owns_network_policy;
+        Ok(self)
+    }
+
     async fn install_external_auth(
         &self,
         external_auth: Arc<dyn ExternalAuth>,
@@ -3327,6 +3358,27 @@ impl AuthManager {
         self.workload_identity_selected
     }
 
+    /// Returns cached workload identity account details without refreshing credentials.
+    pub fn workload_identity_account(&self) -> Option<WorkloadIdentityAccount> {
+        if !self.is_workload_identity_selected() {
+            return None;
+        }
+
+        let auth = self.auth_cached()?;
+        if let Some(metadata) = auth.api_workload_identity() {
+            return Some(WorkloadIdentityAccount::Api {
+                service_account_id: metadata.user_id.clone(),
+                project_id: metadata.api_project_id.clone(),
+            });
+        }
+
+        Some(WorkloadIdentityAccount::Chatgpt {
+            principal_id: auth.get_chatgpt_user_id()?,
+            workspace_id: auth.get_account_id()?,
+            email: auth.get_account_email(),
+        })
+    }
+
     pub fn is_external_chatgpt_auth_active(&self) -> bool {
         self.auth_cached()
             .as_ref()
@@ -3386,6 +3438,21 @@ impl AuthManager {
             auth_config,
             enable_codex_api_key_env,
             /*allowed_auth_modes*/ None,
+            NetworkPolicyOwnership::Primary,
+        )
+        .await
+    }
+
+    /// Loads local credentials without taking ownership of application network policy.
+    /// The primary account owner must invalidate and republish policy on account changes.
+    pub async fn shared_for_auxiliary_client(
+        auth_config: AuthConfig,
+    ) -> Result<Arc<Self>, AuthManagerInitializationError> {
+        Self::shared_from_auth_config_with_modes(
+            auth_config,
+            /*enable_codex_api_key_env*/ false,
+            /*allowed_auth_modes*/ None,
+            NetworkPolicyOwnership::Shared,
         )
         .await
     }
@@ -3414,6 +3481,7 @@ impl AuthManager {
             auth_config,
             enable_codex_api_key_env,
             Some(allowed_auth_modes),
+            NetworkPolicyOwnership::Primary,
         )
         .await
     }
@@ -3422,19 +3490,21 @@ impl AuthManager {
         auth_config: AuthConfig,
         enable_codex_api_key_env: bool,
         allowed_auth_modes: Option<Vec<AuthMode>>,
+        network_policy_ownership: NetworkPolicyOwnership,
     ) -> Result<Arc<Self>, AuthManagerInitializationError> {
         let external_auth = WorkloadIdentityExternalAuth::from_process_config(&auth_config)?;
         let mut manager =
             Self::new_from_auth_config(auth_config, enable_codex_api_key_env, allowed_auth_modes)
                 .await;
+        manager.owns_network_policy =
+            matches!(network_policy_ownership, NetworkPolicyOwnership::Primary);
         manager.workload_identity_selected = external_auth.is_some();
-        let manager = Arc::new(manager);
         if let Some(external_auth) = external_auth {
-            manager
-                .install_external_auth(Arc::new(external_auth))
+            manager = manager
+                .with_initial_external_auth(Arc::new(external_auth))
                 .await?;
         }
-        Ok(manager)
+        Ok(Arc::new(manager))
     }
 
     pub fn unauthorized_recovery(self: &Arc<Self>) -> UnauthorizedRecovery {
@@ -3580,12 +3650,8 @@ impl AuthManager {
                             "Token data is not available.",
                         ))
                     })?;
-                    Box::pin(self.refresh_and_persist_chatgpt_token(
-                        chatgpt_auth,
-                        token_data,
-                        reason,
-                    ))
-                    .await
+                    self.refresh_and_persist_chatgpt_token(chatgpt_auth, token_data, reason)
+                        .await
                 }
                 Some(
                     CodexAuth::ApiKey(_)
@@ -3753,9 +3819,19 @@ impl AuthManager {
         .map_err(|error| external_auth.classify_error(std::io::Error::other(error)))
     }
 
+    // Erase the future's type so callers share the code that polls it.
+    fn refresh_and_persist_chatgpt_token<'a>(
+        &'a self,
+        auth: &'a ChatgptAuth,
+        tokens: TokenData,
+        reason: RefreshReason,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RefreshTokenError>> + Send + 'a>> {
+        Box::pin(self.refresh_and_persist_chatgpt_token_impl(auth, tokens, reason))
+    }
+
     // Refreshes ChatGPT OAuth tokens, persists the updated auth state, and
     // reloads the in-memory cache so callers immediately observe new tokens.
-    async fn refresh_and_persist_chatgpt_token(
+    async fn refresh_and_persist_chatgpt_token_impl(
         &self,
         auth: &ChatgptAuth,
         tokens: TokenData,

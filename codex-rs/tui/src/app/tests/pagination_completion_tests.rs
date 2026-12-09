@@ -148,7 +148,8 @@ async fn older_page_updates_the_parked_parent_without_moving_focus() -> Result<(
     app.transcript_cells = vec![plain_line_cell("Newest answer")];
     app.transcript_view.history = TranscriptHistoryState::Partial;
     let child = ThreadId::new();
-    app.side_threads
+    app.threads
+        .side_threads
         .insert(child, SideThreadState::new(thread_id));
     let (stream, display) = app.chat_widget.take_side_display(/*width*/ 100);
     boxed_future!(app.handle_event(
@@ -184,7 +185,7 @@ async fn older_page_updates_the_parked_parent_without_moving_focus() -> Result<(
     boxed_future!(app.handle_event(&mut tui, &mut app_server, page)).await?;
 
     assert_eq!(app.chat_widget.thread_id(), Some(child));
-    let pane = &app.side_companions[&thread_id];
+    let pane = &app.threads.side_companions[&thread_id];
     let text = pane
         .cells
         .iter()
@@ -648,6 +649,7 @@ async fn closing_the_first_preview_populates_the_files_chooser() -> Result<()> {
 
     let original_path = codex_app_server_client::AppServerPath::from_app_server("notes.md");
     let path = server
+        .file_system()
         .resolve_thread_file(thread_id, &original_path)
         .await?;
     Box::pin(app.open_resolved_document(

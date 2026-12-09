@@ -1,3 +1,7 @@
+mod continuation_cyber_access_program;
+
+pub use continuation_cyber_access_program::ContinuationCyberAccessProgram;
+
 use super::step_settings::ResolvedStepSettings;
 use super::token_budget::has_explicit_settings;
 use super::token_budget::resolve_token_budget;
@@ -19,6 +23,7 @@ use arc_swap::ArcSwap;
 use codex_core_plugins::PluginCommandAttribution;
 use codex_core_plugins::ResolvedPluginMetricsOperation;
 use codex_core_plugins::TrustedPluginRoots;
+use codex_exec_server::Environment;
 use codex_exec_server::ExecutorFileSystem;
 use codex_extension_api::SelectedPluginSnapshot;
 use codex_file_system::EnvironmentAccess;
@@ -44,7 +49,10 @@ use codex_sandboxing::policy_transforms::effective_permission_profile;
 use codex_sandboxing::policy_transforms::merge_permission_profiles;
 use codex_skills_extension::HostSkillsSnapshot;
 use codex_skills_extension::SkillLoadOutcome;
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
+use codex_utils_path_uri::Platform;
 use codex_utils_plugins::PluginIdentity;
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -240,6 +248,24 @@ impl TurnEnvironment {
         self.config().permission_profile.permission_profile()
     }
 
+    pub(crate) fn executor_path_convention(&self) -> Option<PathConvention> {
+        if let Some(os) = self.executor_platform_os.as_deref() {
+            return Platform::from_platform_os(Some(os)).path_convention();
+        }
+        // Legacy executors report their shell path. A leading // can also be POSIX.
+        let shell = LegacyAppPathString::from_path(&self.shell.as_ref()?.shell_path);
+        if shell.as_str().starts_with('/') {
+            return Some(PathConvention::Posix);
+        }
+        shell.infer_absolute_path_convention()
+    }
+
+    pub(crate) fn has_denied_reads(&self) -> bool {
+        self.permission_profile()
+            .file_system_sandbox_policy()
+            .has_denied_read_restrictions_for_convention(self.executor_path_convention())
+    }
+
     /// Borrows this snapshot's filesystem using its permissions and any additional grants.
     pub(crate) fn fs_accessor(
         &self,
@@ -335,17 +361,24 @@ impl std::fmt::Debug for TurnEnvironment {
 /// Request options for one turn, separate from persistent thread settings.
 #[derive(Default)]
 pub(crate) struct NewTurnContextOptions {
+    pub(crate) client_turn_id: Option<String>,
     pub(crate) direct_only_tool_namespaces: Option<Vec<String>>,
     pub(crate) final_output_json_schema: Option<Value>,
     pub(crate) prompt_cache_ttl: Option<crate::PromptCacheTtl>,
     pub(crate) cyber_access_program: Option<CyberAccessProgram>,
     pub(crate) helper_admission: Option<crate::agent::helper_daybreak::turn::HelperTurnAdmission>,
+    pub(crate) goal_daybreak: Option<crate::GoalDaybreakSnapshot>,
 }
+
+/// Unrecorded input shared with cleanup, even after the active task is detached.
+#[derive(Clone)]
+struct PendingInitialInput(Vec<TurnInput>);
 
 /// The context needed for a single turn of the thread.
 #[derive(Debug)]
 pub struct TurnContext {
     pub(crate) sub_id: String,
+    client_turn_id: Option<String>,
     pub(crate) trace_id: Option<String>,
     /// Call state at turn creation; model requests use the `StepContext` snapshot.
     pub(crate) realtime_active: bool,
@@ -389,7 +422,7 @@ pub struct TurnContext {
     pub(crate) app_server_client_name: Option<String>,
     pub(crate) developer_instructions: Option<String>,
     pub(crate) multi_agent_version: MultiAgentVersion,
-    pub(crate) network: Option<NetworkProxy>,
+    pub(super) network: Option<NetworkProxy>,
     // TODO(anp): Reconcile this parallel turn snapshot with TurnEnvironment::sandbox_context
     // so owner-provided environment settings govern the remaining sandbox decisions.
     pub(crate) windows_sandbox_level: WindowsSandboxLevel,
@@ -427,6 +460,17 @@ enum TurnContextBuildMode {
 }
 
 impl TurnContext {
+    pub(crate) fn park_initial_input(&self, input: Vec<TurnInput>) {
+        let previous = self.extension_data.insert(PendingInitialInput(input));
+        debug_assert!(previous.is_none());
+    }
+
+    pub(crate) fn take_initial_input(&self) -> Option<Vec<TurnInput>> {
+        self.extension_data
+            .remove::<PendingInitialInput>()
+            .map(|input| Arc::unwrap_or_clone(input).0)
+    }
+
     /// Returns the resolved causal root for this admitted turn.
     pub(crate) fn root_turn_id(&self) -> String {
         self.turn_metadata_state
@@ -452,6 +496,7 @@ impl TurnContext {
 
         Self {
             sub_id,
+            client_turn_id: None,
             trace_id: current_span_trace_id(),
             realtime_active: self.realtime_active,
             code_mode_available: self.code_mode_available,
@@ -592,6 +637,7 @@ impl TurnContext {
     pub(crate) fn attribution(&self) -> codex_history::TurnAttribution {
         codex_history::TurnAttribution {
             turn_id: self.sub_id.clone(),
+            client_turn_id: self.client_turn_id.clone(),
             turn_trigger: self.turn_metadata_state.current_turn_trigger(),
             parent_turn_id: self.turn_metadata_state.parent_turn_id(),
             initiating_agent_path: self.turn_metadata_state.initiating_agent_path().cloned(),
@@ -726,8 +772,27 @@ impl TurnContext {
     ) -> Option<PluginCommandAttribution> {
         self.extension_data
             .get::<TrustedPluginRoots>()?
-            .resolve_executor_attribution(command, cwd, file_system)
+            .resolve_executor_attribution(command, cwd, file_system, /*sandbox*/ None)
             .await
+    }
+
+    pub(crate) async fn plugin_attribution_for_remote_approval(
+        &self,
+        command: &[String],
+        cwd: &PathUri,
+        environment: &TurnEnvironment,
+    ) -> Option<PluginCommandAttribution> {
+        let roots = self.extension_data.get::<TrustedPluginRoots>()?;
+        let fs = environment.environment().get_filesystem_without_reconnect();
+        let grants = self.granted_permissions(&environment.selection.environment_id);
+        let sandbox = environment.sandbox_context(grants);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            roots.resolve_executor_attribution(command, cwd, fs.as_ref(), Some(&sandbox)),
+        )
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Legacy: returns the frozen initial-turn approval policy.
@@ -776,7 +841,7 @@ impl TurnContext {
         }
     }
 
-    /// Returns the selected environment's permissions, or the thread's permissions when none is ready.
+    /// Returns the thread's permissions unless its sole selected environment is ready.
     pub(crate) fn permission_profile(&self) -> PermissionProfile {
         self.initial_environments
             .permission_profile_or_else(|| self.config.permissions.effective_permission_profile())
@@ -793,9 +858,16 @@ impl TurnContext {
                 .permission_profile()
                 .clone()
                 .materialize_project_roots_with_path_uris(
-                    environments.primary_workspace_root_uris(),
+                    environments.default_workspace_root_uris(),
                 )
         })
+    }
+
+    /// A turn captures the controller proxy, but execution eligibility belongs to the target.
+    pub(crate) fn network_for(&self, profile: &PermissionProfile) -> Option<&NetworkProxy> {
+        self.network
+            .as_ref()
+            .filter(|_| Session::managed_network_proxy_active_for_permission_profile(profile))
     }
 
     pub(crate) fn network_sandbox_policy(&self) -> NetworkSandboxPolicy {
@@ -888,6 +960,7 @@ impl TurnContext {
 
         Self {
             sub_id: self.sub_id.clone(),
+            client_turn_id: self.client_turn_id.clone(),
             trace_id: self.trace_id.clone(),
             realtime_active: self.realtime_active,
             code_mode_available: self.code_mode_available,
@@ -956,10 +1029,13 @@ impl TurnContext {
             approval_policy: self.approval_policy(),
             approvals_reviewer: Some(self.config.approvals_reviewer),
             permission_profile: self.permission_profile(),
-            active_permission_profile: self.initial_environments.primary().map_or_else(
-                || self.config.permissions.active_permission_profile(),
-                TurnEnvironment::active_permission_profile,
-            ),
+            active_permission_profile: self
+                .initial_environments
+                .resolve_env(/*target*/ None)
+                .map_or_else(
+                    |_| self.config.permissions.active_permission_profile(),
+                    TurnEnvironment::active_permission_profile,
+                ),
             model: self.model_info().slug.clone(),
             comp_hash: self.model_info().comp_hash.clone(),
             collaboration_mode,
@@ -993,7 +1069,6 @@ fn local_time_context() -> (String, String) {
 impl Session {
     /// Don't expand the number of mutated arguments on config. We are in the process of getting rid of it.
     pub(crate) fn build_per_turn_config(
-        &self,
         session_configuration: &SessionConfiguration,
         local_environment: Option<&TurnEnvironmentSelection>,
     ) -> Config {
@@ -1032,17 +1107,25 @@ impl Session {
         per_turn_config.approvals_reviewer = session_configuration.step_settings.approvals_reviewer;
         session_configuration
             .apply_permission_profile_to_permissions(&mut per_turn_config.permissions);
-        let permission_profile = session_configuration.permission_profile();
+        Self::apply_effective_web_search_mode(session_configuration, &mut per_turn_config);
+        per_turn_config.features = config.features.clone();
+        per_turn_config
+    }
+
+    pub(super) fn apply_effective_web_search_mode(
+        session_configuration: &SessionConfiguration,
+        config: &mut Config,
+    ) {
         let resolved_web_search_mode = resolve_web_search_mode_for_turn(
-            &per_turn_config.web_search_mode,
-            &permission_profile,
+            &config.web_search_mode,
+            config.web_search_mode_was_explicit,
+            session_configuration
+                .permission_profile_state
+                .permission_profile(),
             session_configuration.provider.capabilities(),
         );
-        if let Err(err) = per_turn_config
-            .web_search_mode
-            .set(resolved_web_search_mode)
-        {
-            let fallback_value = per_turn_config.web_search_mode.value();
+        if let Err(err) = config.web_search_mode.set(resolved_web_search_mode) {
+            let fallback_value = config.web_search_mode.value();
             tracing::warn!(
                 error = %err,
                 ?resolved_web_search_mode,
@@ -1050,15 +1133,12 @@ impl Session {
                 "resolved web_search_mode is disallowed by requirements; keeping constrained value"
             );
         }
-        per_turn_config.features = config.features.clone();
-        per_turn_config
     }
 
     pub(crate) fn build_effective_session_config(
-        &self,
         session_configuration: &SessionConfiguration,
     ) -> Config {
-        let mut config = self.build_per_turn_config(
+        let mut config = Self::build_per_turn_config(
             session_configuration,
             session_configuration
                 .environments
@@ -1127,10 +1207,11 @@ impl Session {
             per_turn_config.permissions.approval_policy.value(),
             per_turn_config.approvals_reviewer,
         );
+        // TODO(anp): Record the Windows sandbox selection for each environment in turn metadata.
         let windows_sandbox_selection = environments
-            .primary()
+            .resolve_env(/*target*/ None)
             .map(TurnEnvironment::windows_sandbox_selection_for_turn_metadata)
-            .unwrap_or_else(|| {
+            .unwrap_or_else(|_| {
                 configured_windows_sandbox_selection(
                     session_configuration.windows_sandbox_type,
                     session_configuration.windows_sandbox_level,
@@ -1149,7 +1230,8 @@ impl Session {
             cwd.clone(),
             &permission_profile,
             windows_sandbox_selection,
-            network.is_some(),
+            network.is_some()
+                && Self::managed_network_proxy_active_for_permission_profile(&permission_profile),
             auto_review_enabled,
             model_info,
         ));
@@ -1163,6 +1245,7 @@ impl Session {
         extension_data.insert(skills_snapshot);
         TurnContext {
             sub_id,
+            client_turn_id: None,
             trace_id: current_span_trace_id(),
             realtime_active: false,
             code_mode_available: true,
@@ -1238,10 +1321,8 @@ impl Session {
         let refresh_client = {
             let state = self.state.lock().await;
             let configuration = &state.session_configuration;
-            (!crate::guardian::is_basic_session_source(&configuration.session_source)).then(|| {
-                self.build_effective_session_config(configuration)
-                    .http_client_factory()
-            })
+            (!crate::guardian::is_basic_session_source(&configuration.session_source))
+                .then(|| Self::build_effective_session_config(configuration).http_client_factory())
         };
         // An auth refresh may change allowed settings; finish it before capturing this turn.
         if let Some(http_client_factory) = refresh_client {
@@ -1262,7 +1343,6 @@ impl Session {
                         misalignment: None,
                         message: message.clone(),
                         codex_error_info: Some(CodexErrorInfo::BadRequest),
-                        rejected_audio_file_ids: Vec::new(),
                     }),
                 })
                 .await;
@@ -1332,9 +1412,11 @@ impl Session {
         build_mode: TurnContextBuildMode,
         git_enrichment_policy: GitEnrichmentPolicy,
     ) -> Arc<TurnContext> {
-        let primary_turn_environment = turn_environments.primary();
-        let mut per_turn_config =
-            self.build_per_turn_config(&session_configuration, turn_environments.local_selection());
+        let default_turn_environment = turn_environments.resolve_env(/*target*/ None).ok();
+        let mut per_turn_config = Self::build_per_turn_config(
+            &session_configuration,
+            turn_environments.local_selection(),
+        );
         let overridden_direct_only_tool_namespaces =
             options.direct_only_tool_namespaces.map(|namespaces| {
                 std::mem::replace(
@@ -1342,19 +1424,16 @@ impl Session {
                     namespaces,
                 )
             });
-        // Legacy turn consumers still refer to the primary executor's repository.
-        let cwd = primary_turn_environment
+        // Legacy turn consumers still refer to the default executor's repository.
+        let cwd = default_turn_environment
             .and_then(|environment| environment.cwd().to_abs_path().ok())
             .unwrap_or_else(|| session_configuration.cwd().clone());
+        // TODO(anp): Collect Git metadata for each selected repository.
         let git_enrichment_cwd = if git_enrichment_policy == GitEnrichmentPolicy::Fresh {
             turn_environments.single_local_environment_cwd()
         } else {
             None
         };
-        let network_permission_profile = primary_turn_environment
-            .map(TurnEnvironment::permission_profile)
-            .cloned()
-            .unwrap_or_else(|| session_configuration.permission_profile());
         let model_info = session_configuration
             .step_settings
             .resolve_model_info(
@@ -1457,13 +1536,7 @@ impl Session {
             self.services
                 .network_proxy
                 .load_full()
-                .as_ref()
-                .and_then(|started_proxy| {
-                    Self::managed_network_proxy_active_for_permission_profile(
-                        &network_permission_profile,
-                    )
-                    .then(|| started_proxy.proxy())
-                }),
+                .map(|started_proxy| started_proxy.proxy()),
             turn_environments,
             cwd,
             sub_id,
@@ -1492,12 +1565,19 @@ impl Session {
         );
         turn_context.realtime_active = self.conversation.running_state().await.is_some();
 
+        turn_context.client_turn_id = options.client_turn_id;
         turn_context.final_output_json_schema = options.final_output_json_schema;
         turn_context.prompt_cache_ttl = options.prompt_cache_ttl;
         turn_context.cyber_access_program =
             cyber_access_program::for_provider(&turn_context.config, options.cyber_access_program);
+        if let Some(program) = ContinuationCyberAccessProgram::capture(self, &turn_context) {
+            turn_context.extension_data.insert(program);
+        }
         if let Some(admission) = options.helper_admission {
             admission.capture_intent(self, &mut turn_context).await;
+        }
+        if let Some(snapshot) = options.goal_daybreak {
+            snapshot.apply(self, &mut turn_context);
         }
         // Tool observers retain this turn's selection even after a later turn starts.
         if let Some(program) = turn_context.cyber_access_program {

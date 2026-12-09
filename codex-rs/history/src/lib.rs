@@ -39,6 +39,7 @@ use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
+use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TokenUsageRecord;
 use codex_protocol::protocol::TurnContextItem;
@@ -64,6 +65,13 @@ use serde::de::Error as _;
 pub struct ResponseItemEnvelope {
     pub item: ResponseItem,
     pub metadata: Option<CodexHarnessMetadata>,
+}
+
+/// A direct MCP handoff proposal; only a host-selected registration has a recipient.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+pub struct GuardianMcpHandoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<codex_protocol::AgentPath>,
 }
 
 /// Metadata owned by the Codex harness and persisted with a response item.
@@ -101,6 +109,10 @@ pub struct CodexHarnessMetadata {
     /// Completed sync reviews delivered by this complete Guardian message. Host-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guardian_review_ids: Vec<codex_protocol::ResponseItemId>,
+
+    /// Direct MCP handoff classification, persisted with the call and never model-visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian_mcp_handoff: Option<GuardianMcpHandoff>,
 
     /// This complete message delivered the meaning of retained source-order labels.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -438,12 +450,36 @@ pub enum RolloutItem {
     WorldState(WorldStateItem),
     SecurityRiskScore(SecurityRiskScore),
     RetainedContext(RetainedContextEvent),
-    EventMsg(EventMsg),
+    /// A protocol event and optional metadata owned by rollout storage.
+    EventMsg {
+        event: EventMsg,
+        metadata: Option<RolloutEventMetadata>,
+    },
     /// Sparse, model-invisible facts used to reconstruct realtime presentation.
     RealtimeItem(RealtimeItem),
 }
 
 impl RolloutItem {
+    /// Constructs a rollout event without host metadata.
+    #[allow(
+        non_snake_case,
+        reason = "preserve the existing event constructor syntax"
+    )]
+    pub fn EventMsg(event: EventMsg) -> Self {
+        Self::EventMsg {
+            event,
+            metadata: None,
+        }
+    }
+
+    /// Returns the protocol event carried by this rollout item.
+    pub fn event_msg(&self) -> Option<&EventMsg> {
+        match self {
+            Self::EventMsg { event, .. } => Some(event),
+            _ => None,
+        }
+    }
+
     /// Returns the handoff ID only when the rollout item is a valid acceptance receipt.
     pub fn realtime_handoff_id(&self) -> Option<&str> {
         match self {
@@ -491,6 +527,13 @@ impl RolloutItem {
             _ => None,
         }
     }
+}
+
+/// Host-only data saved with a rollout event to support recovery.
+#[derive(Debug, Clone)]
+pub struct RolloutEventMetadata {
+    /// Exact audio file identities rejected by the provider for the failed turn.
+    pub rejected_audio_file_ids: Vec<String>,
 }
 
 impl Serialize for RolloutItem {
@@ -781,6 +824,19 @@ impl InitialHistory {
         }
     }
 
+    pub fn resumed_thread_settings(&self) -> Option<&ThreadSettingsSnapshot> {
+        let Self::Resumed(resumed) = self else {
+            return None;
+        };
+        resumed.history.iter().rev().find_map(|item| match item {
+            RolloutItem::EventMsg {
+                event: EventMsg::ThreadSettingsApplied(event),
+                ..
+            } if event.thread_id == Some(resumed.conversation_id) => Some(&event.thread_settings),
+            _ => None,
+        })
+    }
+
     fn get_resumed_session_meta(&self) -> Option<&SessionMeta> {
         match self {
             Self::New | Self::Cleared | Self::Forked(_) => None,
@@ -832,7 +888,10 @@ pub fn latest_dynamic_tools(items: &[RolloutItem]) -> Option<&[DynamicToolSpec]>
 /// selection; a missing field must not resurrect a selection from an older turn.
 pub fn latest_disabled_plugin_ids(items: &[RolloutItem], thread_id: ThreadId) -> Option<&[String]> {
     if let Some(ids) = items.iter().rev().find_map(|item| {
-        if let RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) = item
+        if let RolloutItem::EventMsg {
+            event: EventMsg::ThreadSettingsApplied(event),
+            ..
+        } = item
             && event.thread_id == Some(thread_id)
         {
             Some(event.thread_settings.disabled_plugin_ids.as_slice())

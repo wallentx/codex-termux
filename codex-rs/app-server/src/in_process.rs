@@ -121,6 +121,7 @@ fn server_notification_requires_delivery(notification: &ServerNotification) -> b
         notification,
         ServerNotification::ProcessOutputDelta(_)
             | ServerNotification::ProcessExited(_)
+            | ServerNotification::ThreadSampleTextDelta(_)
             | ServerNotification::TurnCompleted(_)
             | ServerNotification::ThreadQueueChanged(_)
             | ServerNotification::ThreadSettingsUpdated(_)
@@ -529,6 +530,26 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
     .await?;
     let channel_capacity = args.channel_capacity.max(1);
     let installation_id = resolve_installation_id(&args.config.codex_home).await?;
+    let runtime_auth_slot = args
+        .config
+        .features
+        .enabled(codex_features::Feature::RuntimeAgentInstances)
+        .then(codex_runtime_agent_instance::RuntimeAuthSlot::default);
+    let statsig = args
+        .config
+        .start_statsig(
+            match &args.session_source {
+                SessionSource::Cli => codex_core::statsig::StatsigSurface::Cli,
+                SessionSource::Exec => codex_core::statsig::StatsigSurface::Exec,
+                _ => codex_core::statsig::StatsigSurface::AppServer,
+            },
+            codex_core::statsig::HostIdentity::ServingAccount {
+                auth: Arc::clone(&auth_manager),
+                runtime_auth_slot: runtime_auth_slot.clone(),
+                default_analytics_enabled: true,
+            },
+        )
+        .await;
     let (client_tx, mut client_rx) = mpsc::channel::<InProcessClientMessage>(channel_capacity);
     let (event_tx, event_rx) = mpsc::channel::<InProcessServerEvent>(channel_capacity);
     let thread_permissions_reader = ThreadPermissionsReader::default();
@@ -536,11 +557,6 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
 
     let runtime_handle = tokio::spawn(async move {
         let (outgoing_tx, outgoing_rx) = mpsc::channel::<OutgoingEnvelope>(channel_capacity);
-        let runtime_auth_slot = args
-            .config
-            .features
-            .enabled(codex_features::Feature::RuntimeAgentInstances)
-            .then(codex_runtime_agent_instance::RuntimeAuthSlot::default);
         let analytics_events_client = analytics_events_client_from_config(
             Arc::clone(&auth_manager),
             args.config.as_ref(),
@@ -931,6 +947,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
         }
 
         analytics_events_flush_client.flush().await;
+        codex_core::statsig::StatsigRuntime::finish(statsig).await;
 
         if let Some(done_tx) = shutdown_ack {
             let _ = done_tx.send(());

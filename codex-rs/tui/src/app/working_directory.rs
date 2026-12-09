@@ -159,7 +159,11 @@ impl App {
         let Some(thread_id) = self.chat_widget.thread_id() else {
             return;
         };
-        if self.pending_server_profiles.contains_key(&thread_id) {
+        if self
+            .threads
+            .pending_server_profiles
+            .contains_key(&thread_id)
+        {
             return self.working_directory_error(
                 "Wait for permissions to update before changing directories.",
             );
@@ -178,7 +182,8 @@ impl App {
             );
         }
         let selected_profile = self
-            .agents_overview
+            .threads
+            .overview
             .requested_permission_profiles
             .get(&thread_id)
             .cloned();
@@ -194,19 +199,23 @@ impl App {
         if cells.iter().any(|cell| cell.as_any().is::<LoadingCell>()) {
             return self.working_directory_error("MCP inventory is still loading.");
         }
-        let agents = self.agent_navigation.ordered_threads();
+        let agents = self.threads.agent_navigation.ordered_threads();
         let closed_agents: HashSet<_> = agents
             .iter()
             .filter_map(|(id, agent)| agent.is_closed.then_some(*id))
             .collect();
-        let active = self.thread_event_channels.iter().any(|(id, channel)| {
-            *id != thread_id
-                && !closed_agents.contains(id)
-                && !channel
-                    .store
-                    .try_lock()
-                    .is_ok_and(|store| store.active_turn_id().is_none())
-        });
+        let active = self
+            .threads
+            .thread_event_channels
+            .iter()
+            .any(|(id, channel)| {
+                *id != thread_id
+                    && !closed_agents.contains(id)
+                    && !channel
+                        .store
+                        .try_lock()
+                        .is_ok_and(|store| store.active_turn_id().is_none())
+            });
         if active || agents.iter().any(|(t, a)| *t != thread_id && a.is_running) {
             return self.working_directory_error("Cannot change: another agent is running.");
         }
@@ -220,7 +229,7 @@ impl App {
         );
         let rollout = self.chat_widget.rollout_path();
         let mut has_rollout = rollout.as_deref().is_some_and(rollout_path_is_resumable);
-        let channels = &self.thread_event_channels;
+        let channels = &self.threads.thread_event_channels;
         if !has_rollout
             && !is_new_worktree
             && (!self.chat_widget.token_usage().is_zero()
@@ -259,7 +268,7 @@ impl App {
                 }
             },
         };
-        if config.active_project.trust_level.is_none() {
+        let refreshed = if config.active_project.trust_level.is_none() {
             if let Some(message) = check_background_terminals(
                 app_server,
                 &self.app_server_target,
@@ -270,7 +279,7 @@ impl App {
             {
                 return self.working_directory_error(message);
             }
-            if self
+            match self
                 .confirm_directory_trust(
                     tui,
                     app_server,
@@ -283,11 +292,13 @@ impl App {
                     /*startup_draft*/ None,
                 )
                 .await
-                .is_err()
             {
-                return;
+                Ok(settings) => settings,
+                Err(_) => return,
             }
-        }
+        } else {
+            None
+        };
         if let Some((_, checkout, crate::app_event::ManagedWorktreeMode::Fork, _)) =
             managed_worktree.as_ref()
             && with_terminal_visualization_instructions(
@@ -321,6 +332,11 @@ impl App {
             .await
             {
                 Ok(Some(defaults)) => {
+                    super::new_session::overlay_reasoning_summary(
+                        &mut config,
+                        &defaults.config,
+                        &self.cli_kv_overrides,
+                    );
                     crate::projectless::apply_defaults(
                         &mut config,
                         &self.harness_overrides,
@@ -390,7 +406,13 @@ impl App {
         {
             return;
         }
-        let local_settings = self.local_settings.reloaded(&config);
+        let local_settings = match refreshed {
+            Some(settings) => settings,
+            None => match self.local_settings.reloaded(&config.config_layer_stack) {
+                Ok(settings) => settings,
+                Err(error) => return self.chat_widget.add_error_message(error.to_string()),
+            },
+        };
         let keymap = match RuntimeKeymap::for_session(
             &local_settings.tui.keymap,
             local_settings.workspace_enabled(&config),
@@ -418,7 +440,8 @@ impl App {
             return self.working_directory_error("Cannot check agent status.");
         }
         ids.extend(
-            self.agent_navigation
+            self.threads
+                .agent_navigation
                 .ordered_threads()
                 .iter()
                 .filter_map(|(id, agent)| (!agent.is_closed).then_some(*id)),
@@ -466,13 +489,11 @@ impl App {
                 .await
         } else {
             app_server
-                .start_thread_with_session_start_source(
+                .start_thread_in_directory(
                     &local_settings,
                     &config,
-                    /*session_start_source*/ None,
-                    /*remote_cwd_override*/ None,
                     selected_profile.as_ref(),
-                    /*host_project_cwd*/ None,
+                    &self.harness_overrides.additional_writable_roots,
                 )
                 .await
         };

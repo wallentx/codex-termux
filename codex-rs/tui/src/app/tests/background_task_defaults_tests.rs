@@ -24,9 +24,10 @@ async fn confirm_permission_selection(
             ServerNotification::ThreadSettingsUpdated(settings),
         )
         .await?;
-        if !app.pending_server_profiles.contains_key(&thread_id)
+        if !app.threads.pending_server_profiles.contains_key(&thread_id)
             && !app
-                .agents_overview
+                .threads
+                .overview
                 .requested_permission_profiles
                 .contains_key(&thread_id)
         {
@@ -246,7 +247,7 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
         std::fs::write(
             server_home.path().join("config.toml"),
             format!(
-                "{}model_reasoning_effort = \"high\"\nservice_tier = \"fast\"\n{}",
+                "{}model_reasoning_effort = \"high\"\nservice_tier = \"fast\"\napprovals_reviewer = 'user'\n{}",
                 if mode == "remote-null-fast" {
                     ""
                 } else {
@@ -354,7 +355,10 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
                 .expect("server catalog model")
                 .model
                 .clone();
-            app.model_catalog = Arc::new(ModelCatalog::new(bootstrap.available_models));
+            app.model_catalog = Arc::new(ModelCatalog::new(
+                bootstrap.available_models,
+                bootstrap.catalog_provider,
+            ));
             default_model
         } else {
             expected_model.to_string()
@@ -387,6 +391,11 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
         assert_eq!(reads.last().expect("defaults read")["cwd"], cwd);
         let starts = recorded_params(&requests, "thread/start");
         assert_eq!(starts.len(), 1, "{mode} {expected_cwd}");
+        assert!(starts[0]["approvalsReviewer"].is_null());
+        assert_eq!(
+            app.chat_widget.config_ref().approvals_reviewer,
+            ApprovalsReviewer::User
+        );
         assert_eq!(
             (
                 &starts[0]["cwd"],
@@ -401,13 +410,13 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
                 } else {
                     serde_json::json!(cwd)
                 },
-                &serde_json::json!(expected_model),
+                &serde_json::json!((mode == "local-cli-model").then_some(&expected_model)),
                 &if mode == "local-cli-provider" || (mode == "local" && explicit_cwd) {
                     serde_json::json!("openai")
                 } else {
                     serde_json::Value::Null
                 },
-                &serde_json::json!("high"),
+                &serde_json::Value::Null,
                 &serde_json::json!(if explicit_cwd { "flex" } else { "priority" }),
             ),
             "{mode} {expected_cwd}"
@@ -519,8 +528,8 @@ async fn command_center_new_preserves_explicit_choices_and_managed_defaults() ->
                 &starts[0]["config"]["model_reasoning_effort"]
             ),
             (
-                &serde_json::json!(expected_model),
-                &serde_json::json!(expected_effort)
+                &serde_json::json!((expected_model != "server-model").then_some(expected_model)),
+                &serde_json::json!((expected_effort != "high").then_some(expected_effort))
             ),
             "{choice}"
         );
@@ -584,7 +593,7 @@ async fn command_center_new_read_failure_keeps_overview_and_does_not_start() -> 
         );
         assert_eq!(recorded_params(&requests, "turn/start").len(), 0);
         assert_eq!(app.local_settings.tui.status_line_use_colors, source_colors);
-        assert!(app.agents_overview.dispatched_requests.is_empty());
+        assert!(app.threads.overview.dispatched_requests.is_empty());
         assert!(
             app.chat_widget
                 .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
@@ -646,7 +655,7 @@ async fn command_center_new_preserves_permissions_across_sessions() -> Result<()
         /*blocked_thread_list*/ None,
         /*failed_thread_name*/ None,
         crate::app_server_session::ThreadParamsMode::Embedded,
-        LoaderOverrides::default(),
+        LoaderOverrides::without_managed_config_for_tests(),
     )
     .await?;
     assert!(
@@ -663,6 +672,10 @@ async fn command_center_new_preserves_permissions_across_sessions() -> Result<()
     for _ in 0..2 {
         app.new_agents_overview_session(&mut tui, &mut server, /*cwd*/ None)
             .await?;
+        assert_eq!(
+            app.chat_widget.config_ref().approvals_reviewer,
+            ApprovalsReviewer::User
+        );
         assert_eq!(
             (
                 app.chat_widget
@@ -686,7 +699,13 @@ async fn command_center_new_preserves_permissions_across_sessions() -> Result<()
             ),
         );
     }
-    assert_eq!(recorded_params(&requests, "thread/start").len(), 2);
+    let starts = recorded_params(&requests, "thread/start");
+    assert_eq!(starts.len(), 2);
+    assert!(
+        starts
+            .iter()
+            .all(|start| start["approvalsReviewer"] == "user")
+    );
     server.shutdown().await?;
     proxy.await??;
     Ok(())
@@ -737,14 +756,7 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
         display_label: "server-only".into(),
     };
     let started = server
-        .start_thread_with_session_start_source(
-            &app.local_settings,
-            &app.config,
-            /*session_start_source*/ None,
-            /*remote_cwd_override*/ None,
-            Some(&selection),
-            /*host_project_cwd*/ None,
-        )
+        .start_thread_in_directory(&app.local_settings, &app.config, Some(&selection), &[])
         .await?;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
@@ -765,7 +777,7 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
     let thread_id = app.chat_widget.thread_id().expect("new session");
     let other = server.start_thread(&app.config).await?.session.thread_id;
     // Exercise the persisted-history attachment path rather than blank-task reuse.
-    app.agents_overview.blank_sessions.remove(&thread_id);
+    app.threads.overview.blank_sessions.remove(&thread_id);
     for id in [thread_id, other] {
         server.thread_inject_items(id, vec![serde_json::from_value(serde_json::json!({
             "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "saved history"}]
@@ -865,7 +877,8 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
             )
         );
         if attempt == 1 {
-            app.agents_overview
+            app.threads
+                .overview
                 .selected_permission_profiles
                 .remove(&app.chat_widget.thread_id().unwrap());
             app.select_permission_profile(&mut server, selection.clone())
@@ -957,7 +970,7 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
         server.thread_inject_items(id, vec![serde_json::from_value(serde_json::json!({
             "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "saved history"}]
         }))?]).await?;
-        app.agents_overview.blank_sessions.remove(&id);
+        app.threads.overview.blank_sessions.remove(&id);
     }
     for profile_id in [":read-only", ":workspace"] {
         app.select_agents_overview_thread(&mut tui, &mut server, first)

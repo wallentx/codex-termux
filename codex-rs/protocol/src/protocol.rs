@@ -31,6 +31,7 @@ use crate::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use crate::config_types::WindowsSandboxLevel;
 use crate::dynamic_tools::DynamicToolCallOutputContentItem;
 use crate::dynamic_tools::DynamicToolCallRequest;
+use crate::dynamic_tools::DynamicToolCallResult;
 use crate::dynamic_tools::DynamicToolResponse;
 use crate::dynamic_tools::DynamicToolSpec;
 use crate::error::Result as CodexResult;
@@ -105,6 +106,8 @@ pub use crate::approvals::NetworkPolicyAmendment;
 pub use crate::approvals::NetworkPolicyRuleAction;
 pub use crate::environment::EnvironmentConfig;
 pub use crate::environment::EnvironmentConfigState;
+pub use crate::environment::EnvironmentPluginConfig;
+pub use crate::environment::EnvironmentPluginsConfig;
 pub use crate::environment::TurnEnvironmentRequest;
 pub use crate::environment::TurnEnvironmentRequests;
 pub use crate::environment::TurnEnvironmentSelection;
@@ -223,8 +226,6 @@ pub struct ConversationStartParams {
     pub transport: Option<ConversationStartTransport>,
     /// Overrides the configured realtime protocol version for this session only.
     pub version: Option<RealtimeConversationVersion>,
-    /// None inherits the thread setting; Some(None) selects the provider default.
-    pub voice: Option<Option<RealtimeVoice>>,
 }
 
 /// Authentication selected by the embedding host for an existing call.
@@ -249,6 +250,10 @@ pub struct RealtimeAttachmentOptions {
     pub start_before: Option<SystemTime>,
     /// Applies only to existing calls; external headers require an explicit host-selected URL.
     pub existing_call_auth: RealtimeExistingCallAuth,
+    /// Let host extensions attribute accepted handoffs to this existing media call.
+    /// Set only when the host selected a trusted endpoint that authenticates the
+    /// attachment to the exact call. Never opt in from public request parameters.
+    pub attest_realtime_origin: bool,
 }
 
 /// A caller-owned realtime sideband. Dropping either direction seals input and ends
@@ -334,48 +339,6 @@ pub enum RealtimeVoice {
     Vale,
     Verse,
     Viola,
-}
-
-impl RealtimeVoice {
-    pub fn wire_name(self) -> &'static str {
-        match self {
-            Self::Alloy => "alloy",
-            Self::Arbor => "arbor",
-            Self::Ash => "ash",
-            Self::Aube => "aube",
-            Self::Ballad => "ballad",
-            Self::Breeze => "breeze",
-            Self::Bubbie => "bubbie",
-            Self::Cedar => "cedar",
-            Self::Coral => "coral",
-            Self::Cove => "cove",
-            Self::Echo => "echo",
-            Self::Ember => "ember",
-            Self::Haetsal => "haetsal",
-            Self::Hanul => "hanul",
-            Self::Himari => "himari",
-            Self::Juniper => "juniper",
-            Self::Leher => "leher",
-            Self::Maple => "maple",
-            Self::Marin => "marin",
-            Self::Miko => "miko",
-            Self::Neer => "neer",
-            Self::Porto => "porto",
-            Self::Rindo => "rindo",
-            Self::Rio => "rio",
-            Self::Rivage => "rivage",
-            Self::Sage => "sage",
-            Self::Selva => "selva",
-            Self::Shimmer => "shimmer",
-            Self::Sol => "sol",
-            Self::Sonna => "sonna",
-            Self::Spruce => "spruce",
-            Self::Tinta => "tinta",
-            Self::Vale => "vale",
-            Self::Verse => "verse",
-            Self::Viola => "viola",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -744,8 +707,9 @@ pub enum Op {
     /// Interrupt a spawned agent, respecting its configured sampling boundary.
     InterruptAgent,
 
-    /// Interrupt the named turn only if no input is queued for it.
-    /// The decision is acknowledged before cancellation finishes.
+    /// Interrupt the named turn only if no input is queued for it. This emits `TurnAborted`
+    /// without adding a synthetic `<turn_aborted>` message to the next model request. The
+    /// decision is acknowledged before cancellation finishes.
     #[debug("InterruptIfNoPendingInput {{ turn_id: {turn_id:?} }}")]
     InterruptIfNoPendingInput {
         turn_id: String,
@@ -920,6 +884,12 @@ pub enum Op {
         id: String,
         /// Tool output payload.
         response: DynamicToolResponse,
+    },
+    /// Reply from a client that supports structured dynamic tool results.
+    #[debug("DynamicToolResult {{ id: {id:?}, success: {} }}", response.success())]
+    DynamicToolResult {
+        id: String,
+        response: DynamicToolCallResult,
     },
 
     /// Request MCP servers to reinitialize and refresh cached tool lists.
@@ -1096,13 +1066,21 @@ impl InterAgentCommunication {
     }
 
     pub fn to_model_input_item(&self) -> ResponseItem {
+        if self.trigger_turn {
+            self.render_model_input_item("NEW_TASK")
+        } else {
+            self.to_model_input_item_as_message()
+        }
+    }
+
+    /// Render ordinary mail even when its delivery starts a turn.
+    pub fn to_model_input_item_as_message(&self) -> ResponseItem {
+        self.render_model_input_item("MESSAGE")
+    }
+
+    fn render_model_input_item(&self, message_type: &str) -> ResponseItem {
         let content = match &self.encrypted_content {
             Some(encrypted_content) => {
-                let message_type = if self.trigger_turn {
-                    "NEW_TASK"
-                } else {
-                    "MESSAGE"
-                };
                 vec![
                     AgentMessageInputContent::InputText {
                         text: format!(
@@ -1172,7 +1150,9 @@ impl Op {
             Self::ResolveElicitation { .. } => "resolve_elicitation",
             Self::UserInputAnswer { .. } => "user_input_answer",
             Self::RequestPermissionsResponse { .. } => "request_permissions_response",
-            Self::DynamicToolResponse { .. } => "dynamic_tool_response",
+            Self::DynamicToolResponse { .. } | Self::DynamicToolResult { .. } => {
+                "dynamic_tool_response"
+            }
             Self::RefreshMcpServers => "refresh_mcp_servers",
             Self::ReloadUserConfig => "reload_user_config",
             Self::Compact => "compact",
@@ -1809,17 +1789,9 @@ pub enum EventMsg {
 }
 
 impl EventMsg {
-    /// Returns the ID and start time of the command this approval opens.
-    /// Stdin and network reviews have their own prompts for an existing operation.
-    pub fn command_approval_start(&self) -> Option<(&str, i64)> {
+    /// Returns the command item first exposed by a Guardian assessment.
+    pub fn guardian_command_start(&self) -> Option<(&str, i64)> {
         match self {
-            Self::ExecApprovalRequest(request)
-                if request.kind == crate::approvals::ExecApprovalKind::Command
-                    && request.approval_id.is_none()
-                    && request.network_approval_context.is_none() =>
-            {
-                Some((&request.call_id, request.started_at_ms))
-            }
             Self::GuardianAssessment(assessment)
                 if assessment.status == GuardianAssessmentStatus::InProgress
                     && matches!(
@@ -2234,12 +2206,26 @@ pub enum PrivateSessionEventPayload {
     TurnAborted(TurnAbortedEvent),
 }
 
+/// Identifies the owner and model of a Guardian response in its parent's rollout.
+#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+pub struct GuardianResponseAttribution {
+    pub parent_turn_id: String,
+    pub model: String,
+    /// Whether Core received an incomplete-response error with usage.
+    #[serde(default)]
+    pub incomplete_error: bool,
+}
+
 /// Exact usage and metadata reported by one upstream Responses API completion.
 ///
 /// Unlike TokenCountEvent, this is not accumulated, estimated, or replayed.
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
 pub struct RawResponseCompletedEvent {
     pub response_id: String,
+    /// Rollout-only Guardian usage can come from completed or incomplete responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub guardian: Option<GuardianResponseAttribution>,
     pub token_usage: Option<TokenUsage>,
     pub usage_metadata: Option<crate::ResponseUsageMetadata>,
 }
@@ -2393,11 +2379,6 @@ pub struct ErrorEvent {
     pub message: String,
     #[serde(default)]
     pub codex_error_info: Option<CodexErrorInfo>,
-    /// Host-only file identities proven rejected against the submitted request.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(skip)]
-    #[ts(skip)]
-    pub rejected_audio_file_ids: Vec<String>,
     /// Sensitive explanation and steering are delivered live but never enter rollout storage.
     #[serde(skip)]
     #[schemars(skip)]
@@ -2457,6 +2438,13 @@ pub struct ModelVerificationEvent {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
 #[serde(from = "StoredTargetedModeration")]
 pub struct TargetedAnswerModeration {
+    #[serde(
+        rename = "promptWellbeingResults",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub prompt_wellbeing_results: Option<Vec<crate::items::PromptWellbeingResult>>,
     pub item_id: String,
     pub moderated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2475,6 +2463,7 @@ impl From<StoredTargetedModeration> for TargetedAnswerModeration {
     fn from(value: StoredTargetedModeration) -> Self {
         Self {
             item_id: value.item_id,
+            prompt_wellbeing_results: value.decision.prompt_wellbeing_results,
             moderated: value.decision.moderated,
             display: value.decision.display,
         }
@@ -2564,8 +2553,19 @@ pub struct ThreadSettingsAppliedEvent {
     pub thread_settings: ThreadSettingsSnapshot,
 }
 
+/// A child with a spawn override keeps the ordinary tier for its descendants.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
+pub struct SpawnServiceTierOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub inherited_service_tier: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
 pub struct ThreadSettingsSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub spawn_service_tier_override: Option<SpawnServiceTierOverride>,
     pub model: String,
     pub model_provider_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2645,6 +2645,9 @@ pub struct TokenUsageRecord {
     pub session_id: SessionId,
     pub root_turn_id: String,
     pub response_id: String,
+    /// Model selected for this sampling request. Compaction uses the model selected at turn start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub usage: TokenUsage,
     pub turn_token_usage: TokenUsage,
     pub thread_token_usage: TokenUsage,
@@ -2784,8 +2787,19 @@ pub struct CreditsSnapshot {
     pub balance: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/", rename_all = "camelCase")]
+pub enum SpendControlUnit {
+    #[default]
+    Credit,
+    Usd,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
 pub struct SpendControlLimitSnapshot {
+    #[serde(default)]
+    pub unit: SpendControlUnit,
     pub limit: String,
     pub used: String,
     pub remaining_percent: i32,
@@ -3225,6 +3239,7 @@ pub struct ImageGenerationBeginEvent {
     pub call_id: String,
 }
 
+#[serde_as]
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct ImageGenerationEndEvent {
     pub call_id: String,
@@ -3249,6 +3264,10 @@ pub struct ImageGenerationEndEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub generation_id: Option<String>,
+    #[serde_as(deserialize_as = "serde_with::DefaultOnError")]
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    #[ts(as = "Option<_>", optional)]
+    pub image_metadata: Map<String, Value>,
 }
 
 // Conversation kept for backward compatibility.
@@ -3289,6 +3308,8 @@ pub enum ThreadSource {
 }
 
 impl ThreadSource {
+    pub const TUI_SIDE_CHAT: &str = "tui_side_chat";
+
     pub fn as_str(&self) -> &str {
         match self {
             ThreadSource::User => "user",
@@ -3524,6 +3545,14 @@ pub enum MultiAgentVersion {
     Disabled,
     V1,
     V2,
+    V3,
+}
+
+impl MultiAgentVersion {
+    /// Whether this version uses path-addressed workers with turn-scoped execution slots.
+    pub fn uses_v2_runtime(self) -> bool {
+        matches!(self, Self::V2 | Self::V3)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
@@ -4261,6 +4290,10 @@ pub struct McpStartupUpdateEvent {
     pub environment_id: Option<String>,
     /// Current startup status.
     pub status: McpStartupStatus,
+    /// Time spent initializing this server, when reporting a measured startup outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null", optional)]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
@@ -6353,7 +6386,6 @@ mod tests {
             misalignment: None,
             message: "rollback failed".into(),
             codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
-            rejected_audio_file_ids: Vec::new(),
         };
         assert!(!event.affects_turn_status());
     }
@@ -6366,7 +6398,6 @@ mod tests {
             codex_error_info: Some(CodexErrorInfo::ActiveTurnNotSteerable {
                 turn_kind: NonSteerableTurnKind::Review,
             }),
-            rejected_audio_file_ids: Vec::new(),
         };
         assert!(!event.affects_turn_status());
     }
@@ -6377,7 +6408,6 @@ mod tests {
             misalignment: None,
             message: "generic".into(),
             codex_error_info: Some(CodexErrorInfo::Other),
-            rejected_audio_file_ids: Vec::new(),
         };
         assert!(event.affects_turn_status());
     }
@@ -6387,7 +6417,6 @@ mod tests {
         let event = ErrorEvent {
             message: "This request violated the misalignment policy.".to_string(),
             codex_error_info: Some(CodexErrorInfo::MisalignmentPolicyViolation),
-            rejected_audio_file_ids: Vec::new(),
             misalignment: Some(MisalignmentErrorDetails {
                 error_type: Some("unauthorized_data_transfer".to_string()),
                 detailed_explanation: Some("Sensitive customer explanation".to_string()),
@@ -6414,22 +6443,6 @@ mod tests {
         assert!(!debug.contains("Sensitive customer explanation"));
         assert!(!debug.contains("Sensitive customer steering"));
         assert!(!debug.contains("sensitive-review-target"));
-    }
-
-    #[test]
-    fn rejected_audio_identity_round_trips_for_host_recovery() {
-        let event = ErrorEvent {
-            message: "invalid recording".to_string(),
-            codex_error_info: Some(CodexErrorInfo::BadRequest),
-            rejected_audio_file_ids: vec!["file_audio".to_string()],
-            misalignment: None,
-        };
-
-        let serialized = serde_json::to_value(&event).expect("serialize error event");
-        assert_eq!(serialized["rejected_audio_file_ids"], json!(["file_audio"]));
-        let restored: ErrorEvent =
-            serde_json::from_value(serialized).expect("deserialize error event");
-        assert_eq!(restored.rejected_audio_file_ids, vec!["file_audio"]);
     }
 
     #[test]
@@ -6921,12 +6934,14 @@ mod tests {
                     error: "boom".to_string(),
                     reason: Some(McpStartupFailureReason::ReauthenticationRequired),
                 },
+                duration_ms: Some(1_250),
             }),
         };
 
         let value = serde_json::to_value(&event)?;
         assert_eq!(value["msg"]["type"], "mcp_startup_update");
         assert_eq!(value["msg"]["server"], "srv");
+        assert_eq!(value["msg"]["duration_ms"], 1_250);
         assert_eq!(value["msg"]["status"]["state"], "failed");
         assert_eq!(value["msg"]["status"]["error"], "boom");
         assert_eq!(

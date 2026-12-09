@@ -190,7 +190,9 @@ fn artifact_path_sanitizes_session_and_call_ids() {
 
 #[test]
 fn uses_reserved_image_gen_namespace() {
-    let ToolSpec::Namespace(spec) = imagegen_tool_spec(/*gif_enabled*/ false) else {
+    let ToolSpec::Namespace(spec) = imagegen_tool_spec(
+        /*gif_enabled*/ false, /*per_environment_context*/ false,
+    ) else {
         panic!("imagegen should advertise a namespace tool");
     };
     assert_eq!(spec.name, IMAGE_GEN_NAMESPACE);
@@ -202,18 +204,25 @@ fn uses_reserved_image_gen_namespace() {
 
 #[test]
 fn imagegen_code_mode_declaration_describes_generated_image_result() {
-    let spec = imagegen_tool_spec(/*gif_enabled*/ false);
+    let spec = imagegen_tool_spec(
+        /*gif_enabled*/ false, /*per_environment_context*/ true,
+    );
     let definitions = codex_tools::collect_code_mode_tool_definitions(
         [&spec],
         /*code_mode_input_schema_max_bytes*/ None,
+        Default::default(),
     );
     let [definition] = definitions.as_slice() else {
         panic!("imagegen should produce one code-mode declaration");
     };
-    let (_, return_type) = definition
+    let (input, return_type) = definition
         .description
         .rsplit_once("): Promise<")
         .expect("imagegen declaration should return a promise");
+    assert!(
+        input.contains("environment_id?: string") && input.contains("path: string"),
+        "{input}"
+    );
     assert_eq!(
         return_type,
         "{ image_url: string; output_hint?: string; }>; };\n```"
@@ -222,7 +231,9 @@ fn imagegen_code_mode_declaration_describes_generated_image_result() {
 
 #[test]
 fn imagegen_output_schema_does_not_change_direct_api_serialization() {
-    let spec = imagegen_tool_spec(/*gif_enabled*/ false);
+    let spec = imagegen_tool_spec(
+        /*gif_enabled*/ false, /*per_environment_context*/ false,
+    );
     let mut without_output_schema = spec.clone();
     let ToolSpec::Namespace(namespace) = &mut without_output_schema else {
         panic!("imagegen should advertise a namespace tool");
@@ -503,29 +514,13 @@ async fn conflicting_image_selectors_return_tool_error() {
     );
 }
 
-#[tokio::test]
-async fn too_many_referenced_image_paths_return_tool_error() {
-    let error = request_for_call_args(
-        &ImagegenArgs {
-            gif: None,
-            prompt: "change the lighting".to_string(),
-            transparent_background: false,
-            referenced_image_paths: Some(
-                (0..6)
-                    .map(|index| {
-                        format!("/tmp/image-{index}.png")
-                            .try_into()
-                            .expect("test path should be absolute")
-                    })
-                    .collect(),
-            ),
-            num_last_images_to_include: None,
-        },
-        &[],
-        &[],
-    )
-    .await
-    .expect_err("too many paths should fail before reading files");
+#[test]
+fn too_many_referenced_image_paths_return_tool_error() {
+    let image = serde_json::json!({ "environment_id": "remote", "path": std::env::temp_dir().join("image.png") });
+    let arguments =
+        serde_json::json!({"prompt": "combine", "referenced_image_paths": vec![image; 6]});
+    let error = ImagegenArgs::<super::QualifiedImagePath>::parse(&arguments.to_string())
+        .expect_err("too many paths should fail before resolving environments");
 
     assert_eq!(
         error.to_string(),
@@ -604,7 +599,7 @@ fn generated_output_returns_generated_image_helper_input_in_code_mode() {
     };
 
     assert_eq!(
-        output.code_mode_result(&function_payload()),
+        output.code_mode_result(&function_payload()).into_json(),
         serde_json::json!({
             "image_url": format!("data:image/png;base64,{RESULT}"),
             "output_hint": "generated image save hint",
@@ -621,7 +616,7 @@ fn generated_output_omits_oversized_output_hint() {
     };
 
     assert_eq!(
-        output.code_mode_result(&function_payload()),
+        output.code_mode_result(&function_payload()).into_json(),
         serde_json::json!({
             "image_url": format!("data:image/png;base64,{RESULT}"),
         })

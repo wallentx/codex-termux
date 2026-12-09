@@ -37,7 +37,8 @@ pub(in crate::app) fn attach_thread(app: &mut App, thread_id: ThreadId) {
     app.chat_widget.handle_thread_session(ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
-        primary_environment_cwd: None,
+        confirmed_permissions: None,
+        default_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         thread_id,
@@ -86,6 +87,7 @@ async fn external_writer_escape_returns_to_command_center_without_editing() -> R
         (false, false, true),
     ] {
         let mut app = crate::app::test_support::make_test_app().await;
+        crate::app::test_support::use_modal_agents_overview(&mut app);
         attach_thread(&mut app, ThreadId::new());
         app.transcript_cells = vec![user_cell("First prompt"), user_cell("Second prompt")];
         app.app_server_target = AppServerTarget::Remote {
@@ -185,6 +187,7 @@ async fn list_spacing_completion_preserves_the_scrolled_reader() -> Result<()> {
             "- First item wraps onto a second row\n- b\n- c".into(),
             &app.config.cwd,
         ),
+        /*emitted_cells*/ 1,
         ConsolidationScrollbackReflow::Required,
         /*deferred_history_cell*/ None,
     )?;
@@ -648,15 +651,15 @@ async fn owned_details_keep_the_composer_cursor_and_screen() -> Result<()> {
     let path = dir.path().join("preview.png");
     image::RgbaImage::from_pixel(8, 16, image::Rgba([80, 30, 20, 255])).save(&path)?;
     let protocol = crate::pets::ImageProtocol::KittyLocalFile;
-    let image = Arc::new(
-        crate::transcript_image::TranscriptImage::load(
-            &path,
-            area.width,
-            protocol,
-            crate::transcript_image::PreviewKind::Inspected,
-        )
-        .unwrap(),
-    );
+    let image = crate::transcript_image::PreparedImage::load_for_cells(
+        &crate::transcript_image::local::ImageFile::at(&path).unwrap(),
+        area.width.saturating_sub(2),
+        protocol,
+        crate::transcript_image::PreviewKind::Inspected,
+        /*cell_size*/ None,
+    )
+    .unwrap()
+    .image;
     let neighbor = Rect::new(/*x*/ 4, /*y*/ 9, image.columns, image.rows);
     let presented = |tui: &tui::Tui| {
         tui.retained_images
@@ -670,11 +673,16 @@ async fn owned_details_keep_the_composer_cursor_and_screen() -> Result<()> {
     let frames = tui.frame_requester();
     let mut painted = Default::default();
     tui.draw(outer.height, |frame| {
-        for cell in &mut frame.buffer.content {
-            cell.set_char('·');
+        // Paint the side margins before the conversation and the rows below it afterward.
+        let viewport = frame.area();
+        for pos in viewport.positions().filter(|pos| pos.y < area.bottom()) {
+            frame.buffer[pos].set_char('·');
         }
-        let prepared = app.prepare_conversation(frame.area(), Some(area), &frames);
+        let prepared = app.prepare_conversation(viewport, Some(area), &frames);
         painted = app.paint_conversation(frame, &prepared);
+        for pos in viewport.positions().filter(|pos| pos.y >= area.bottom()) {
+            frame.buffer[pos].set_char('·');
+        }
         frame
             .image_placements
             .push(crate::transcript_image::ImagePlacement {
@@ -771,8 +779,17 @@ async fn owned_details_keep_the_composer_cursor_and_screen() -> Result<()> {
             Some("Preview".to_string()),
             Some(AbsolutePathBuf::try_from(path)?),
         )));
-    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
-        .await?;
+    app.app_server_backend_id = Some(server.backend_id());
+    app.backend_registry.connect(&server);
+    let mut requests = crate::tui::test_support::record_frame_requests(&mut tui);
+    loop {
+        app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
+            .await?;
+        if tui.retained_images.len() > 1 {
+            break;
+        }
+        requests.recv().await.unwrap();
+    }
     let images = presented(&tui);
     assert_eq!(images.len(), 2);
     assert_eq!(images[0], neighbor);
@@ -804,6 +821,18 @@ async fn owned_details_keep_the_composer_cursor_and_screen() -> Result<()> {
         ),
         (false, true, "preserved draft".to_string()),
     );
+    // A replacement conversation starts at full width and drops the previous pane's image.
+    let init = app.chatwidget_init_for_forked_or_resumed_thread(
+        &mut tui,
+        app.config.clone(),
+        /*initial_user_message*/ None,
+    );
+    app.replace_chat_widget(ChatWidget::new_with_app_event(init));
+    assert_eq!(
+        app.render_owned_transcript(&mut tui, outer)?.width,
+        outer.width
+    );
+    assert!(presented(&tui).is_empty());
     tui.set_owned_screen(/*owned*/ false)?;
     Ok(())
 }
@@ -834,6 +863,51 @@ async fn owned_transcript_keeps_text_out_of_the_pet_columns() -> Result<()> {
             assert_eq!(buffer[(x, y)].symbol(), " ");
         }
     }
+    let text = buffer_text(buffer);
+    tui.terminal.virtual_image_base = Some(0x80_0000);
+    app.render_owned_transcript(&mut tui, size)?;
+    let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
+    assert_eq!(buffer_text(buffer), text);
+    let reserved = buffer
+        .content
+        .chunks(usize::from(size.width))
+        .map(|row| {
+            row[usize::from(width)..]
+                .iter()
+                .map(|cell| {
+                    if cell.diff_option == ratatui::buffer::CellDiffOption::Skip {
+                        '█'
+                    } else {
+                        ' '
+                    }
+                })
+                .collect::<String>()
+        })
+        .filter(|row| row.contains('█'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!("virtual_pet_columns", reserved);
+    // The fork progress frame paints text without a subsequent pet image pass.
+    app.chat_widget.fork_in_progress = true;
+    app.render_chat_widget_frame(&mut tui, Size::new(/*width*/ 28, size.height))?;
+    let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
+    let visible: String = buffer
+        .content
+        .iter()
+        .filter(|cell| cell.diff_option != ratatui::buffer::CellDiffOption::Skip)
+        .map(ratatui::buffer::Cell::symbol)
+        .collect();
+    assert!(visible.contains("Forking conversation…"));
+    app.chat_widget.fork_in_progress = false;
+    app.chat_widget.disable_ambient_pet_for_session();
+    app.render_owned_transcript(&mut tui, size)?;
+    let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
+    assert!(
+        buffer
+            .content
+            .iter()
+            .all(|cell| cell.diff_option != ratatui::buffer::CellDiffOption::Skip)
+    );
     tui.set_owned_screen(/*owned*/ false)?;
     Ok(())
 }
@@ -1259,13 +1333,15 @@ async fn inline_select_mode_routes_find_and_returns_to_the_preserved_draft() -> 
 async fn inline_transcript_search_draws_and_escape_precedes_backtrack() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     attach_thread(&mut app, ThreadId::new());
-    app.transcript_cells = vec![user_cell("needle in history")];
+    app.transcript_cells = vec![user_cell("older NEEDLE"), user_cell("newer needle")];
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.open_transcript_overlay(&mut tui);
     for event in [
         TuiEvent::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)),
         TuiEvent::Paste("needle".to_string()),
+        TuiEvent::Draw,
+        TuiEvent::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
         TuiEvent::Draw,
     ] {
         app.handle_backtrack_overlay_event(&mut tui, &mut app_server, event)
@@ -1287,6 +1363,38 @@ async fn inline_transcript_search_draws_and_escape_precedes_backtrack() -> Resul
     assert!(
         matches!(&app.overlay, Some(Overlay::Transcript(overlay)) if overlay.has_active_interaction() && !overlay.is_search_editing())
     );
+    // Completing a later split answer must preserve the older, non-default hit.
+    app.insert_history_cell(
+        &mut tui,
+        Box::new(history_cell::AgentMessageCell::new(
+            vec!["Introduction".into()],
+            /*is_first_line*/ true,
+        )),
+    );
+    app.insert_history_cell(
+        &mut tui,
+        Box::new(history_cell::new_warning_event("Diagnostic".into())),
+    );
+    app.handle_consolidate_agent_message(
+        &mut tui,
+        history_cell::AgentMarkdownCell::new("Introduction and conclusion".into(), &app.config.cwd),
+        /*emitted_cells*/ 2,
+        ConsolidationScrollbackReflow::IfResizeReflowRan,
+        Some(Box::new(history_cell::AgentMessageCell::new(
+            vec!["and conclusion".into()],
+            /*is_first_line*/ false,
+        ))),
+    )?;
+    app.handle_backtrack_overlay_event(&mut tui, &mut app_server, TuiEvent::Draw)
+        .await?;
+    let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
+    let highlighted = buffer
+        .content()
+        .iter()
+        .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED))
+        .map(ratatui::buffer::Cell::symbol)
+        .collect::<String>();
+    assert_eq!(highlighted, "NEEDLE");
     assert!(!app.backtrack.overlay_preview_active);
     app.handle_backtrack_overlay_event(
         &mut tui,
@@ -1749,6 +1857,7 @@ mod browsing;
 #[tokio::test]
 async fn find_refreshes_live_details_before_searching_the_first_query() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
+    app.local_settings.tui.collapse_turn_details = false;
     crate::chatwidget::tests::helpers::set_active_cell(
         &mut app.chat_widget,
         Box::new(crate::exec_cell::new_active_exec_command(
@@ -2078,7 +2187,7 @@ async fn inline_confirmation_preserves_compact_viewport_without_replaying_histor
     app.chat_widget.handle_key_event(KeyCode::Esc.into());
     app.render_chat_widget_frame(&mut tui, size)?;
     assert!(tui.terminal.viewport_area.height < size.height);
-    assert!(app.last_rendered_history_tail.is_none());
+    assert!(!app.has_emitted_history_lines);
     assert!(
         buffer_text(crate::custom_terminal::test_support::last_rendered_buffer(
             &tui.terminal
@@ -2194,6 +2303,9 @@ async fn composer_thumbnails_follow_draft_deletion_and_resize() -> Result<()> {
     let portrait = dir.path().join("portrait.png");
     let red = image::Rgba([255, 0, 0, 255]);
     image::RgbaImage::from_pixel(/*width*/ 400, /*height*/ 1, red).save(&banner)?;
+    // The replacement JPEG needs 36 MiB of RGB pixels at full resolution.
+    let replacement = dir.path().join("photo.jpg");
+    image::RgbImage::from_pixel(4096, 3072, image::Rgb([64; 3])).save(&replacement)?;
 
     for owned in [false, true] {
         image::RgbaImage::new(/*width*/ 4, /*height*/ 400).save(&portrait)?;
@@ -2212,7 +2324,12 @@ async fn composer_thumbnails_follow_draft_deletion_and_resize() -> Result<()> {
             .attach_image(banner.clone(), ClipboardPasteContext::Composer);
 
         let narrow = Size::new(/*width*/ 20, /*height*/ 24);
+        let mut frames = crate::tui::test_support::record_frame_requests(&mut tui);
         app.render_chat_widget_frame(&mut tui, narrow)?;
+        while tui.retained_images.len() < 2 {
+            frames.recv().await.unwrap();
+            app.render_chat_widget_frame(&mut tui, narrow)?;
+        }
         let placements = &tui.retained_images;
         assert_eq!(placements.len(), 2);
         let pixels = &placements[0].image.pixels;
@@ -2261,10 +2378,26 @@ async fn composer_thumbnails_follow_draft_deletion_and_resize() -> Result<()> {
         assert_eq!(tui.retained_images.len(), 2);
         assert_eq!(tui.retained_images[0].image.pixels, portrait_image.pixels);
         // A draft submits the current file, even if it was replaced since attachment.
-        image::RgbaImage::from_pixel(/*width*/ 2, /*height*/ 2, red).save(&portrait)?;
+        std::fs::copy(&replacement, &portrait)?;
         app.render_chat_widget_frame(&mut tui, wide)?;
+        assert_eq!(tui.retained_images.len(), 1);
+        while tui.retained_images.len() < 2 {
+            frames.recv().await.unwrap();
+            app.render_chat_widget_frame(&mut tui, wide)?;
+        }
         let updated = &tui.retained_images[0].image.pixels;
-        assert!(updated.pixels().any(|pixel| *pixel == red));
+        assert_eq!(
+            *updated.get_pixel(updated.width() / 2, updated.height() / 2),
+            image::Rgba([64, 64, 64, 255])
+        );
+        // A cached tile still observes the independent encoded-file limit.
+        std::fs::File::options()
+            .write(true)
+            .open(&portrait)?
+            .set_len(32 * 1024 * 1024 + 1)?;
+        assert!(crate::transcript_image::local::ImageFile::at(&portrait).is_none());
+        app.render_chat_widget_frame(&mut tui, wide)?;
+        assert_eq!(tui.retained_images.len(), 1);
         // Both insufficient height and an unsupported terminal leave the references editable.
         for (height, support) in [
             (5, PetImageSupport::Supported(ImageProtocol::Kitty)),
@@ -2348,7 +2481,6 @@ async fn clickable_transcript_foreground_follows_mouse_motion() -> Result<()> {
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
     let size = tui.terminal.size()?;
-    app.local_settings.tui.collapse_turn_details = true;
     app.transcript_cells = vec![
         user_cell("See https://prompt.example/ for context."),
         Arc::new(history_cell::AgentMarkdownCell::new(

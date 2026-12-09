@@ -305,6 +305,15 @@
         },
         "moderated": {
           "type": "boolean"
+        },
+        "promptWellbeingResults": {
+          "items": {
+            "$ref": "#/definitions/PromptWellbeingResult"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
@@ -641,7 +650,7 @@
       "type": "object"
     },
     "ApprovalsReviewer": {
-      "description": "Configures who approval requests are routed to for review. Examples include sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. Defaults to `user`. `auto_review` uses a carefully prompted subagent to gather relevant context and apply a risk-based decision framework before approving or denying the request. The legacy value `guardian_subagent` is accepted for compatibility.",
+      "description": "Configures who approval requests are routed to for review. Examples include sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. Eligible OpenAI sessions default to `auto_review`. `user` requests manual review. `auto_review` uses a carefully prompted subagent to gather relevant context and apply a risk-based decision framework before approving or denying the request. The legacy value `guardian_subagent` is accepted for compatibility.",
       "enum": [
         "user",
         "auto_review",
@@ -3139,6 +3148,15 @@
     },
     "McpServerStatusUpdatedNotification": {
       "properties": {
+        "durationMs": {
+          "description": "Elapsed startup time for a measured attempt. Older servers omit this field.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "environmentId": {
           "description": "Registration scope, not necessarily the server's execution environment.",
           "type": [
@@ -3799,6 +3817,33 @@
       ],
       "type": "object"
     },
+    "PromptWellbeingResult": {
+      "description": "Wellbeing results for a single scored input item.",
+      "properties": {
+        "inputItemId": {
+          "type": "string"
+        },
+        "labels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "scores": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "inputItemId",
+        "labels",
+        "scores"
+      ],
+      "type": "object"
+    },
     "RateLimitReachedType": {
       "enum": [
         "rate_limit_reached",
@@ -4300,15 +4345,26 @@
     "SpendControlLimitSnapshot": {
       "properties": {
         "limit": {
+          "description": "Decimal amount, or \"unlimited\" when the provider has no spend cap.",
           "type": "string"
         },
         "remainingPercent": {
+          "description": "For an unlimited cap this is 100 for compatibility. Ignore it for display and warnings.",
           "format": "int32",
           "type": "integer"
         },
         "resetsAt": {
           "format": "int64",
           "type": "integer"
+        },
+        "unit": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SpendControlUnit"
+            }
+          ],
+          "default": "credit",
+          "description": "Unit of `used` and any numeric `limit`. Older servers omit this for credits."
         },
         "used": {
           "type": "string"
@@ -4321,6 +4377,13 @@
         "used"
       ],
       "type": "object"
+    },
+    "SpendControlUnit": {
+      "enum": [
+        "credit",
+        "usd"
+      ],
+      "type": "string"
     },
     "StrictReviewRequiredNotification": {
       "properties": {
@@ -5748,6 +5811,11 @@
             "id": {
               "type": "string"
             },
+            "imageMetadata": {
+              "additionalProperties": true,
+              "description": "Per-image metadata selected by the backend for the receiving surface.",
+              "type": "object"
+            },
             "inputImages": {
               "description": "Observed local inputs for a completed generation, absent on older items.",
               "items": {
@@ -6600,6 +6668,27 @@
       },
       "required": [
         "threadId"
+      ],
+      "type": "object"
+    },
+    "ThreadSampleTextDeltaNotification": {
+      "properties": {
+        "delta": {
+          "description": "Provisional text. The final RPC response determines whether the sample is usable.",
+          "type": "string"
+        },
+        "requestId": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RequestId"
+            }
+          ],
+          "description": "The ID of the `thread/sample` request on this connection."
+        }
+      },
+      "required": [
+        "delta",
+        "requestId"
       ],
       "type": "object"
     },
@@ -8179,6 +8268,26 @@
         "params"
       ],
       "title": "Thread/tokenUsage/updatedNotification",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "thread/sample/textDelta"
+          ],
+          "title": "Thread/sample/textDeltaNotificationMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ThreadSampleTextDeltaNotification"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "Thread/sample/textDeltaNotification",
       "type": "object"
     },
     {

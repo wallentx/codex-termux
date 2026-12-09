@@ -77,6 +77,7 @@ use crate::protocol::FS_CANONICALIZE_METHOD;
 use crate::protocol::FS_CLOSE_METHOD;
 use crate::protocol::FS_COPY_METHOD;
 use crate::protocol::FS_CREATE_DIRECTORY_METHOD;
+use crate::protocol::FS_GET_METADATA_BATCH_METHOD;
 use crate::protocol::FS_GET_METADATA_METHOD;
 use crate::protocol::FS_OPEN_METHOD;
 use crate::protocol::FS_READ_BLOCK_METHOD;
@@ -94,6 +95,8 @@ use crate::protocol::FsCopyParams;
 use crate::protocol::FsCopyResponse;
 use crate::protocol::FsCreateDirectoryParams;
 use crate::protocol::FsCreateDirectoryResponse;
+use crate::protocol::FsGetMetadataBatchParams;
+use crate::protocol::FsGetMetadataBatchResponse;
 use crate::protocol::FsGetMetadataParams;
 use crate::protocol::FsGetMetadataResponse;
 use crate::protocol::FsOpenMode;
@@ -671,6 +674,8 @@ impl LazyRemoteExecServerClient {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecServerError {
+    #[error("process start cancelled")]
+    StartCancelled,
     #[error("failed to spawn exec-server: {0}")]
     Spawn(#[source] std::io::Error),
     #[error("timed out connecting to exec-server websocket `{url}` after {timeout:?}")]
@@ -1086,6 +1091,20 @@ impl ExecServerClient {
             .await?)
     }
 
+    pub(crate) fn supports_metadata_batch(&self) -> bool {
+        self.inner
+            .environment_info
+            .get()
+            .is_some_and(|info| info.capabilities.fs_metadata_batch)
+    }
+
+    pub(crate) async fn fs_get_metadata_batch(
+        &self,
+        params: FsGetMetadataBatchParams,
+    ) -> Result<FsGetMetadataBatchResponse, ExecServerError> {
+        self.call(FS_GET_METADATA_BATCH_METHOD, &params).await
+    }
+
     pub async fn fs_get_metadata(
         &self,
         params: FsGetMetadataParams,
@@ -1145,7 +1164,7 @@ impl ExecServerClient {
     pub(crate) async fn start_process(
         &self,
         params: ExecParams,
-        network_policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
+        options: crate::ExecStartOptions,
     ) -> Result<Session, ExecServerError> {
         self.ensure_network_proxy_capabilities(&params).await?;
         let policy_decision_timeout_ms = params
@@ -1153,7 +1172,7 @@ impl ExecServerClient {
             .as_ref()
             .and_then(|launch| launch.policy_decision_timeout_ms);
         let network_policy_controller = match (
-            network_policy_decider.as_ref(),
+            options.network_policy_decider.as_ref(),
             policy_decision_timeout_ms,
         ) {
             (None, None) => None,
@@ -1212,6 +1231,15 @@ impl ExecServerClient {
             let (result_received_tx, result_received_rx) = tokio::sync::oneshot::channel();
             let process_start_task = async move {
                 let _active_start = active_start;
+                // The connection may have recovered while the caller was cancelling.
+                // Once dispatched, preserve the response and normal abandoned-start cleanup.
+                if options
+                    .cancel_before_start
+                    .is_some_and(|token| token.is_cancelled())
+                {
+                    let _ = result_tx.send(Err(ExecServerError::StartCancelled));
+                    return;
+                }
                 match client
                     .call_rpc::<_, ExecResponse>(&rpc_client, EXEC_METHOD, &params)
                     .await
@@ -1573,6 +1601,13 @@ impl SessionState {
             return Ok(false);
         }
 
+        // Closed is emitted after exit, but can arrive before the exit notification.
+        if matches!(
+            event,
+            ExecProcessEvent::Exited { .. } | ExecProcessEvent::Closed { .. }
+        ) {
+            self.events.report_exit();
+        }
         ordered_events.insert_pending(event)?;
         Ok(self.publish_ready(&mut ordered_events))
     }
@@ -1727,6 +1762,10 @@ impl Session {
         self.state.subscribe_events()
     }
 
+    pub(crate) fn exit_reported(&self) -> bool {
+        self.state.events.exit_reported()
+    }
+
     pub(crate) async fn read(
         &self,
         after_seq: Option<u64>,
@@ -1748,7 +1787,12 @@ impl Session {
                 })
                 .await
             {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    if response.exited {
+                        self.state.events.report_exit();
+                    }
+                    return Ok(response);
+                }
                 Err(error)
                     if is_transport_closed_error(&error) && !self.client.inner.is_failed() =>
                 {
@@ -1794,6 +1838,12 @@ impl Session {
         self.client.terminate(&self.process_id).await?;
         self.cancel_network_policy_decisions();
         Ok(())
+    }
+
+    pub(crate) async fn abandon_start(&self) {
+        self.cancel_network_policy_decisions();
+        self.state.recoverable.store(false, Ordering::Release);
+        cleanup_process_start(&self.client, &self.process_id, &self.state).await;
     }
 
     pub(crate) fn cancel_network_policy_decisions(&self) {
@@ -2004,6 +2054,8 @@ async fn handle_server_notification(
 
 #[cfg(test)]
 mod tests {
+    use codex_exec_server_protocol::JSONRPCError;
+    use codex_exec_server_protocol::JSONRPCErrorError;
     use codex_exec_server_protocol::JSONRPCMessage;
     use codex_exec_server_protocol::JSONRPCNotification;
     use codex_exec_server_protocol::JSONRPCResponse;
@@ -2213,7 +2265,7 @@ mod tests {
                     managed_network: None,
                     network_proxy: None,
                 },
-                /*network_policy_decider*/ None,
+                crate::ExecStartOptions::default(),
             )
             .instrument(parent_span)
             .await
@@ -2809,6 +2861,7 @@ mod tests {
         let expected_info = initial_environment_info
             .clone()
             .unwrap_or_else(EnvironmentInfo::local);
+        let legacy_server = initial_environment_info.is_none();
         let server_info = expected_info.clone();
         let server = tokio::spawn(async move {
             let mut websocket = accept_websocket(&listener).await;
@@ -2816,10 +2869,28 @@ mod tests {
                 &mut websocket,
                 "session-1",
                 /*expected_resume_session_id*/ None,
-                initial_environment_info.clone(),
+                initial_environment_info,
             )
             .await;
-            if initial_environment_info.is_none() {
+            if legacy_server {
+                // A failed lazy lookup must leave the cache empty for the next caller.
+                let JSONRPCMessage::Request(first) = read_jsonrpc_websocket(&mut websocket).await
+                else {
+                    panic!("expected first environment info request");
+                };
+                assert_eq!(first.method, "environment/info");
+                write_jsonrpc_websocket(
+                    &mut websocket,
+                    JSONRPCMessage::Error(JSONRPCError {
+                        id: first.id,
+                        error: JSONRPCErrorError {
+                            code: -32603,
+                            message: "temporarily unavailable".to_string(),
+                            data: None,
+                        },
+                    }),
+                )
+                .await;
                 let JSONRPCMessage::Request(request) = read_jsonrpc_websocket(&mut websocket).await
                 else {
                     panic!("expected environment info request");
@@ -2846,6 +2917,12 @@ mod tests {
         })
         .await?;
 
+        if legacy_server {
+            assert!(matches!(
+                client.environment_info().await,
+                Err(ExecServerError::Server { code: -32603, .. })
+            ));
+        }
         let info = client.environment_info().await?;
         assert_eq!(info.as_ref(), &expected_info);
         server.await?;

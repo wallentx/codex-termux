@@ -65,7 +65,9 @@ impl App {
             && let (Some(thread_id), Some(selection)) =
                 (self.active_thread_id, pending_cyber_profile)
         {
-            self.pending_server_profiles.insert(thread_id, selection);
+            self.threads
+                .pending_server_profiles
+                .insert(thread_id, selection);
         }
         if defaulted_to_auto_review && settings_updated {
             self.app_event_tx.send(AppEvent::CyberModelAutoReviewNotice);
@@ -200,8 +202,12 @@ impl App {
         thread_id: ThreadId,
         notification: &ThreadSettingsUpdatedNotification,
     ) -> bool {
-        if !self.agents_overview.blank_sessions.contains_key(&thread_id)
-            || self.thread_event_channels.contains_key(&thread_id)
+        if !self
+            .threads
+            .overview
+            .blank_sessions
+            .contains_key(&thread_id)
+            || self.threads.thread_event_channels.contains_key(&thread_id)
         {
             return false;
         }
@@ -221,7 +227,7 @@ impl App {
         ) else {
             return;
         };
-        if let Some(blank) = self.agents_overview.blank_sessions.get_mut(&thread_id) {
+        if let Some(blank) = self.threads.overview.blank_sessions.get_mut(&thread_id) {
             apply_thread_settings_to_session(&mut blank.session, settings, &cwd);
         }
         if self.primary_thread_id == Some(thread_id)
@@ -230,7 +236,7 @@ impl App {
             apply_thread_settings_to_session(session, settings, &cwd);
         }
 
-        if let Some(channel) = self.thread_event_channels.get(&thread_id) {
+        if let Some(channel) = self.threads.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
             if let Some(session) = store.session.as_mut() {
                 apply_thread_settings_to_session(session, settings, &cwd);
@@ -253,7 +259,7 @@ impl App {
             || params.sandbox_policy.is_some()
             || params.permissions.is_some();
         if changes_permissions
-            && thread_id.is_some_and(|id| self.pending_server_profiles.contains_key(&id))
+            && thread_id.is_some_and(|id| self.threads.pending_server_profiles.contains_key(&id))
         {
             return false;
         }
@@ -263,7 +269,8 @@ impl App {
                     && changes_permissions
                     && let Some(thread_id) = thread_id
                 {
-                    self.agents_overview
+                    self.threads
+                        .overview
                         .requested_permission_profiles
                         .remove(&thread_id);
                 }
@@ -299,11 +306,17 @@ pub(super) fn apply_thread_settings_to_session(
     session.service_tier = settings.service_tier.clone();
     session.approval_policy = settings.approval_policy;
     session.approvals_reviewer = settings.approvals_reviewer.to_core();
+    session.confirmed_permissions = Some(crate::session_state::ConfirmedPermissions::from_update(
+        settings,
+        &permission_profile,
+        cwd,
+        session.confirmed_permissions.as_deref(),
+    ));
     session.permission_profile = permission_profile;
     session.active_permission_profile = settings.active_permission_profile.clone().map(Into::into);
     if let Some(environments) = &settings.environments {
-        session.primary_environment_cwd =
-            crate::session_state::primary_environment_cwd(environments);
+        session.default_environment_cwd =
+            crate::session_state::default_environment_cwd(environments);
     }
     session.set_cwd_retargeting_implicit_runtime_workspace_root(cwd.clone());
     let mut collaboration_mode = settings.collaboration_mode.clone();

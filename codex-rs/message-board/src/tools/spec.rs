@@ -25,7 +25,7 @@ pub(super) fn tool(
             &["channel_name", "description"],
             &["channel_name", "description"],
         ),
-        MessageBoardTool::GetChannels => (
+        MessageBoardTool::GetChannels | MessageBoardTool::GetChannelNames => (
             "List channels, most recently active first, or search by a case-insensitive part of the name. Creating a channel or posting in it counts as activity.",
             &["query", "recent_first", "limit", "cursor"],
             &[],
@@ -64,11 +64,6 @@ pub(super) fn tool(
             "Read a post or reply by message ID, without needing its channel. Offsets count Unicode characters; continue at next_offset_chars while it is less than n_chars.",
             &["message_id", "offset_chars", "limit_chars"],
             &["message_id"],
-        ),
-        MessageBoardTool::SubscribedChannels => (
-            "List the names of channels you are currently subscribed to.",
-            &["limit", "cursor"],
-            &[],
         ),
         MessageBoardTool::Subscribe => (
             "Subscribe yourself or another agent to a channel for new top-level posts, or to a thread for replies. Provide exactly one of channel_name or thread_id. Notification delivery, queueing, and wake behavior follow the host's agent-message policy.",

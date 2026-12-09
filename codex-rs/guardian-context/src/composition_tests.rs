@@ -16,17 +16,19 @@ fn pending_action_replays_the_encrypted_call_with_its_evidence_output() {
     }))
     .unwrap();
     let action = crate::PlannedAction {
+        arguments_truncated: false,
         kind: crate::PlannedActionKind::ToolCall(Box::new(call.clone())),
         reason: None,
         tool_descriptions: None,
     };
-    let messages = ComposedContext::for_pending_action(
-        action,
+    let pending = ComposedContext::for_pending_action(
+        action.clone(),
         /*permissions*/ None,
         crate::ContextBudgeting::Fixed,
+        /*frame_native_agent_actions*/ false,
     )
-    .unwrap()
-    .into_messages();
+    .unwrap();
+    let messages = pending.into_messages();
     let [ResponseItem::Message { .. }, replay, output] = messages.as_slice() else {
         panic!("expected the review instruction, exact call, and evidence-only output");
     };
@@ -34,6 +36,34 @@ fn pending_action_replays_the_encrypted_call_with_its_evidence_output() {
     assert_eq!(
         Some(output.clone()),
         crate::native_tool_call::evidence_output(&call)
+    );
+
+    // An earlier review may already contain this call. Keep the ID reference
+    // when delivery removes the duplicate instead of framing an empty request.
+    let mut pending = ComposedContext::for_pending_action(
+        action,
+        /*permissions*/ None,
+        crate::ContextBudgeting::Fixed,
+        /*frame_native_agent_actions*/ true,
+    )
+    .unwrap();
+    let mut first_attempt = pending.clone();
+    crate::prepare_sync_delivery(&mut first_attempt, &[ResponseItemEnvelope::new(call)]).unwrap();
+    assert_eq!(first_attempt.into_messages(), messages[..1]);
+
+    // A pre-turn compaction retry uses the same pending action with new history.
+    crate::prepare_sync_delivery(&mut pending, &[]).unwrap();
+    let framed = pending.into_messages();
+    assert!(
+        matches!(&framed[0], ResponseItem::Message { role, content, .. }
+        if role == "user" && matches!(content.last(), Some(ContentItem::InputText { text })
+            if text.starts_with(">>> APPROVAL REQUEST START")))
+    );
+    assert_eq!(framed[1..framed.len() - 1], messages[1..]);
+    assert!(
+        matches!(framed.last(), Some(ResponseItem::Message { role, content, .. })
+        if role == "user" && matches!(content.first(), Some(ContentItem::InputText { text })
+            if text.starts_with(">>> APPROVAL REQUEST END")))
     );
 }
 
@@ -49,6 +79,7 @@ fn elastic_pending_action_defers_the_exact_call_to_final_admission() {
     }))
     .unwrap();
     let action = crate::PlannedAction {
+        arguments_truncated: false,
         kind: crate::PlannedActionKind::ToolCall(Box::new(call.clone())),
         reason: None,
         tool_descriptions: None,
@@ -57,7 +88,8 @@ fn elastic_pending_action_defers_the_exact_call_to_final_admission() {
         ComposedContext::for_pending_action(
             action.clone(),
             /*permissions*/ None,
-            crate::ContextBudgeting::Fixed
+            crate::ContextBudgeting::Fixed,
+            /*frame_native_agent_actions*/ false,
         ),
         Err(SectionError::EvidenceLimitExceeded {
             section: "native_tool_call"
@@ -68,6 +100,7 @@ fn elastic_pending_action_defers_the_exact_call_to_final_admission() {
         action,
         /*permissions*/ None,
         crate::ContextBudgeting::Elastic,
+        /*frame_native_agent_actions*/ false,
     )
     .unwrap();
     let config =
@@ -125,8 +158,7 @@ fn delivery_preserves_arbitrary_message_boundaries_and_rejects_them_for_sync() {
     assert_eq!(
         ComposedContext {
             sections: sections(),
-            truncations: Vec::new(),
-            enclosing_call: None,
+            ..Default::default()
         }
         .into_messages(),
         vec![
@@ -147,8 +179,7 @@ fn delivery_preserves_arbitrary_message_boundaries_and_rejects_them_for_sync() {
     assert_eq!(
         ComposedContext {
             sections: sections(),
-            truncations: Vec::new(),
-            enclosing_call: None,
+            ..Default::default()
         }
         .into_user_inputs(),
         Err(SectionError::UnsupportedDelivery {
@@ -158,25 +189,46 @@ fn delivery_preserves_arbitrary_message_boundaries_and_rejects_them_for_sync() {
 }
 
 #[test]
-fn long_text_and_file_image_delivery_is_lossless_bounded_and_fully_budgeted() {
-    let text = "é🙂\"\n".repeat(/*n*/ 20_000);
+fn elastic_tool_text_and_file_image_delivery_is_lossless_bounded_and_fully_budgeted() {
+    let text = "é🙂\"\n".repeat(60 * 1024 / 8);
     let file_image = ImageReference::File {
         file_id: "file_123".to_owned(),
     };
     let context = ComposedContext {
         sections: vec![SectionOutput {
-            id: "planned_action",
+            id: "conversation_transcript",
             delivery: SectionDelivery::user_content(vec![
-                Budgeted::required(ContentItem::InputText { text: text.clone() }),
+                Budgeted::optional(
+                    ContentItem::InputText { text: text.clone() },
+                    BudgetPriority::Tool,
+                ),
                 Budgeted::required(ContentItem::InputImage {
                     image: file_image.clone(),
                     detail: Some(ImageDetail::High),
                 }),
             ]),
         }],
-        truncations: Vec::new(),
-        enclosing_call: None,
+        ..Default::default()
     };
+    let limits = crate::ElasticSectionLimits::new(
+        /*min_total_section_tokens*/ 24_000, /*max_section_entry_tokens*/ 24_000,
+    )
+    .unwrap();
+    let config = crate::budget::tests::complete_minimum_budget(crate::ElasticBudgetConfig {
+        sections: [(crate::ElasticSection::TranscriptTools, limits)].into(),
+        ..Default::default()
+    });
+    let context = context
+        .prepare_elastic_entries(&config)
+        .unwrap()
+        .enforce_budget(
+            crate::RequestBudget {
+                max_input_tokens: crate::DEFAULT_MAX_INPUT_TOKENS,
+                existing_context_tokens: 0,
+            },
+            "Evidence omitted.".into(),
+        )
+        .unwrap();
     let estimated = context.estimated_tokens();
     let messages = context.clone().into_messages();
     let ResponseItem::Message { content, .. } = &messages[0] else {
@@ -244,8 +296,7 @@ fn sender_restrictions_survive_budget_trimming_for_both_reviewers() {
                     crate::TranscriptContent::Text("old tool output ".repeat(/*n*/ 2_000)),
                     BudgetPriority::Tool,
                 )],
-                omission_note: None,
-                truncations: Vec::new(),
+                ..Default::default()
             },
         )
         .unwrap();

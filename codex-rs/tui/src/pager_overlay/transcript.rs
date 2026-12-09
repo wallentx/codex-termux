@@ -4,6 +4,7 @@
 //! scrolling, wrapped layouts, selection, search and the live tail.
 
 use super::*;
+use crate::custom_terminal::Frame;
 use crate::history_cell::HistoryRenderMode;
 use crate::history_cell::is_session_history_prefix_cell;
 use crate::keymap::RuntimeKeymap;
@@ -24,6 +25,7 @@ pub(crate) struct TranscriptOverlay {
     content_area: Rect,
     cursor: Option<(u16, u16)>,
     notice: Option<String>,
+    pending_notice_id: Option<u64>,
     pub(crate) pending_thread_link: Option<codex_protocol::ThreadId>,
     pub(crate) browsing_footer: Option<Line<'static>>,
     find_transcript: Vec<crate::key_hint::KeyBinding>,
@@ -73,6 +75,7 @@ impl TranscriptOverlay {
             content_area: Rect::default(),
             cursor: None,
             notice: None,
+            pending_notice_id: None,
             pending_thread_link: None,
             browsing_footer: None,
             find_transcript: Vec::new(),
@@ -86,17 +89,19 @@ impl TranscriptOverlay {
     pub(crate) fn render(&mut self, area: Rect, buf: &mut Buffer) {
         Clear.render(area, buf);
         let browsing = self.browsing_footer.is_some()
-            && !self.pending_select_mode
-            && !self.view.has_active_interaction()
+            && !self.has_active_interaction()
             && self.view.history != TranscriptHistoryState::Failed;
-        let chrome_height = if browsing { 2 } else { 5 };
-        let content_height = area.height.saturating_sub(chrome_height);
-        self.content_area = Rect::new(
-            area.x,
-            area.y.saturating_add(/*rhs*/ 1),
-            area.width,
-            content_height,
-        );
+        let mut body = area;
+        {
+            let header = Rect::new(area.x, area.y, area.width, area.height.min(/*other*/ 1));
+            Span::from("/ ".repeat(area.width as usize / 2))
+                .dim()
+                .render(header, buf);
+            "/ T R A N S C R I P T".dim().render(header, buf);
+            body.y = area.y.saturating_add(/*rhs*/ 1);
+            body.height = area.height.saturating_sub(if browsing { 2 } else { 5 });
+        }
+        self.content_area = body;
         self.view.render(self.content_area, buf, &self.cells);
         if self.pending_select_mode {
             self.pending_select_mode = false;
@@ -110,11 +115,6 @@ impl TranscriptOverlay {
             self.view.ensure_entry_visible(&self.cells, index);
             self.view.render(self.content_area, buf, &self.cells);
         }
-        let header = Rect::new(area.x, area.y, area.width, area.height.min(/*other*/ 1));
-        Span::from("/ ".repeat(area.width as usize / 2))
-            .dim()
-            .render(header, buf);
-        "/ T R A N S C R I P T".dim().render(header, buf);
         let status = Rect::new(
             area.x,
             self.content_area.bottom(),
@@ -172,20 +172,29 @@ impl TranscriptOverlay {
         }
     }
 
-    pub(crate) fn draw(&mut self, tui: &mut tui::Tui) -> Result<()> {
-        let mut scanning = false;
-        tui.draw(u16::MAX, |frame| {
-            self.view.prepare_width(frame.area().width);
-            scanning = self.view.advance_search(&self.cells);
-            self.render(frame.area(), frame.buffer);
-            if let Some(cursor) = self.cursor {
-                frame.set_cursor_position(cursor);
-            }
-        })?;
+    /// Paint a reader into its host's frame. Return the delay for the next animation or search tick.
+    pub(crate) fn paint(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+    ) -> Option<std::time::Duration> {
+        self.view.prepare_width(area.width);
+        let scanning = self.view.advance_search(&self.cells);
+        self.render(area, frame.buffer);
+        if let Some(cursor) = self.cursor {
+            frame.set_cursor_position(cursor);
+        }
         let loading = self.view.is_loading_history() && self.motion == MotionMode::Animated;
-        if scanning || loading {
-            tui.frame_requester()
-                .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
+        (scanning || loading).then_some(crate::tui::TARGET_FRAME_INTERVAL)
+    }
+
+    pub(crate) fn draw(&mut self, tui: &mut tui::Tui) -> Result<()> {
+        let mut delay = None;
+        tui.draw(u16::MAX, |frame| {
+            delay = self.paint(frame, frame.area());
+        })?;
+        if let Some(delay) = delay {
+            tui.frame_requester().schedule_frame_in(delay);
         }
         Ok(())
     }
@@ -195,6 +204,22 @@ impl TranscriptOverlay {
         tui: &mut tui::Tui,
         event: TuiEvent,
     ) -> Result<Option<u64>> {
+        let completed_copy = self.prepare_event(tui, &event);
+        // Apply a queued prompt jump before navigation can move away from it.
+        if matches!(
+            event,
+            TuiEvent::Draw | TuiEvent::Resize(_) | TuiEvent::FocusGained | TuiEvent::Resume
+        ) || ((self.pending_select_mode || self.pending_highlight.is_some())
+            && (matches!(&event, TuiEvent::Key(key) if key.kind != KeyEventKind::Release)
+                || matches!(&event, TuiEvent::Mouse(mouse) if mouse.kind != MouseEventKind::Moved)))
+        {
+            self.draw(tui)?;
+        }
+        self.handle_input(tui, event);
+        Ok(completed_copy)
+    }
+
+    pub(crate) fn prepare_event(&mut self, tui: &mut tui::Tui, event: &TuiEvent) -> Option<u64> {
         let completed_copy = if let Some(completion) = tui.clipboard.poll() {
             let id = completion.0;
             self.finish_pending_copy(completion);
@@ -206,13 +231,14 @@ impl TranscriptOverlay {
             self.view.cancel_primary();
             self.view.end_drag();
         }
-        // Apply a queued prompt jump before navigation can move away from it.
-        if (self.pending_select_mode || self.pending_highlight.is_some())
-            && (matches!(&event, TuiEvent::Key(key) if key.kind != KeyEventKind::Release)
-                || matches!(&event, TuiEvent::Mouse(mouse) if mouse.kind != MouseEventKind::Moved))
-        {
-            self.draw(tui)?;
+        if matches!(event, TuiEvent::Draw) && self.view.tick_selection(&self.cells) {
+            tui.frame_requester()
+                .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
         }
+        completed_copy
+    }
+
+    pub(crate) fn handle_input(&mut self, tui: &mut tui::Tui, event: TuiEvent) {
         let action = match event {
             TuiEvent::Key(key) => self.handle_key(key),
             TuiEvent::Mouse(mut mouse) => {
@@ -223,32 +249,28 @@ impl TranscriptOverlay {
                     mouse.column = self.content_area.x;
                     mouse.row = self.content_area.bottom().saturating_sub(1);
                 }
+                self.view.primary_selection = tui.primary_selection_available();
                 self.view.handle_mouse(mouse, &self.cells)
             }
             TuiEvent::Paste(text) => {
                 if self.view.is_select_mode() && !self.view.is_search_editing() {
-                    return Ok(completed_copy);
+                    return;
                 }
                 if self.view.is_search_editing() {
                     self.view.end_selection(&self.cells);
                 }
                 self.view.paste_search(&text).then_some(ViewAction::Changed)
             }
-            TuiEvent::Draw | TuiEvent::Resize(_) | TuiEvent::FocusGained | TuiEvent::Resume => {
-                if matches!(event, TuiEvent::Draw) && self.view.tick_selection(&self.cells) {
-                    tui.frame_requester()
-                        .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
-                }
-                self.draw(tui)?;
-                return Ok(completed_copy);
-            }
-            TuiEvent::FocusLost => None,
+            TuiEvent::Draw
+            | TuiEvent::Resize(_)
+            | TuiEvent::FocusGained
+            | TuiEvent::Resume
+            | TuiEvent::FocusLost => None,
         };
         if let Some(action) = action {
             self.apply_action(tui, action);
             tui.frame_requester().schedule_frame();
         }
-        Ok(completed_copy)
     }
 
     pub(crate) fn is_done(&self) -> bool {
@@ -377,6 +399,21 @@ impl TranscriptOverlay {
             .pending_highlight
             .filter(|index| *index < self.cells.len());
         self.view.set_highlight(self.highlight_cell);
+    }
+
+    pub(crate) fn regroup_answer(
+        &mut self,
+        start: usize,
+        ordered: &[Arc<dyn HistoryCell>],
+        fragments: usize,
+        consolidated: Arc<dyn HistoryCell>,
+    ) {
+        if fragments < ordered.len() {
+            let range = start..start + ordered.len();
+            self.view.retain_before_regroup(&self.cells, range.clone());
+            self.cells[range].clone_from_slice(ordered);
+        }
+        self.regroup_cells(start..start + fragments, consolidated);
     }
 
     /// Grouping may change compact previews; retain the reader's revision before replacing cells.
@@ -523,6 +560,7 @@ impl TranscriptOverlay {
 
     fn apply_action(&mut self, tui: &mut tui::Tui, action: ViewAction) {
         self.notice = None;
+        self.pending_notice_id = None;
         let resume_following = matches!(action, ViewAction::CopyAndFollow(_));
         let close_overlay = self.view.is_select_mode() || self.browsing_footer.is_some();
         if matches!(action, ViewAction::ExitSelectMode) {
@@ -549,10 +587,7 @@ impl TranscriptOverlay {
                     | Err(_) => {}
                 }
             }
-            self.notice = Some(match result {
-                Ok(status) => status.message("selection"),
-                Err(error) => error,
-            });
+            self.show_copy_notice(result);
         } else if let ViewAction::OpenLink(url) = action {
             if let Some(thread_id) = crate::thread_links::thread_id(&url) {
                 self.pending_thread_link = Some(thread_id);
@@ -560,6 +595,17 @@ impl TranscriptOverlay {
                 self.notice = Some(format!("Could not open link: {error}"));
             }
         }
+    }
+
+    pub(super) fn show_copy_notice(&mut self, result: crate::clipboard_copy::worker::CopyResult) {
+        self.pending_notice_id = match &result {
+            Ok(crate::clipboard_copy::CopyStatus::Pending(id)) => Some(*id),
+            _ => None,
+        };
+        self.notice = Some(match result {
+            Ok(status) => status.message("selection"),
+            Err(error) => error,
+        });
     }
 
     pub(super) fn finish_pending_copy(
@@ -577,17 +623,26 @@ impl TranscriptOverlay {
             }
             _ => None,
         };
-        if let Some(follow) = self
+        let follow = self
             .view
-            .finish_copy(&self.cells, completion, /*current*/ true)
-        {
-            self.notice = Some(match &completion.1 {
-                Ok(status) => status.message("selection"),
-                Err(error) => format!("Copy failed: {error}"),
-            });
-            if follow {
-                self.finish_select_follow(close_overlay.unwrap_or(false));
+            .finish_copy(&self.cells, completion, /*current*/ true);
+        // Whole-message copies have no selection ticket. Only the request that owns
+        // the displayed notice may replace it, even if the selection has moved.
+        if let Some(id) = self.pending_notice_id {
+            if id == completion.0 {
+                self.show_copy_notice(
+                    completion
+                        .1
+                        .clone()
+                        .map_err(|error| format!("Copy failed: {error}")),
+                );
+            } else if id < completion.0 {
+                self.pending_notice_id = None;
+                self.notice = None;
             }
+        }
+        if follow == Some(true) {
+            self.finish_select_follow(close_overlay.unwrap_or(false));
         }
     }
 

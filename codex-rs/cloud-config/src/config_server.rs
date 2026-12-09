@@ -18,6 +18,7 @@ use codex_config::CloudConfigBundleLoader;
 use codex_config::CloudConfigBundlePolicy;
 use codex_config::CloudConfigBundleSnapshot;
 use codex_config::ConfigServer;
+use codex_config::ConfigServerResolution;
 use codex_http_client::HttpClientFactory;
 use codex_keyring_store::DefaultKeyringStore;
 use codex_login::AuthRouteConfig;
@@ -37,20 +38,72 @@ pub async fn config_server_bundle_loader(
     config: ConfigServer,
     codex_home: PathBuf,
     routes: &AuthRouteConfig,
+    previous: Option<&ConfigServerResolution>,
 ) -> CloudConfigBundleLoader {
-    let service = create_config_server_service(&config, &codex_home, routes).await;
-
-    let loader = match service {
-        Ok(service) => {
+    match create_config_server_service(&config, &codex_home, routes, previous).await {
+        Ok((service, resolution)) => {
             let (loader, _) = managed_config_bundle_loader_for_service(service);
-            loader
+            loader.with_config_server_resolution(resolution)
         }
         Err(error) => {
             config_server_loader_after_failure(config.clone(), codex_home, routes.clone(), error)
+                .with_config_server(config)
         }
-    };
+    }
+}
 
-    loader.with_config_server(config)
+/// Replace credentials only after the caller applies policy for the new grant.
+pub async fn login_to_config_server<T>(
+    auth: codex_login::AuthConfig,
+    config: &ConfigServer,
+    method: crate::ConfigServerLoginMethod,
+    before_fetch: impl AsyncFnOnce(&ConfigServerResolution) -> std::io::Result<()>,
+    apply_policy: impl AsyncFnOnce(CloudConfigBundleLoader) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let (service, resolution) = create_config_server_service(
+        config,
+        &auth.codex_home,
+        &auth.auth_route_config,
+        /*previous*/ None,
+    )
+    .await
+    .map_err(std::io::Error::other)?;
+    let before_fetch_resolution = resolution.clone();
+    service
+        .login(
+            method,
+            async || before_fetch(&before_fetch_resolution).await,
+            async |loader: CloudConfigBundleLoader| {
+                apply_policy(loader.with_config_server_resolution(resolution)).await
+            },
+        )
+        .await
+}
+
+impl CloudConfigBundleService<ConfigServerSource> {
+    async fn login<T>(
+        mut self,
+        method: crate::ConfigServerLoginMethod,
+        before_fetch: impl AsyncFnOnce() -> std::io::Result<()>,
+        apply_policy: impl AsyncFnOnce(CloudConfigBundleLoader) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let Some(manager) = self.source.auth.take() else {
+            before_fetch().await?;
+            return apply_policy(managed_config_bundle_loader_for_service(self).0).await;
+        };
+        let mut attempt = manager.try_start_login()?;
+        let (config, publish_cache) = attempt
+            .replace_login(async |candidate, attempt| {
+                crate::bundle_loader::sign_in(candidate, attempt, method).await?;
+                before_fetch().await?;
+                self.source.auth = Some(candidate.clone());
+                let (loader, publish_cache) = Box::pin(self.load_for_login()).await?;
+                Ok((apply_policy(loader).await?, publish_cache))
+            })
+            .await?;
+        publish_cache.await;
+        Ok(config)
+    }
 }
 
 /// Git must apply the same policy as Codex without opening the OS keyring.
@@ -60,7 +113,9 @@ pub async fn anonymous_config_server_bundle_loader(
     codex_home: PathBuf,
     routes: &AuthRouteConfig,
 ) -> std::io::Result<CloudConfigBundleLoader> {
-    let resolved = resolve_config_server(config, routes).await?;
+    let resolved = resolve_config_server(config, routes, /*previous*/ None)
+        .await?
+        .resolved;
     if resolved.oauth.is_some() {
         return Err(std::io::Error::other(
             "Git cannot verify Codex workspace policy using a protected login",
@@ -76,8 +131,15 @@ async fn create_config_server_service(
     config: &ConfigServer,
     codex_home: &Path,
     routes: &AuthRouteConfig,
-) -> Result<CloudConfigBundleService<ConfigServerSource>, CloudConfigBundleLoadError> {
-    let resolved = resolve_config_server(config, routes)
+    previous: Option<&ConfigServerResolution>,
+) -> Result<
+    (
+        CloudConfigBundleService<ConfigServerSource>,
+        ConfigServerResolution,
+    ),
+    CloudConfigBundleLoadError,
+> {
+    let resolution = resolve_config_server(config, routes, previous)
         .await
         .map_err(|error| {
             CloudConfigBundleLoadError::new(
@@ -87,7 +149,8 @@ async fn create_config_server_service(
             )
         })?;
 
-    config_server_service(resolved, codex_home, routes)
+    let service = config_server_service(resolution.resolved.clone(), codex_home, routes)?;
+    Ok((service, resolution))
 }
 
 fn config_server_service(
@@ -134,11 +197,16 @@ fn config_server_loader_after_failure(
                 None => {
                     initialized
                         .get_or_try_init(|| async move {
-                            let mut service =
-                                create_config_server_service(&config, &codex_home, &routes).await?;
+                            let (mut service, resolution) = create_config_server_service(
+                                &config,
+                                &codex_home,
+                                &routes,
+                                /*previous*/ None,
+                            )
+                            .await?;
                             service.policy = policy;
                             let (loader, _) = managed_config_bundle_loader_for_service(service);
-                            Ok(loader)
+                            Ok(loader.with_config_server_resolution(resolution))
                         })
                         .await
                 }
@@ -167,10 +235,13 @@ pub async fn config_server_auth_manager(
     service_config: &ConfigServer,
     codex_home: PathBuf,
     routes: &AuthRouteConfig,
-) -> std::io::Result<Option<OAuthSessionManager>> {
-    let resolved = resolve_config_server(service_config, routes).await?;
-    let factory = config_server_http_client_factory(&resolved, routes);
-    oauth_session_manager(resolved.oauth.as_deref(), codex_home, &factory)
+    previous: Option<&ConfigServerResolution>,
+) -> std::io::Result<(ConfigServerResolution, Option<OAuthSessionManager>)> {
+    let resolution = resolve_config_server(service_config, routes, previous).await?;
+    let factory = config_server_http_client_factory(&resolution.resolved, routes);
+    let manager =
+        oauth_session_manager(resolution.resolved.explicit_oauth(), codex_home, &factory)?;
+    Ok((resolution, manager))
 }
 
 fn config_server_http_client_factory(
@@ -184,11 +255,14 @@ fn config_server_http_client_factory(
     let endpoints = endpoint
         .as_deref()
         .into_iter()
-        .chain(config.oauth.as_ref().map(|oauth| oauth.token_url.as_str()))
         .chain(
             config
-                .oauth
-                .as_ref()
+                .explicit_oauth()
+                .map(|oauth| oauth.token_url.as_str()),
+        )
+        .chain(
+            config
+                .explicit_oauth()
                 .and_then(|oauth| oauth.device_authorization_url.as_deref()),
         )
         .filter_map(|endpoint| endpoint.parse().ok());
@@ -234,7 +308,7 @@ impl ConfigServerSource {
         })?;
         Self::new(
             base_url,
-            config.oauth.map(|oauth| *oauth),
+            config.explicit_oauth().cloned(),
             codex_home,
             factory,
         )
@@ -369,9 +443,7 @@ fn auth_io_error(error: std::io::Error) -> CloudConfigBundleLoadError {
         .and_then(|source| source.downcast_ref::<OAuthSessionError>())
         == Some(&OAuthSessionError::LoginRequired)
     {
-        CloudConfigBundleLoadError::new(
-            CloudConfigBundleLoadErrorCode::Auth,
-            /*status_code*/ None,
+        CloudConfigBundleLoadError::login_required(
             "Sign in to the configuration server to load your organization's settings",
         )
     } else {

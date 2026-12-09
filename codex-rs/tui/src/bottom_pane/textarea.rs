@@ -1,5 +1,7 @@
 //! The textarea owns editable composer text, placeholder elements, cursor/wrap state, and a
 //! single-entry kill buffer, including atomic ranges; rich payloads remain composer-owned.
+//! A pending image reservation follows nonoverlapping edits with left affinity at its boundary;
+//! overlapping edits and whole-buffer replacements invalidate it.
 //! Single-line inputs ignore line breaks and scroll horizontally.
 //!
 //! Whole-buffer replacement APIs intentionally rebuild only the visible draft state. They clear
@@ -56,6 +58,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod editing;
 mod hyperlinks;
 mod mouse;
+mod paste_anchor;
 pub(in crate::bottom_pane) mod register;
 mod single_line;
 mod vim;
@@ -143,6 +146,7 @@ pub(crate) struct TextElementSnapshot {
 /// will appear to restore stale text from the user's perspective.
 #[derive(Debug)]
 pub(crate) struct TextArea {
+    paste_anchor: Option<paste_anchor::PasteAnchor>,
     prefix_insertion_revision: u64,
     text: String,
     single_line: bool,
@@ -216,6 +220,7 @@ impl TextArea {
     pub fn new() -> Self {
         let defaults = RuntimeKeymap::defaults();
         Self {
+            paste_anchor: None,
             text: String::new(),
             prefix_insertion_revision: 0,
             single_line: false,
@@ -278,6 +283,7 @@ impl TextArea {
     }
 
     fn set_text_inner(&mut self, text: &str, elements: Option<&[UserTextElement]>) {
+        self.paste_anchor = None;
         let filtered = self.filter_line_breaks(text);
         let text = filtered.as_ref();
         self.mouse_selection = None;
@@ -486,6 +492,7 @@ impl TextArea {
         if pos == 0 && !text.is_empty() {
             self.prefix_insertion_revision = self.prefix_insertion_revision.wrapping_add(1);
         }
+        self.edit_paste_anchor(pos..pos, text.len());
         self.text.insert_str(pos, text);
         self.wrap_cache.replace(None);
         if pos <= self.cursor_pos {
@@ -523,6 +530,7 @@ impl TextArea {
         if start == 0 && !text.is_empty() {
             self.prefix_insertion_revision = self.prefix_insertion_revision.wrapping_add(1);
         }
+        self.edit_paste_anchor(range.clone(), text.len());
         self.text.replace_range(range, text);
         self.wrap_cache.replace(None);
         self.preferred_col = None;
@@ -1762,7 +1770,8 @@ impl TextArea {
         let inserted_len = new.len();
         let diff = inserted_len as isize - removed_len as isize;
 
-        self.mouse_selection = None;
+        self.shift_selection_origin(end, diff);
+        self.edit_paste_anchor(range.clone(), new.len());
         self.text.replace_range(range, new);
         self.wrap_cache.replace(None);
         self.preferred_col = None;
@@ -2639,22 +2648,24 @@ mod tests {
     }
 
     #[test]
-    fn vim_normal_arrow_keys_move_cursor() {
+    fn vim_normal_arrows_and_hjkl_move_cursor() {
         let mut t = ta_with("ab\ncd");
         t.set_cursor(/*pos*/ 1);
         t.set_vim_enabled(/*enabled*/ true);
 
-        t.input(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-        assert_eq!(t.cursor(), 2);
-
-        t.input(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(t.cursor(), 5);
-
-        t.input(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-        assert_eq!(t.cursor(), 4);
-
-        t.input(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(t.cursor(), 1);
+        for (key, cursor) in [
+            (KeyCode::Right, 2),
+            (KeyCode::Down, 5),
+            (KeyCode::Left, 4),
+            (KeyCode::Up, 1),
+            (KeyCode::Char('l'), 2),
+            (KeyCode::Char('j'), 5),
+            (KeyCode::Char('h'), 4),
+            (KeyCode::Char('k'), 1),
+        ] {
+            t.input(KeyEvent::new(key, KeyModifiers::NONE));
+            assert_eq!(t.cursor(), cursor, "{key:?}");
+        }
     }
 
     #[test]

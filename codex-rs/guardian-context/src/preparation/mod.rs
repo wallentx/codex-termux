@@ -15,6 +15,7 @@ use crate::ComposedContext;
 use crate::ContextPresentation;
 use crate::ContextSection;
 use crate::ElasticBudgetConfig;
+use crate::ElasticSection;
 use crate::GuardianRootMessage;
 use crate::PlannedAction;
 use crate::PlannedActionKind;
@@ -76,14 +77,14 @@ pub fn prepare_context(
     budgeting: ContextBudgeting,
     reviewer_history: &[ResponseItemEnvelope],
 ) -> Result<ComposedContext, SectionError> {
-    prepare_context_with_async_caps(
+    prepare_context_with_caps(
         context,
         profile,
         entry_number_offset,
         presentation,
         budgeting,
         reviewer_history,
-        /*async_elastic*/ None,
+        /*elastic*/ None,
     )
 }
 
@@ -101,7 +102,7 @@ pub fn prepare_async_context(
     } else {
         ContextBudgeting::Fixed
     };
-    prepare_context_with_async_caps(
+    prepare_context_with_caps(
         Cow::Borrowed(context),
         profile,
         entry_number_offset,
@@ -112,14 +113,14 @@ pub fn prepare_async_context(
     )
 }
 
-fn prepare_context_with_async_caps(
+fn prepare_context_with_caps(
     context: Cow<'_, CollectedContext>,
     profile: &ContextProfile,
     entry_number_offset: usize,
     presentation: ContextPresentation<'_>,
     budgeting: ContextBudgeting,
     reviewer_history: &[ResponseItemEnvelope],
-    async_elastic: Option<&ElasticBudgetConfig>,
+    elastic: Option<&ElasticBudgetConfig>,
 ) -> Result<ComposedContext, SectionError> {
     let (target, placeholder) = match &presentation {
         ContextPresentation::SyncFull { .. } => (
@@ -190,6 +191,7 @@ fn prepare_context_with_async_caps(
         transcript::prepare_heartbeats(entries, entry_number_offset),
         entry_number_offset,
         budgeting,
+        elastic,
     );
     if entries.len() == entry_number_offset
         && let Some(placeholder) = placeholder
@@ -224,11 +226,15 @@ fn prepare_context_with_async_caps(
         *enclosing_call = Some(evidence);
     }
     context.retain_new_reviews(reviewer_history);
-    if let Some(config) = async_elastic {
+    if target == crate::ContextTarget::Async
+        && let Some(config) = elastic
+    {
         async_entries::apply(&mut context, config, &mut transcript.truncations);
     }
-    prepare_sections(&mut context, budgeting)?;
-    context.compose_prepared(presentation, transcript)
+    prepare_sections(&mut context, budgeting, &mut transcript.truncated)?;
+    let mut context = context.compose_prepared(presentation, transcript)?;
+    context.frame_native_agent_actions = profile.transcript.options.frame_native_agent_actions;
+    Ok(context)
 }
 
 /// Applies request section policy to the original collection snapshot.
@@ -236,6 +242,7 @@ fn prepare_context_with_async_caps(
 pub(crate) fn prepare_sections(
     context: &mut CollectedContext,
     budgeting: ContextBudgeting,
+    truncated: &mut crate::TruncatedBytes,
 ) -> Result<(), SectionError> {
     if budgeting == ContextBudgeting::Fixed {
         for section in &context.sections {
@@ -261,12 +268,22 @@ pub(crate) fn prepare_sections(
                     if item.kind == RetainedInstructionKind::UserInstruction
                         && item.content.len() > max_bytes
                     {
+                        truncated.record_item(
+                            ElasticSection::RetainedUserInstructions,
+                            item.content.len(),
+                            /*retained*/ 0,
+                        );
                         user_omitted = true;
                         return false;
                     }
                     if item.kind == RetainedInstructionKind::AssistantContext
                         && !assistant_fits(item.original_assistant_bytes, item.content.len())
                     {
+                        truncated.record_item(
+                            ElasticSection::RetainedUserInstructions,
+                            item.content.len(),
+                            /*retained*/ 0,
+                        );
                         assistant_omitted = true;
                         return false;
                     }
@@ -318,7 +335,14 @@ pub(crate) fn prepare_sections(
                 let mut omitted = false;
                 items.retain(|item| {
                     let keep = item.answer_bytes.is_none_or(answer_fits);
-                    omitted |= !keep;
+                    if !keep {
+                        truncated.record_item(
+                            ElasticSection::TrustedUserAnswers,
+                            item.text.len(),
+                            /*retained*/ 0,
+                        );
+                        omitted = true;
+                    }
                     keep
                 });
                 let notice = GuardianRootMessage::IncompleteVerifiedAnswers.render();
@@ -366,22 +390,33 @@ pub(crate) fn prepare_sections(
         if let ContextSection::PlannedAction(action) = section {
             if budgeting == ContextBudgeting::Fixed {
                 action.reason = action.reason.take().map(|reason| {
-                    codex_utils_output_truncation::truncate_text(
+                    let capped = codex_utils_output_truncation::truncate_text(
                         &reason,
                         codex_utils_output_truncation::TruncationPolicy::Tokens(
                             MAX_APPROVAL_REASON_TOKENS,
                         ),
-                    )
+                    );
+                    truncated.record_item(
+                        ElasticSection::PlannedAction,
+                        reason.len(),
+                        capped.len(),
+                    );
+                    capped
                 });
             }
             if let Some(descriptions) = &mut action.tool_descriptions {
                 descriptions.tool = descriptions.tool.replace("</", "<\\/");
                 descriptions.connector = descriptions.connector.replace("</", "<\\/");
                 if budgeting == ContextBudgeting::Fixed {
-                    descriptions.tool =
-                        crate::truncate_text(&descriptions.tool, MAX_DESCRIPTION_TOKENS);
-                    descriptions.connector =
-                        crate::truncate_text(&descriptions.connector, MAX_DESCRIPTION_TOKENS);
+                    for text in [&mut descriptions.tool, &mut descriptions.connector] {
+                        let capped = crate::truncate_text(text, MAX_DESCRIPTION_TOKENS);
+                        truncated.record_item(
+                            ElasticSection::PlannedAction,
+                            text.len(),
+                            capped.len(),
+                        );
+                        *text = capped;
+                    }
                 }
                 let tool = &descriptions.tool;
                 let connector = &descriptions.connector;
@@ -408,7 +443,8 @@ pub(crate) fn answer_fits(bytes: usize) -> bool {
 
 const GUARDIAN_MAX_IMAGE_ITEM_TOKENS: i64 = 10_000;
 
-/// Prepares new images and applies the existing prompt cap and remaining model headroom.
+/// Prepares new images and applies the prompt cap and remaining model headroom.
+/// In Fixed mode, overflow leaves only the last image in prompt order if it fits.
 pub async fn prepare_sync_images<'a, HistoryCost>(
     context: &mut ComposedContext,
     history: impl IntoIterator<Item = &'a ResponseItem>,
@@ -429,16 +465,30 @@ pub async fn prepare_sync_images<'a, HistoryCost>(
     }
     let mut image_budget = None;
     if let Some(context_window) = context_window {
-        context.retain_new_images(history, prepare_image);
-        let prompt_tokens = context
-            .clone()
-            .into_messages()
-            .iter()
-            .map(estimate_tokens)
-            .fold(0i64, i64::saturating_add);
+        let mut images_remaining = context.retain_new_images(history, prepare_image);
+        let estimate_prompt_tokens = |context: &ComposedContext| {
+            // Budget for replay even if a later delivery attempt deduplicates the call.
+            let mut estimate = context.clone();
+            if estimate.frame_native_agent_actions {
+                estimate.frame_native_agent_action();
+            }
+            estimate
+                .into_messages()
+                .iter()
+                .map(estimate_tokens)
+                .fold(0i64, i64::saturating_add)
+        };
+        let mut prompt_tokens = estimate_prompt_tokens(context);
         let history_tokens = measure_history_tokens().await;
         let max_prompt_tokens =
             GUARDIAN_MAX_IMAGE_ITEM_TOKENS.min(context_window.saturating_sub(history_tokens));
+        if prompt_tokens > max_prompt_tokens && images_remaining > 1 {
+            context.retain_images(|_, _| {
+                images_remaining -= 1;
+                images_remaining == 0
+            });
+            prompt_tokens = estimate_prompt_tokens(context);
+        }
         if prompt_tokens <= max_prompt_tokens {
             image_budget = Some(FixedImageBudget {
                 max_prompt_tokens,
@@ -477,7 +527,7 @@ pub trait SyncImagePreparer: Sync {
 /// Image capability is independent of the model context window used for all evidence.
 pub struct SyncPreparation<'a> {
     /// Fixed remains the production default until elastic rollout is enabled.
-    pub budgeting: ContextBudgeting,
+    pub elastic: Option<&'a ElasticBudgetConfig>,
     pub reviewer_history: &'a [ResponseItemEnvelope],
     pub context_window: Option<i64>,
     pub history_tokens: i64,
@@ -502,15 +552,21 @@ pub async fn prepare_sync_context_with_facts(
             section: "sync_preparation",
         });
     }
-    let mut context = prepare_context(
+    let budgeting = if preparation.elastic.is_some() {
+        ContextBudgeting::Elastic
+    } else {
+        ContextBudgeting::Fixed
+    };
+    let mut context = prepare_context_with_caps(
         Cow::Owned(context),
         profile,
         entry_number_offset,
         presentation,
-        preparation.budgeting,
+        budgeting,
         preparation.reviewer_history,
+        preparation.elastic,
     )?;
-    if preparation.budgeting == ContextBudgeting::Elastic && !preparation.supports_images {
+    if budgeting == ContextBudgeting::Elastic && !preparation.supports_images {
         context.retain_images(|_, _| false);
     } else if context
         .section_costs()
@@ -528,7 +584,7 @@ pub async fn prepare_sync_context_with_facts(
             |image, detail| preparation.image_preparer.prepare(image, detail),
             preparation.estimate_tokens,
             || std::future::ready(preparation.history_tokens),
-            preparation.budgeting,
+            budgeting,
         )
         .await;
     }

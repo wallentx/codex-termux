@@ -14,9 +14,11 @@ use crate::environment_selection::TurnEnvironmentState;
 use crate::function_tool::FunctionCallError;
 use crate::init_state_db;
 use crate::local_agent_graph_store_from_state_db;
+use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use crate::session::tests::make_session_and_context_with_auth_config_home_and_rx;
+use crate::session::tests::make_session_and_context_with_rx;
 use crate::session::tests::update_selected_settings_for_test;
 use crate::session::tests::update_turn_settings_for_test;
 use crate::session::turn_context::TurnContext;
@@ -99,6 +101,12 @@ fn set_agent_control(
     session.services.agent_control = Arc::new(control);
 }
 
+fn bind_session_to_thread(session: &mut Session, thread: &crate::CodexThread) {
+    session.services.local_agent_runtime = thread.session.services.local_agent_runtime.clone();
+    session.services.agent_control = Arc::clone(&thread.session.services.agent_control);
+    session.thread_id = thread.session.thread_id;
+}
+
 fn invocation(
     session: Arc<crate::session::session::Session>,
     turn: Arc<TurnContext>,
@@ -112,7 +120,7 @@ fn invocation(
         turn,
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(Mutex::new(TurnDiffTracker::default())),
-        call_id: "call-1".to_string(),
+        call_id: "call-1".into(),
         tool_name: codex_tools::ToolName::plain(tool_name),
         source: crate::tools::context::ToolCallSource::Direct,
         payload,
@@ -543,9 +551,13 @@ async fn spawn_agent_service_tier_uses_root_preference_when_root_model_cannot_su
     assert_eq!(root.thread.config_snapshot().await.service_tier, None);
 
     config.model = Some("gpt-5.5".to_string());
-    apply_spawn_agent_service_tier(root.thread.session.as_ref(), &mut config)
-        .await
-        .expect("root preference should be resolved against the child model");
+    apply_spawn_agent_service_tier(
+        root.thread.session.as_ref(),
+        &mut config,
+        /*requested*/ None,
+    )
+    .await
+    .expect("root preference should be resolved against the child model");
 
     assert_eq!(
         config.service_tier,
@@ -594,10 +606,13 @@ async fn spawn_agent_service_tier_inheritance_uses_root_preference_and_child_mod
                 Arc::new(session),
                 Arc::new(turn),
                 "spawn_agent",
-                function_payload(json!({"message": "inspect this repo"})),
+                function_payload(json!({
+                    "message": "inspect this repo",
+                    "service_tier": "default"
+                })),
             ))
             .await
-            .expect("spawn_agent should inherit a supported parent service tier");
+            .expect("spawn_agent should ignore a tier argument by default");
         let (content, _) = expect_text_output(output);
         let result: SpawnAgentResult =
             serde_json::from_str(&content).expect("spawn_agent result should be json");
@@ -2625,13 +2640,13 @@ async fn send_input_reports_missing_agent() {
 async fn send_input_interrupts_before_prompt() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let invocation = invocation(
         Arc::new(session),
         Arc::new(turn),
@@ -2674,13 +2689,13 @@ async fn send_input_interrupts_before_prompt() {
 async fn send_input_accepts_structured_items() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let invocation = invocation(
         Arc::new(session),
         Arc::new(turn),
@@ -2763,13 +2778,13 @@ async fn resume_agent_reports_missing_agent() {
 async fn resume_agent_noops_for_active_agent() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let status_before = manager.agent_control().get_status(agent_id).await;
     let invocation = invocation(
         Arc::new(session),
@@ -2802,7 +2817,6 @@ async fn resume_agent_noops_for_active_agent() {
 async fn resume_agent_restores_closed_agent_and_accepts_send_input() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .resume_thread_with_history(
@@ -2828,6 +2842,7 @@ async fn resume_agent_restores_closed_agent_and_accepts_send_input() {
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let _ = manager
         .agent_control()
         .shutdown_live_agent(agent_id)
@@ -3308,18 +3323,20 @@ async fn multi_agent_v2_wait_agent_accepts_explicit_timeout_at_configured_max() 
 }
 
 #[tokio::test]
-async fn wait_agent_returns_not_found_for_missing_agents() {
-    let (mut session, turn) = make_session_and_context().await;
+async fn wait_agent_hides_foreign_targets_from_events() {
+    let (session, turn, events) = make_session_and_context_with_rx().await;
+    let mut session = Arc::into_inner(session).expect("test session");
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
-    let id_a = ThreadId::new();
-    let id_b = ThreadId::new();
+    let start = || manager.start_thread(StartThreadOptions::new(turn.config.as_ref().clone()));
+    let owned = start().await.expect("start owned thread");
+    let foreign = start().await.expect("start foreign thread");
+    bind_session_to_thread(&mut session, &owned.thread);
     let invocation = invocation(
         Arc::new(session),
-        Arc::new(turn),
+        turn,
         "wait_agent",
         function_payload(json!({
-            "targets": [id_a.to_string(), id_b.to_string()],
+            "targets": [owned.thread_id, foreign.thread_id],
             "timeout_ms": 10_000
         })),
     );
@@ -3333,27 +3350,42 @@ async fn wait_agent_returns_not_found_for_missing_agents() {
     assert_eq!(
         result,
         wait::WaitAgentResult {
-            status: HashMap::from([
-                (id_a.to_string(), AgentStatus::NotFound),
-                (id_b.to_string(), AgentStatus::NotFound),
-            ]),
+            status: HashMap::from([(foreign.thread_id.to_string(), AgentStatus::NotFound)]),
             timed_out: false
         }
     );
     assert_eq!(success, None);
+    let mut items =
+        std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| match event.msg {
+            EventMsg::ItemStarted(event) => Some(event.item),
+            EventMsg::ItemCompleted(event) => Some(event.item),
+            _ => None,
+        });
+    let (Some(TurnItem::CollabAgentToolCall(start)), Some(TurnItem::CollabAgentToolCall(end))) =
+        (items.next(), items.next())
+    else {
+        panic!("expected wait start and completion");
+    };
+    assert_eq!(start.receiver_thread_ids, vec![owned.thread_id]);
+    let owned_id = owned.thread_id;
+    assert!(matches!(start.receiver_agents.as_slice(), [agent] if agent.thread_id == owned_id));
+    assert_eq!(end.status, CollabAgentToolCallStatus::Failed);
+    assert!(end.receiver_thread_ids.is_empty());
+    assert!(end.receiver_agents.is_empty());
+    assert!(end.agents_states.is_empty());
 }
 
 #[tokio::test]
 async fn wait_agent_times_out_when_status_is_not_final() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let invocation = invocation(
         Arc::new(session),
         Arc::new(turn),
@@ -3390,13 +3422,13 @@ async fn wait_agent_times_out_when_status_is_not_final() {
 async fn wait_agent_clamps_short_timeouts_to_minimum() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let invocation = invocation(
         Arc::new(session),
         Arc::new(turn),
@@ -3428,13 +3460,13 @@ async fn wait_agent_clamps_short_timeouts_to_minimum() {
 async fn wait_agent_returns_final_status_without_timeout() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let mut status_rx = thread.thread.subscribe_status();
 
     let _ = thread
@@ -4332,13 +4364,13 @@ async fn multi_agent_v2_interrupt_agent_rejects_self_target_by_task_name() {
 async fn close_agent_submits_shutdown_and_returns_previous_status() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let status_before = manager.agent_control().get_status(agent_id).await;
 
     let invocation = invocation(
@@ -4419,7 +4451,7 @@ async fn tool_handlers_cascade_close_and_resume_and_keep_explicitly_closed_subtr
     let parent_turn = parent_session.new_default_turn().await;
     let mut owner_config = parent_turn
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .expect("parent should have an environment")
         .config()
         .clone();
@@ -4568,11 +4600,6 @@ async fn tool_handlers_cascade_close_and_resume_and_keep_explicitly_closed_subtr
         AgentStatus::NotFound
     );
 
-    let operator = manager
-        .start_thread(StartThreadOptions::new(config.clone()))
-        .await
-        .expect("operator thread should start");
-    let operator_session = operator.thread.session.clone();
     let _ = manager
         .agent_control()
         .shutdown_live_agent(parent_thread_id)
@@ -4585,8 +4612,8 @@ async fn tool_handlers_cascade_close_and_resume_and_keep_explicitly_closed_subtr
 
     let parent_resume_output = ResumeAgentHandler
         .handle(invocation(
-            operator_session,
-            operator.thread.session.new_default_turn().await,
+            parent_session.clone(),
+            parent_session.new_default_turn().await,
             "resume_agent",
             function_payload(json!({"id": parent_thread_id.to_string()})),
         ))

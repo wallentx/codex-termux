@@ -114,10 +114,10 @@ async fn exec_command_with_tty(
                 &request,
                 /*tool_ctx*/ None,
                 codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
-                /*network_policy_decider*/ None,
+                codex_exec_server::ExecStartOptions::default(),
                 tty,
                 turn.initial_environments
-                    .primary()
+                    .resolve_env(/*target*/ None)
                     .expect("turn environment")
                     .environment()
                     .as_ref(),
@@ -145,7 +145,7 @@ async fn exec_command_with_tty(
             environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_string(),
             permissions: TerminalPermissions::for_launch(
                 turn.initial_environments
-                    .primary()
+                    .resolve_env(/*target*/ None)
                     .expect("turn environment"),
                 turn,
                 TerminalSandboxSource::Native,
@@ -617,7 +617,7 @@ async fn terminating_initial_exec_command_rechecks_initial_response_state() -> a
             environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_string(),
             permissions: TerminalPermissions::for_launch(
                 turn.initial_environments
-                    .primary()
+                    .resolve_env(/*target*/ None)
                     .expect("turn environment"),
                 &turn,
                 TerminalSandboxSource::Native,
@@ -707,7 +707,7 @@ async fn terminating_during_stdin_poll_returns_exited_response(
             environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_string(),
             permissions: TerminalPermissions::for_launch(
                 turn.initial_environments
-                    .primary()
+                    .resolve_env(/*target*/ None)
                     .expect("turn environment"),
                 &turn,
                 TerminalSandboxSource::Native,
@@ -847,7 +847,7 @@ async fn completed_local_commands_preserve_exit_code(tty: bool) -> anyhow::Resul
             &request,
             /*tool_ctx*/ None,
             codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
-            /*network_policy_decider*/ None,
+            codex_exec_server::ExecStartOptions::default(),
             tty,
             &environment,
         )
@@ -889,7 +889,7 @@ async fn unified_exec_uses_remote_exec_server_when_configured() -> anyhow::Resul
             &request,
             /*tool_ctx*/ None,
             codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
-            /*network_policy_decider*/ None,
+            codex_exec_server::ExecStartOptions::default(),
             /*tty*/ true,
             remote_test_env.environment(),
         )
@@ -947,7 +947,7 @@ async fn stdin_approval_preserves_the_reviewed_terminal() -> anyhow::Result<()> 
         let entry = store.processes.get_mut(&process_id).unwrap();
         entry.permissions = TerminalPermissions::for_launch(
             turn.initial_environments
-                .primary()
+                .resolve_env(/*target*/ None)
                 .expect("turn environment"),
             &turn,
             TerminalSandboxSource::Native,
@@ -992,7 +992,7 @@ async fn stdin_approval_preserves_the_reviewed_terminal() -> anyhow::Result<()> 
         .unwrap()
         .environment_id = turn
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .unwrap()
         .selection
         .environment_id

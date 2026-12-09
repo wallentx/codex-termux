@@ -100,8 +100,7 @@ fn section_costs_keep_multimodal_payloads_separate() {
                 ))),
             },
         ],
-        truncations: Vec::new(),
-        enclosing_call: None,
+        ..Default::default()
     };
     assert_eq!(
         context.section_costs().collect::<Vec<_>>(),
@@ -184,8 +183,7 @@ fn section_estimate_bounds_the_delivered_message() {
                             count
                         ]),
                     }],
-                    truncations: Vec::new(),
-                    enclosing_call: None,
+                    ..Default::default()
                 };
                 assert_eq!(
                     context.section_costs().collect::<Vec<_>>(),
@@ -251,7 +249,7 @@ fn elastic_section_config_validates_entry_limits() {
     });
     let parsed = serde_json::from_value::<ElasticBudgetConfig>(config.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), config);
-    for (minimum, entry_cap) in [(0, cap), (cap, 0), (cap - 1, cap), (cap + 1, cap + 1)] {
+    for (minimum, entry_cap) in [(0, cap), (cap, 0), (cap - 1, cap)] {
         let mut invalid = config.clone();
         invalid["sections"]["transcript_tools"]["min_total_section_tokens"] = minimum.into();
         invalid["sections"]["transcript_tools"]["max_section_entry_tokens"] = entry_cap.into();

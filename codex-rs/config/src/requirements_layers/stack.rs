@@ -87,7 +87,7 @@ impl From<RequirementsCompositionError> for io::Error {
 pub fn compose_requirements(
     layers: impl IntoIterator<Item = RequirementsLayerEntry>,
 ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
-    compose_requirements_with_hostname_resolver(layers, crate::host_name)
+    compose_requirements_with_config_server(layers, /*resolution*/ None)
 }
 
 /// Composes requirements using an explicitly supplied execution-host hostname.
@@ -96,8 +96,9 @@ pub fn compose_requirements_for_hostname(
     hostname: Option<&str>,
 ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
     let hostname = hostname.map(str::to_string);
-    compose_requirements_with_hostname_resolver_and_hook_directory(
+    compose_requirements_with_hostname_resolver(
         layers,
+        /*resolution*/ None,
         move || hostname.clone(),
         HookDirectoryField::current_platform(),
     )
@@ -110,26 +111,29 @@ pub(super) fn compose_requirements_for_hostname_and_hook_directory(
     hook_directory_field: HookDirectoryField,
 ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
     let hostname = hostname.map(str::to_string);
-    compose_requirements_with_hostname_resolver_and_hook_directory(
+    compose_requirements_with_hostname_resolver(
         layers,
+        /*resolution*/ None,
         move || hostname.clone(),
         hook_directory_field,
     )
 }
 
-fn compose_requirements_with_hostname_resolver(
+pub(crate) fn compose_requirements_with_config_server(
     layers: impl IntoIterator<Item = RequirementsLayerEntry>,
-    hostname_resolver: impl Fn() -> Option<String>,
+    resolution: Option<&crate::ConfigServerResolution>,
 ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
-    compose_requirements_with_hostname_resolver_and_hook_directory(
+    compose_requirements_with_hostname_resolver(
         layers,
-        hostname_resolver,
+        resolution,
+        crate::host_name,
         HookDirectoryField::current_platform(),
     )
 }
 
-fn compose_requirements_with_hostname_resolver_and_hook_directory(
+fn compose_requirements_with_hostname_resolver(
     layers: impl IntoIterator<Item = RequirementsLayerEntry>,
+    resolution: Option<&crate::ConfigServerResolution>,
     hostname_resolver: impl Fn() -> Option<String>,
     hook_directory_field: HookDirectoryField,
 ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
@@ -141,7 +145,7 @@ fn compose_requirements_with_hostname_resolver_and_hook_directory(
     for layer in layers {
         stack.add_layer(layer, &cached_hostname_resolver)?;
     }
-    stack.compose()
+    stack.compose(resolution)
 }
 
 struct RequirementsLayerStack {
@@ -171,12 +175,14 @@ impl RequirementsLayerStack {
 
     fn compose(
         self,
+        resolution: Option<&crate::ConfigServerResolution>,
     ) -> Result<Option<ConfigRequirementsWithSources>, RequirementsCompositionError> {
         let Self {
             mut layers,
             hook_directory_field,
         } = self;
 
+        super::gateway::expand(&mut layers, resolution)?;
         let network = super::network::compose(&mut layers)?;
         let mut merged_toml = TomlValue::Table(toml::map::Map::new());
         for layer in &layers {
@@ -264,6 +270,7 @@ fn populate_merged_regular_fields_with_sources(
     // Destructure without `..` so every new requirements field must choose
     // whether it belongs in the regular TOML merge path or in a special merger.
     let ConfigRequirementsToml {
+        gateway: _,
         config_server,
         allowed_login_methods,
         allowed_chatgpt_workspaces,
@@ -288,6 +295,7 @@ fn populate_merged_regular_fields_with_sources(
         allow_managed_hooks_only,
         allow_browser_and_computer_use,
         allow_appshots,
+        allow_local,
         allow_remote_control,
         computer_use,
         browser_use,
@@ -350,6 +358,7 @@ fn populate_merged_regular_fields_with_sources(
         &["allow_browser_and_computer_use"]
     );
     set_sourced!(allow_appshots, &["allow_appshots"]);
+    set_sourced!(allow_local, &["allow_local"]);
     set_sourced!(allow_remote_control, &["allow_remote_control"]);
     set_sourced!(auto_review, &["auto_review"]);
     set_sourced!(computer_use, &["computer_use"]);

@@ -5,6 +5,7 @@ use anyhow::ensure;
 use clap::Parser;
 use codex_app_server_protocol::PluginAuthPolicy;
 use codex_app_server_protocol::PluginInstallPolicy;
+use codex_config::types::PluginsConfigToml;
 use codex_core::config::Config;
 use codex_core::config::ConfigOverrides;
 use codex_core::config::LoaderOverrides;
@@ -31,6 +32,7 @@ use codex_core_plugins::remote::RemoteMarketplace;
 use codex_core_plugins::remote::RemoteMarketplaceSource;
 use codex_core_plugins::remote::RemotePluginCatalogCacheMode;
 use codex_core_plugins::remote::RemotePluginSummary;
+use codex_core_plugins::remote_bundle::with_archive_verification_telemetry;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_plugin::PluginId;
@@ -44,6 +46,10 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tracing::Dispatch;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
 
 use crate::cloud_config;
 use crate::marketplace_cmd::MarketplaceCli;
@@ -170,20 +176,34 @@ pub async fn run_plugin_add(overrides: &CliConfigOverrides, args: AddPluginArgs)
             .await?;
         }
         let plugin = resolve_remote_plugin(listing.marketplaces, &selection)?;
-        context
-            .manager
-            .install_remote_plugin(
-                &context.plugins_input,
-                context.auth.as_ref(),
-                RemotePluginInstallRequest {
-                    marketplace_name: selection.marketplace_name,
-                    remote_plugin_id: plugin.remote_plugin_id,
-                    install_attempt_id: None,
-                },
-                /*on_effective_plugins_changed*/ None,
+        let install = context.manager.install_remote_plugin(
+            &context.plugins_input,
+            context.auth.as_ref(),
+            RemotePluginInstallRequest {
+                marketplace_name: selection.marketplace_name,
+                remote_plugin_id: plugin.remote_plugin_id,
+                install_attempt_id: None,
+            },
+            /*on_effective_plugins_changed*/ None,
+        );
+        with_archive_verification_telemetry(install, |event_name| {
+            let provider = codex_core::otel_init::build_provider(
+                &context.config,
+                env!("CARGO_PKG_VERSION"),
+                /*service_name_override*/ None,
+                /*default_analytics_enabled*/ false,
             )
-            .await?
-            .installed
+            .ok()
+            .flatten()?;
+            let dispatch = provider.logger_layer().map(|logger| {
+                let logger =
+                    logger.with_filter(filter_fn(move |metadata| metadata.name() == event_name));
+                Dispatch::new(tracing_subscriber::registry().with(logger))
+            });
+            Some((provider, dispatch))
+        })
+        .await?
+        .installed
     } else {
         let marketplace = find_marketplace_for_plugin(
             &context.manager,
@@ -293,12 +313,9 @@ pub async fn run_plugin_list(overrides: &CliConfigOverrides, args: ListPluginsAr
                 path: Some(marketplace.path),
             }
         })
-        .chain(
-            remote_listing
-                .marketplaces
-                .into_iter()
-                .map(PluginListMarketplace::from),
-        )
+        .chain(remote_listing.marketplaces.into_iter().map(|marketplace| {
+            PluginListMarketplace::from_remote(marketplace, &plugins_input.plugins)
+        }))
         .filter(|marketplace| {
             args.marketplace_name
                 .as_ref()
@@ -439,14 +456,15 @@ struct PluginListMarketplace {
     plugins: Vec<PluginListEntry>,
 }
 
-impl From<RemoteMarketplace> for PluginListMarketplace {
-    fn from(marketplace: RemoteMarketplace) -> Self {
+impl PluginListMarketplace {
+    fn from_remote(marketplace: RemoteMarketplace, plugin_policy: &PluginsConfigToml) -> Self {
         Self {
             plugins: marketplace
                 .plugins
                 .into_iter()
                 .map(|plugin| {
                     let version = plugin.local_version.or(plugin.version);
+                    let enabled = plugin.enabled && plugin_policy.allows_plugin(&plugin.id);
                     PluginListEntry {
                         plugin_id: plugin.id,
                         name: plugin.name,
@@ -454,7 +472,7 @@ impl From<RemoteMarketplace> for PluginListMarketplace {
                         display_version: version.clone(),
                         version,
                         installed: plugin.installed,
-                        enabled: plugin.enabled,
+                        enabled,
                         source: JsonPluginSource::Remote {
                             id: plugin.remote_plugin_id,
                         },
@@ -764,6 +782,8 @@ struct PluginCommandContext {
     plugins_input: PluginsConfigInput,
     manager: Arc<PluginsManager>,
     auth: Option<CodexAuth>,
+    // Keep the shared CLI dispatcher's stack frame small enough for interactive commands.
+    config: Box<Config>,
 }
 
 async fn load_plugin_command_context(
@@ -774,6 +794,7 @@ async fn load_plugin_command_context(
         overrides,
         LoaderOverrides::default(),
         ConfigOverrides::default(),
+        /*resolution*/ None,
     )
     .await?
     .build()
@@ -802,6 +823,7 @@ async fn plugin_command_context_from_config(
         plugins_input,
         manager,
         auth,
+        config: Box::new(config),
     })
 }
 

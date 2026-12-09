@@ -9,6 +9,8 @@ use std::time::UNIX_EPOCH;
 use codex_analytics::IncompleteReason;
 use codex_analytics::TurnProfile;
 use codex_direct_tool_timing::DirectToolTimings;
+use codex_otel::SessionTelemetry;
+use codex_otel::TURN_PRE_SAMPLING_DURATION_METRIC;
 use codex_otel::TURN_TTFM_DURATION_METRIC;
 use codex_protocol::ThreadId;
 use codex_protocol::items::TurnItem;
@@ -92,6 +94,7 @@ pub(crate) struct TurnTimingState {
     state: Mutex<TurnTimingStateInner>,
     profile: StdMutex<TurnProfileState>,
     critical_path_metrics: std::sync::OnceLock<()>,
+    milestone_watches: std::sync::OnceLock<Box<milestones::BoundMilestoneWatches>>,
 }
 
 #[derive(Debug, Default)]
@@ -105,6 +108,8 @@ struct TurnTimingStateInner {
     first_message_at: Option<Instant>,
 }
 
+type WorldStateWaits = HashMap<&'static str, Duration>;
+
 #[derive(Debug, Default)]
 struct TurnProfileState {
     capture_enabled: bool,
@@ -113,8 +118,10 @@ struct TurnProfileState {
     tool_dependency: Option<CriticalPath>,
     started_at: Option<Instant>,
     last_transition_at: Option<Instant>,
+    last_milestone_at: Option<Instant>,
     active_phase: Option<TurnProfilePhase>,
     seen_sampling: bool,
+    world_state_waits: WorldStateWaits,
     before_first_sampling: Duration,
     sampling: Duration,
     compaction: Duration,
@@ -243,8 +250,34 @@ impl TurnTimingState {
             .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
     }
 
-    pub(crate) fn begin_sampling(self: &Arc<Self>) -> TurnProfileTimingGuard {
-        let active = self.profile_state().begin_sampling(Instant::now());
+    pub(crate) fn add_world_state_wait(&self, contributor: &'static str, duration: Duration) {
+        let mut state = self.profile_state();
+        if !state.seen_sampling {
+            *state.world_state_waits.entry(contributor).or_default() += duration;
+        }
+    }
+
+    pub(crate) fn begin_sampling(
+        self: &Arc<Self>,
+        telemetry: &SessionTelemetry,
+    ) -> TurnProfileTimingGuard {
+        let pre_sampling = self.profile_state().begin_sampling(Instant::now());
+        let active = pre_sampling.is_some();
+        if let Some((is_first_sampling_request, duration, waits)) = pre_sampling {
+            for (contributor, wait) in waits {
+                telemetry.record_world_state_wait(contributor, wait);
+            }
+            let label_value = if is_first_sampling_request {
+                "true"
+            } else {
+                "false"
+            };
+            telemetry.record_duration(
+                TURN_PRE_SAMPLING_DURATION_METRIC,
+                duration,
+                &[("is_first_sampling_request", label_value)],
+            );
+        }
         TurnProfileTimingGuard {
             timing: Arc::clone(self),
             phase: TurnProfilePhase::Sampling,
@@ -356,21 +389,30 @@ impl TurnProfileState {
         };
     }
 
-    fn begin_sampling(&mut self, now: Instant) -> bool {
+    fn begin_sampling(&mut self, now: Instant) -> Option<(bool, Duration, WorldStateWaits)> {
         if self.completed_profile.is_some()
             || self.started_at.is_none()
             || self.active_phase.is_some()
         {
-            return false;
+            return None;
         }
         self.advance(now);
-        if self.seen_sampling {
-            self.between_sampling_overhead += std::mem::take(&mut self.pending_idle_after_sampling);
-        }
+        let is_first_sampling_request = !self.seen_sampling;
+        let pre_sampling = if is_first_sampling_request {
+            self.before_first_sampling
+        } else {
+            let overhead = std::mem::take(&mut self.pending_idle_after_sampling);
+            self.between_sampling_overhead += overhead;
+            overhead
+        };
         self.seen_sampling = true;
         self.active_phase = Some(TurnProfilePhase::Sampling);
         self.sampling_request_count = self.sampling_request_count.saturating_add(1);
-        true
+        Some((
+            is_first_sampling_request,
+            pre_sampling,
+            std::mem::take(&mut self.world_state_waits),
+        ))
     }
 
     fn record_sampling_retry(&mut self) {
@@ -463,7 +505,7 @@ impl TurnProfileState {
         };
 
         let mut profile = TurnProfile {
-            critical_path: report::completed_critical_path(self, now),
+            critical_path: report::critical_path(self, self.path.as_ref(), now),
             before_first_sampling_ms: duration_to_u64_ms(self.before_first_sampling),
             sampling_ms: duration_to_u64_ms(self.sampling),
             compaction_ms: duration_to_u64_ms(self.compaction),
@@ -588,6 +630,7 @@ fn response_item_records_turn_ttft(item: &ResponseItem) -> bool {
     }
 }
 
+pub mod milestones;
 mod report;
 pub(crate) mod review_execution;
 

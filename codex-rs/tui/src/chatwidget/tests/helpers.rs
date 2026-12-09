@@ -203,10 +203,13 @@ pub(super) fn test_session_telemetry(config: &Config, model: &str) -> SessionTel
     )
 }
 
-pub(super) fn test_model_catalog(_config: &Config) -> Arc<ModelCatalog> {
+pub(super) fn test_model_catalog(config: &Config) -> Arc<ModelCatalog> {
     Arc::new(
-        ModelCatalog::new(crate::test_support::TEST_MODEL_PRESETS.clone())
-            .with_collaboration_modes(
+        ModelCatalog::new(
+            crate::test_support::TEST_MODEL_PRESETS.clone(),
+            Some(config.model_provider_id.clone()),
+        )
+        .with_collaboration_modes(
             codex_models_manager::collaboration_mode_presets::builtin_collaboration_mode_presets(),
         ),
     )
@@ -253,7 +256,7 @@ pub(super) async fn make_chatwidget_manual_with_auth(
     let model_catalog = test_model_catalog(&cfg);
     let common = ChatWidgetInit {
         requires_openai_auth: cfg.model_provider.requires_openai_auth,
-        local_settings: crate::local_settings::LocalSettings::from(&cfg),
+        local_settings: crate::test_support::client_settings(&cfg),
         config: cfg,
         frame_requester,
         app_event_tx,
@@ -328,7 +331,10 @@ pub(crate) fn set_chatgpt_auth(chat: &mut ChatWidget) {
 }
 
 pub(crate) fn set_test_model_catalog(chat: &mut ChatWidget, models: Vec<ModelPreset>) {
-    chat.model_catalog = Arc::new(ModelCatalog::new(models));
+    chat.model_catalog = Arc::new(ModelCatalog::new(
+        models,
+        Some(chat.config.model_provider_id.clone()),
+    ));
 }
 
 fn test_model_info(slug: &str, priority: i32, supports_fast_mode: bool) -> ModelInfo {
@@ -393,7 +399,7 @@ pub(crate) fn set_fast_mode_test_catalog_for_models(
     .map(Into::into)
     .collect();
 
-    Arc::make_mut(&mut chat.model_catalog).models = models;
+    Arc::make_mut(&mut chat.model_catalog).set_models(models);
 }
 
 pub(crate) async fn make_chatwidget_manual_with_sender() -> (
@@ -407,7 +413,7 @@ pub(crate) async fn make_chatwidget_manual_with_sender() -> (
     (widget, app_event_tx, rx, op_rx)
 }
 
-pub(super) fn drain_insert_history(
+pub(in crate::chatwidget) fn drain_insert_history(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
 ) -> Vec<Vec<ratatui::text::Line<'static>>> {
     drain_insert_history_with(rx, |cell| cell.display_lines(/*width*/ 80))
@@ -637,7 +643,7 @@ pub(super) fn handle_model_verification(
     );
 }
 
-pub(super) fn handle_agent_message_delta(chat: &mut ChatWidget, delta: impl Into<String>) {
+pub(crate) fn handle_agent_message_delta(chat: &mut ChatWidget, delta: impl Into<String>) {
     chat.handle_server_notification(
         ServerNotification::AgentMessageDelta(
             codex_app_server_protocol::AgentMessageDeltaNotification {
@@ -890,6 +896,7 @@ pub(super) fn handle_image_generation_end(
                 input_images: Vec::new(),
                 imagegen_request_id: None,
                 generation_id: None,
+                image_metadata: Default::default(),
             }),
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
@@ -1086,7 +1093,7 @@ pub(super) fn terminal_interaction(
     );
 }
 
-pub(super) fn complete_assistant_message(
+pub(crate) fn complete_assistant_message(
     chat: &mut ChatWidget,
     item_id: &str,
     text: &str,
@@ -1373,7 +1380,10 @@ pub(super) fn render_bottom_first_row(chat: &ChatWidget, width: u16) -> String {
 }
 
 pub(crate) fn render_bottom_popup(chat: &ChatWidget, width: u16) -> String {
-    let height = chat.desired_height(width);
+    render_bottom_popup_at_size(chat, width, chat.desired_height(width))
+}
+
+pub(super) fn render_bottom_popup_at_size(chat: &ChatWidget, width: u16, height: u16) -> String {
     let area = Rect::new(0, 0, width, height);
     let mut buf = Buffer::empty(area);
     chat.render(area, &mut buf);

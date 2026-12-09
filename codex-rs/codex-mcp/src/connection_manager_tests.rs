@@ -3,6 +3,8 @@ use crate::McpServerExposure;
 use crate::McpServerKey;
 #[path = "connection_manager/network_policy_tests.rs"]
 mod network_policy_tests;
+#[path = "connection_manager/startup_wait_tests.rs"]
+mod startup_wait_tests;
 use crate::McpBinding;
 use crate::McpServerPermissions;
 use crate::client_tool_catalog::ClientToolCatalog;
@@ -57,8 +59,10 @@ use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::mcp::McpServerInfo;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::GranularApprovalConfig;
 use codex_protocol::protocol::McpStartupFailureReason;
+use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_rmcp_client::ElicitationResponse;
 use codex_rmcp_client::InProcessTransportFactory;
 use codex_rmcp_client::McpAuthState;
@@ -645,6 +649,7 @@ pub(crate) async fn create_ready_async_managed_client(tools: Vec<ToolInfo>) -> A
         codex_apps_tools_cache_context: None,
         tool_catalog_cache_context: None,
         startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        startup_warning_emitted: None,
         connection_slot: None,
         startup_reconnect: None,
         cancel_token: CancellationToken::new(),
@@ -932,6 +937,7 @@ fn create_gated_async_managed_client(
             codex_apps_tools_cache_context: None,
             tool_catalog_cache_context: None,
             startup_complete,
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token: CancellationToken::new(),
@@ -1006,6 +1012,7 @@ pub(crate) async fn create_test_manager_with_ready_apps_client(
             codex_apps_tools_cache_context: Some(cache_context),
             tool_catalog_cache_context: None,
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token: CancellationToken::new(),
@@ -1063,6 +1070,7 @@ fn create_test_manager_with_failed_apps_startup(
             codex_apps_tools_cache_context: Some(cache_context),
             tool_catalog_cache_context: None,
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: Some(Arc::new(CodexAppsStartupReconnect::new(reconnect_factory))),
             cancel_token: CancellationToken::new(),
@@ -2627,6 +2635,7 @@ async fn list_all_tools_uses_shared_codex_apps_cache_while_client_is_pending() {
             codex_apps_tools_cache_context: Some(cache_context),
             tool_catalog_cache_context: None,
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token: CancellationToken::new(),
@@ -2706,6 +2715,7 @@ async fn capture_binding_preserves_ready_client_catalog_and_shares_prepared_meta
             codex_apps_tools_cache_context: Some(cache_context),
             tool_catalog_cache_context: None,
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token: CancellationToken::new(),
@@ -3134,7 +3144,7 @@ fn tool_catalog_cache_bypasses_http_headers_helpers() {
     else {
         unreachable!("expected HTTP transport");
     };
-    *http_headers_helper = Some("auth-cli headers".to_string());
+    *http_headers_helper = Some(codex_config::McpHttpHeadersHelper::new("auth-cli headers"));
     let identity = reusable_server_identity("docs", &config, &runtime_context);
     assert!(context(&config, &identity).is_none());
 }
@@ -3163,6 +3173,7 @@ async fn list_available_server_infos_uses_cache_while_client_is_pending() {
             codex_apps_tools_cache_context: None,
             tool_catalog_cache_context: None,
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token: CancellationToken::new(),
@@ -3262,6 +3273,7 @@ async fn capture_binding_exposes_cached_tools_before_startup() {
             codex_apps_tools_cache_context: Some(cache_context),
             tool_catalog_cache_context: None,
             startup_complete,
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token: CancellationToken::new(),
@@ -3371,6 +3383,7 @@ async fn capture_binding_skips_pending_optional_servers_after_configured_shared_
                 codex_apps_tools_cache_context: None,
                 tool_catalog_cache_context: None,
                 startup_complete: Arc::new(AtomicBool::new(false)),
+                startup_warning_emitted: None,
                 connection_slot: None,
                 startup_reconnect: None,
                 cancel_token: CancellationToken::new(),
@@ -3662,6 +3675,7 @@ async fn capture_binding_shares_optional_startup_grace_across_connection_sets() 
                 codex_apps_tools_cache_context: None,
                 tool_catalog_cache_context: Some(cache_context.clone()),
                 startup_complete: Arc::new(AtomicBool::new(false)),
+                startup_warning_emitted: None,
                 connection_slot: None,
                 startup_reconnect: None,
                 cancel_token: CancellationToken::new(),
@@ -4105,6 +4119,47 @@ async fn capture_binding_resolves_concurrently_and_rechecks_cached_clients() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn capture_binding_does_not_warn_for_optional_server_ready_before_catalog_capture() {
+    let (mut optional, optional_started, release_optional) = create_gated_async_managed_client(
+        create_test_managed_client(vec![create_test_tool("optional", "ready_tool")]).await,
+    );
+    let warning_emitted = Arc::new(AtomicBool::new(false));
+    optional.startup_warning_emitted = Some(Arc::clone(&warning_emitted));
+    let (required, required_started, release_required) =
+        create_gated_async_managed_client(create_test_managed_client(vec![]).await);
+    let mut manager = McpConnectionSet::new_uninitialized(
+        &Constrained::allow_any(AskForApproval::OnRequest),
+        &Constrained::allow_any(PermissionProfile::default()),
+        /*prefix_mcp_tool_names*/ true,
+    );
+    manager.insert_test_client("optional", optional);
+    manager.insert_test_client("required", required);
+    manager.required_servers = vec![McpServerKey::unscoped("required")];
+    let manager = Arc::new(manager);
+    let manager_for_startup = Arc::clone(&manager);
+    let startup = tokio::spawn(async move {
+        manager_for_startup
+            .wait_for_server_startup(&McpServerKey::unscoped("optional"))
+            .await
+    });
+    optional_started.await.expect("optional startup began");
+    let binding = capture_binding(&manager);
+    tokio::pin!(binding);
+    assert!(futures::poll!(&mut binding).is_pending());
+    required_started.await.expect("required startup began");
+    tokio::time::advance(crate::mcp::DEFAULT_OPTIONAL_MCP_STARTUP_GRACE).await;
+    assert!(futures::poll!(&mut binding).is_pending());
+    release_optional.send(()).expect("release optional startup");
+    assert!(startup.await.expect("optional startup task"));
+    release_required.send(()).expect("release required startup");
+    assert_eq!(
+        model_tool_names(binding.await.tools()),
+        HashSet::from([ToolName::namespaced("mcp__optional", "ready_tool")])
+    );
+    assert!(!warning_emitted.load(Ordering::Relaxed));
+}
+
 #[tokio::test]
 async fn list_all_tools_applies_legacy_mcp_prefix_by_default() {
     let managed_client =
@@ -4374,6 +4429,7 @@ async fn list_all_tools_blocks_while_client_is_pending_without_cached_tools() {
             codex_apps_tools_cache_context: None,
             tool_catalog_cache_context: None,
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token: CancellationToken::new(),
@@ -4434,6 +4490,7 @@ async fn shutdown_cancels_pending_tool_listing() {
             codex_apps_tools_cache_context: None,
             tool_catalog_cache_context: None,
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token,
@@ -4483,6 +4540,7 @@ async fn shutdown_continues_after_caller_is_aborted() {
             codex_apps_tools_cache_context: None,
             tool_catalog_cache_context: None,
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token: CancellationToken::new(),
@@ -4538,6 +4596,7 @@ async fn list_all_tools_does_not_block_when_shared_codex_apps_cache_is_empty() {
             codex_apps_tools_cache_context: Some(cache_context),
             tool_catalog_cache_context: None,
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token: CancellationToken::new(),
@@ -4595,6 +4654,7 @@ async fn list_all_tools_uses_shared_codex_apps_cache_when_client_startup_fails()
             codex_apps_tools_cache_context: Some(cache_context),
             tool_catalog_cache_context: None,
             startup_complete,
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token: CancellationToken::new(),
@@ -5359,9 +5419,53 @@ async fn executor_owned_chatgpt_mcp_accepts_only_safe_explicit_authorization() -
 }
 
 #[tokio::test]
-async fn no_local_runtime_fails_local_stdio_but_keeps_local_http_server() {
+async fn no_local_runtime_rejects_mcp_commands_but_keeps_plain_http() {
+    assert_host_mcp_commands_blocked(&[]).await;
+}
+
+/// Both executors are remote from the worker, even when one runs on the user's laptop.
+#[tokio::test]
+async fn laptop_and_cloud_executors_cannot_run_mcp_commands_on_the_host() {
+    assert_host_mcp_commands_blocked(&[
+        ("laptop", "ws://127.0.0.1:1"),
+        ("cloud", "ws://127.0.0.1:2"),
+    ])
+    .await;
+}
+
+async fn assert_host_mcp_commands_blocked(executors: &[(&str, &str)]) {
     let codex_home = tempdir().expect("tempdir");
+    let environments = Arc::new(environment_manager_without_environments());
+    let mut selections = Vec::new();
+    let mut ready = HashMap::new();
+    for &(id, url) in executors {
+        environments
+            .upsert_environment(id.to_owned(), url.to_owned(), /*connect_timeout*/ None)
+            .expect("register executor");
+        let executor = environments.get_environment(id).expect("attached executor");
+        assert!(executor.is_remote());
+        ready.insert(id.to_owned(), executor);
+        selections.push(TurnEnvironmentSelection {
+            environment_id: id.to_owned(),
+            cwd: PathUri::parse("file:///workspace").expect("executor workspace"),
+            workspace_roots: Vec::new(),
+            config: EnvironmentConfigState::FromThread,
+            selected_capability_roots: Default::default(),
+        });
+    }
+    let runtime_context = McpRuntimeContext::new(environments, codex_home.path().to_path_buf())
+        .with_selected_environments(selections.into(), ready);
     let mcp_servers = HashMap::from([
+        (
+            McpServerKey::unscoped("helper"),
+            EffectiveMcpServer::from_host_config(
+                serde_json::from_value(serde_json::json!({
+                    "url": "http://127.0.0.1:1",
+                    "http_headers_helper": "echo {} > helper-ran && echo {}",
+                }))
+                .expect("HTTP server with an implicit local environment"),
+            ),
+        ),
         (
             McpServerKey::unscoped("stdio"),
             EffectiveMcpServer::from_host_config(McpServerConfig {
@@ -5402,6 +5506,7 @@ async fn no_local_runtime_fails_local_stdio_but_keeps_local_http_server() {
                     http_headers: None,
                     env_http_headers: None,
                     http_headers_helper: None,
+                    http_headers_helper_env_vars: None,
                 },
                 environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
                 enabled: true,
@@ -5443,10 +5548,7 @@ async fn no_local_runtime_fails_local_stdio_but_keeps_local_http_server() {
             submit_id: String::new(),
             tx_event: None,
             startup_cancellation_token: cancel_token.clone(),
-            runtime_context: McpRuntimeContext::new(
-                Arc::new(environment_manager_without_environments()),
-                PathBuf::from("/tmp"),
-            ),
+            runtime_context,
             codex_apps_tools_cache: ConnectorRuntimeManager::<ToolInfo>::default(),
             tool_catalog_cache: McpToolCatalogCache::default(),
             codex_apps_tools_cache_key: ConnectorRuntimeContextKey::personal(
@@ -5462,6 +5564,15 @@ async fn no_local_runtime_fails_local_stdio_but_keeps_local_http_server() {
     )
     .await;
 
+    let outcome = manager.test_client("helper").client().await;
+    assert!(!codex_home.path().join("helper-ran").exists());
+    let Err(StartupOutcomeError::Failed { error, .. }) = outcome else {
+        panic!("HTTP helper startup should fail without a local runtime");
+    };
+    assert_eq!(
+        error,
+        "HTTP headers helper for MCP server `helper` requires a local runtime"
+    );
     assert!(manager.contains_server("stdio"));
     assert!(manager.contains_server("http"));
     assert!(
@@ -5519,6 +5630,7 @@ fn mcp_init_error_display_prompts_for_github_pat() {
             http_headers: None,
             env_http_headers: None,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         },
         environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
         enabled: true,
@@ -5687,6 +5799,7 @@ fn mcp_init_error_display_reports_generic_errors() {
             http_headers: None,
             env_http_headers: None,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         },
         environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
         enabled: true,
@@ -5768,6 +5881,7 @@ fn reusable_server_config(url: &str) -> McpServerConfig {
             http_headers: None,
             env_http_headers: None,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         },
         environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
         enabled: true,
@@ -6312,6 +6426,7 @@ async fn reconciliation_reuses_connection_without_relisting_regular_tools() -> a
                     codex_apps_tools_cache_context: None,
                     tool_catalog_cache_context: None,
                     startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    startup_warning_emitted: None,
                     connection_slot: None,
                     startup_reconnect: None,
                     cancel_token: CancellationToken::new(),
@@ -6727,6 +6842,7 @@ fn connection_identity_uses_effective_authorization_headers() {
             env_http_headers: environment_header
                 .map(|value| HashMap::from([("aUtHoRiZaTiOn".to_string(), value.to_string())])),
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         };
         let server = EffectiveMcpServer::from_host_config(config);
         let identity = |keyring_backend_kind, oauth_refresh_mode| {
@@ -7160,6 +7276,7 @@ async fn reconciliation_replaces_closed_connections() -> anyhow::Result<()> {
             codex_apps_tools_cache_context: None,
             tool_catalog_cache_context: None,
             startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            startup_warning_emitted: None,
             connection_slot: None,
             startup_reconnect: None,
             cancel_token: CancellationToken::new(),
@@ -7191,23 +7308,37 @@ async fn reconciliation_replaces_closed_connections() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn reconciliation_reconnects_when_connection_identity_changes() {
-    let runtime_context = reusable_server_runtime_context();
-    let previous_config = reusable_server_config("http://127.0.0.1:1");
-    let previous = manager_with_reusable_ready_server(
-        &previous_config,
-        &runtime_context,
-        vec![create_test_tool("docs", "search")],
-    )
-    .await;
-
-    let reconciled = reconcile_reusable_server(
-        &previous,
-        reusable_server_config("http://127.0.0.1:2"),
-        runtime_context,
-    )
-    .await;
-
-    assert!(!previous.shares_test_connection_with(&reconciled, "docs"));
+    let config = reusable_server_config("http://127.0.0.1:1");
+    let with_helper = |granted| {
+        let mut server = config.clone();
+        let McpServerTransportConfig::StreamableHttp {
+            http_headers_helper,
+            ..
+        } = &mut server.transport
+        else {
+            unreachable!()
+        };
+        let mut helper = codex_config::McpHttpHeadersHelper::new("helper");
+        if granted {
+            helper.env_vars = Some(vec!["HTTPS_PROXY".to_string().into()]);
+        }
+        *http_headers_helper = Some(helper);
+        server
+    };
+    for (previous_config, next_config) in [
+        (config.clone(), reusable_server_config("http://127.0.0.1:2")),
+        (with_helper(true), with_helper(false)),
+    ] {
+        let runtime_context = reusable_server_runtime_context();
+        let previous = manager_with_reusable_ready_server(
+            &previous_config,
+            &runtime_context,
+            vec![create_test_tool("docs", "search")],
+        )
+        .await;
+        let reconciled = reconcile_reusable_server(&previous, next_config, runtime_context).await;
+        assert!(!previous.shares_test_connection_with(&reconciled, "docs"));
+    }
 }
 
 #[tokio::test]

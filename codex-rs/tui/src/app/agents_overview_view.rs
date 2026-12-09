@@ -9,11 +9,13 @@ pub(super) mod command_center;
 mod grouping;
 
 pub(super) use grouping::AgentsOverviewGrouping;
+use grouping::WorkspaceGroups;
 use grouping::model_name;
 
 use super::agents_overview::AGENTS_OVERVIEW_VIEW_ID;
 use super::agents_overview_details::AgentsOverviewDetails;
 use super::agents_overview_discovery::HistorySearch;
+use super::agents_overview_discovery::HistorySort;
 use super::agents_overview_discovery::supports_shared_pinning;
 use crate::app_event::AgentsOverviewAction;
 use crate::app_event::AppEvent;
@@ -66,6 +68,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -133,10 +136,8 @@ struct AgentsOverviewProjectGroup {
 }
 
 impl AgentsOverviewProjectGroup {
-    fn for_thread(thread: &Thread, worktrees_enabled: bool) -> Self {
-        if worktrees_enabled
-            && let Some(identity) = codex_git_utils::repository_identity(thread.cwd.as_path())
-        {
+    fn for_cwd(cwd: &Path, worktrees_enabled: bool) -> Self {
+        if worktrees_enabled && let Some(identity) = codex_git_utils::repository_identity(cwd) {
             Self {
                 key: (
                     identity.common_dir.into_path_buf(),
@@ -146,8 +147,8 @@ impl AgentsOverviewProjectGroup {
             }
         } else {
             Self {
-                key: (thread.cwd.to_path_buf(), PathBuf::new()),
-                heading: thread.cwd.to_path_buf(),
+                key: (cwd.to_path_buf(), PathBuf::new()),
+                heading: cwd.to_path_buf(),
             }
         }
     }
@@ -160,24 +161,52 @@ pub(super) fn directory_group_key(cwd: &Path, worktrees_enabled: bool) -> PathBu
         .unwrap_or_else(|| cwd.to_path_buf())
 }
 
+/// The item painted under the pointer, identified across task-list refreshes.
+#[derive(Clone, Copy)]
+enum RowTarget {
+    Thread(ThreadId),
+    ShowMore,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OpeningTask {
+    pub(super) thread_id: ThreadId,
+    pub(super) started_at: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct AgentsOverviewViewState {
+    filter_hits: Vec<(usize, Rect)>,
+    workspace_groups: WorkspaceGroups,
+    row_hits: Vec<(RowTarget, Rect)>,
+    // The two layout regions from the last frame. A key can switch views
+    // and another can page the destination before the next frame.
+    list_area: Rect,
+    help_area: Rect,
     scroll: usize,
-    page_height: usize,
+    scroll_area: Rect,
+    scroll_limit: usize,
+    short_page_starts: Vec<usize>,
+    wheel_scrolled: bool,
+    selection_offscreen: bool,
+    list_width: u16,
     status_filter: usize,
-    help: bool,
+    help_top: Option<usize>,
     pub(super) input: TextArea,
     pub(super) vim_enabled: bool,
     pub(super) creating_worktree: bool,
     pub(super) refresh_failed: bool,
     pub(super) loading: bool,
+    pub(super) initial_discovery_started_at: Option<Instant>,
     pub(super) has_more: bool,
+    pub(super) opening_task: Option<OpeningTask>,
     show_more_selected: bool,
     pub(super) connection_notice: Option<&'static str>,
     /// Browse only while the server holds its lifecycle lock.
     pub(super) removal: Option<AgentsOverviewAction>,
     pub(super) server_version_notice: Option<String>,
     pub(super) search: String,
+    pub(super) search_sort: HistorySort,
     pub(super) history: Option<HistorySearch>,
     browse_selection: Option<ThreadId>,
     searching: bool,
@@ -188,6 +217,11 @@ pub(super) struct AgentsOverviewViewState {
 }
 
 impl AgentsOverviewViewState {
+    pub(super) fn finish_loading(&mut self) {
+        self.loading = false;
+        self.initial_discovery_started_at = None;
+    }
+
     pub(super) fn set_rename_input(&mut self, text: &str, keymap: &RuntimeKeymap) {
         let mut input = TextArea::new_single_line();
         input.set_keymap_bindings(keymap);
@@ -199,12 +233,15 @@ impl AgentsOverviewViewState {
     }
 
     pub(super) fn restart_history_search(&mut self) {
-        self.history =
-            (!self.search.is_empty() && self.connection_notice.is_none()).then(|| HistorySearch {
-                id: uuid::Uuid::new_v4(),
+        self.history = (!self.search.is_empty() && self.connection_notice.is_none()).then(|| {
+            let id = uuid::Uuid::new_v4();
+            HistorySearch {
+                id,
+                scan_id: id,
                 target: self.history.as_ref().map_or(10, |search| search.target),
                 ..Default::default()
-            });
+            }
+        });
     }
 
     fn includes_row(&self, row: &AgentsOverviewRow) -> bool {
@@ -221,12 +258,20 @@ impl AgentsOverviewViewState {
             })
     }
 
+    fn task_actions_blocked(&self) -> bool {
+        self.connection_notice.is_some() || self.creating_worktree || self.removal.is_some()
+    }
+
     pub(super) fn editing_metadata(&self) -> bool {
         self.searching || self.rename_target.is_some()
     }
 }
 
 pub(super) struct AgentsOverviewView {
+    pub(super) dock_motion: Option<(crate::motion::MotionMode, crate::tui::FrameRequester)>,
+    /// Some when shown beside the conversation. The value records keyboard focus.
+    pub(super) dock_focused: Option<bool>,
+    pub(super) hint_focus: crate::footer_hint::HintFocus,
     use_theme_colors: bool,
     pub(super) rows: Vec<AgentsOverviewRow>,
     project_groups: Vec<AgentsOverviewProjectGroup>,
@@ -265,14 +310,8 @@ impl AgentsOverviewView {
             })
             .or_else(|| rows.iter().position(|row| row.is_current))
             .unwrap_or(0);
-        let project_groups = rows
-            .iter()
-            .map(|row| AgentsOverviewProjectGroup::for_thread(&row.thread, worktrees_enabled))
-            .collect();
-        let directory_group_keys = rows
-            .iter()
-            .map(|row| directory_group_key(row.thread.cwd.as_path(), worktrees_enabled))
-            .collect();
+        let (project_groups, directory_group_keys) =
+            WorkspaceGroups::for_rows(&state, &rows, worktrees_enabled, &app_event_tx);
         let center_shortcut_keys = crate::keymap::keymap_action_ids()
             .filter(|action| matches!(action.context, KeymapContext::List | KeymapContext::Agents))
             .flat_map(|action| {
@@ -305,6 +344,9 @@ impl AgentsOverviewView {
             }
         }
         let mut view = Self {
+            dock_motion: None,
+            dock_focused: None,
+            hint_focus: crate::footer_hint::HintFocus::Active,
             editor_keymap: keymap.clone(),
             use_theme_colors,
             rows,
@@ -328,6 +370,34 @@ impl AgentsOverviewView {
         view.state().completion = None;
         view.reconcile_command_center_selection();
         view
+    }
+
+    pub(super) fn owns_nested_input(&self) -> bool {
+        let state = self.state();
+        state.editing_metadata()
+            || state.help_top.is_some()
+            || state.removal.is_some()
+            || state.creating_worktree
+    }
+
+    /// Follow a newly displayed task once its row arrives. Ordinary refreshes keep the browse position.
+    pub(super) fn follow_changed_conversation(&mut self, previous: &Self) {
+        let Some((index, current)) = self.rows.iter().enumerate().find(|(_, row)| row.is_current)
+        else {
+            return;
+        };
+        if !previous
+            .rows
+            .iter()
+            .any(|row| row.is_current && row.thread_id == current.thread_id)
+            && !self.owns_nested_input()
+            && self.visible_indices().contains(&index)
+        {
+            self.selected = index;
+            let mut state = self.state();
+            state.wheel_scrolled = false;
+            state.show_more_selected = false;
+        }
     }
 
     pub(super) fn thread_ids(&self) -> Vec<ThreadId> {
@@ -398,12 +468,16 @@ impl AgentsOverviewView {
         if self.state().history.is_none() {
             return;
         }
-        let visible = self.visible_indices().len();
+        let indices = self.visible_indices();
         let mut state = self.state();
         if state.more_available()
             && let Some(search) = &mut state.history
             && !search.loading
         {
+            let visible = indices
+                .iter()
+                .filter(|&&i| !search.retained.contains(&self.rows[i].thread_id))
+                .count();
             if additional > 0 {
                 search.target = visible + additional;
                 search.failed = false;
@@ -413,7 +487,7 @@ impl AgentsOverviewView {
             }
             search.loading = true;
             self.app_event_tx.send(AppEvent::SearchAgentsOverview(
-                search.id,
+                search.scan_id,
                 search.target - visible,
             ));
         }
@@ -424,6 +498,7 @@ impl AgentsOverviewView {
             self.load_search_matches(/*additional*/ 10);
             return;
         }
+
         if self.selected == usize::MAX && self.state().has_more {
             if !self.state().loading {
                 self.state().loading = true;
@@ -464,6 +539,7 @@ impl AgentsOverviewView {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let searching = state.searching;
         if searching {
+            state.wheel_scrolled = false;
             edit(&mut state.search);
             state.restart_history_search();
         }
@@ -656,6 +732,7 @@ impl BottomPaneView for AgentsOverviewView {
     fn on_ctrl_c(&mut self) -> CancellationEvent {
         let mut state = self.state();
         if state.editing_metadata() {
+            state.wheel_scrolled = false;
             let restore = state.searching.then_some(state.browse_selection);
             state.history = None;
             state.searching = false;
@@ -693,7 +770,13 @@ impl BottomPaneView for AgentsOverviewView {
         false
     }
 
-    fn handle_key_event(&mut self, mut key: KeyEvent) {
+    fn handle_key_event(&mut self, key: KeyEvent) {
+        self.handle_task_key(key, || {});
+    }
+}
+
+impl AgentsOverviewView {
+    pub(super) fn handle_task_key(&mut self, mut key: KeyEvent, on_reveal: impl FnOnce()) {
         // Terminals encode Shift-Tab as either BackTab or Tab with the shift modifier.
         if key.code == KeyCode::BackTab {
             key.code = KeyCode::Tab;
@@ -702,6 +785,7 @@ impl BottomPaneView for AgentsOverviewView {
         if key.kind == crossterm::event::KeyEventKind::Release {
             return;
         }
+        self.follow_keyboard_selection();
         if self.rename_key(key) || self.command_center_key(key) {
             return;
         }
@@ -738,31 +822,39 @@ impl BottomPaneView for AgentsOverviewView {
                 if state.searching {
                     drop(state);
                     self.on_ctrl_c();
+                    return;
                 } else {
                     state.browse_selection = self.rows.get(self.selected).map(|row| row.thread_id);
                     state.searching = true;
                 }
             }
+            drop(state);
+            self.reconcile_command_center_selection();
             return;
         }
 
-        if (self.state().connection_notice.is_some()
-            || self.state().creating_worktree
-            || self.state().removal.is_some())
-            && self.keymap.action_for(key) != Some(ListAction::Cancel)
+        // A task shortcut after wheeling the highlight out of sight first reveals
+        // its target. Movement still follows the keyboard selection.
+        let hidden = self.state().selection_offscreen
+            && !self.agents_keymap.resume.is_pressed(key)
+            && !self.agents_keymap.toggle_grouping.is_pressed(key);
+        let list_action = self
+            .keymap
+            .action_for(key)
+            .filter(|_| !hidden || !self.editor_keymap.agents_binding_matches(key));
+        if (hidden || self.state().task_actions_blocked())
+            && list_action != Some(ListAction::Cancel)
         {
-            match self.keymap.action_for(key) {
+            match list_action {
                 Some(ListAction::MoveUp) => self.move_selection(/*forward*/ false),
                 Some(ListAction::MoveDown) => self.move_selection(/*forward*/ true),
                 Some(action @ (ListAction::PageUp | ListAction::PageDown)) => {
                     self.page_selection(action)
                 }
-                Some(ListAction::JumpTop) => {
-                    self.selected = self.visible_indices().first().copied().unwrap_or(0);
+                Some(action @ (ListAction::JumpTop | ListAction::JumpBottom)) => {
+                    self.jump_selection(action)
                 }
-                Some(ListAction::JumpBottom) => {
-                    self.selected = self.visible_indices().last().copied().unwrap_or(0);
-                }
+                _ if hidden => on_reveal(),
                 _ => {}
             }
             return;
@@ -874,7 +966,7 @@ impl BottomPaneView for AgentsOverviewView {
             return;
         }
 
-        if let Some(action) = self.keymap.action_for(key) {
+        if let Some(action) = list_action {
             if self.state().rename_target.is_some()
                 && matches!(action, ListAction::JumpTop | ListAction::JumpBottom)
             {
@@ -883,16 +975,11 @@ impl BottomPaneView for AgentsOverviewView {
             match action {
                 ListAction::MoveUp => self.move_selection(/*forward*/ false),
                 ListAction::MoveDown => self.move_selection(/*forward*/ true),
-                ListAction::JumpTop => {
-                    self.selected = self.visible_indices().first().copied().unwrap_or(0);
-                }
-                ListAction::JumpBottom => {
-                    self.selected = self.visible_indices().last().copied().unwrap_or(0);
-                }
+                ListAction::JumpTop | ListAction::JumpBottom => self.jump_selection(action),
                 ListAction::Accept => self.activate(),
                 ListAction::Cancel => {
-                    if self.can_return_to_chat
-                        && matches!(self.on_ctrl_c(), CancellationEvent::NotHandled)
+                    if matches!(self.on_ctrl_c(), CancellationEvent::NotHandled)
+                        && self.can_return_to_chat
                     {
                         self.state().completion = Some(ViewCompletion::Cancelled);
                     }

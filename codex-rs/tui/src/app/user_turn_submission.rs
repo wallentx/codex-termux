@@ -63,9 +63,9 @@ pub(super) async fn try_submit_user_turn(
     let preflight = |model: &str| {
         let enabled = app.chat_widget.daybreak_enabled
             && !app.chat_widget.side_conversation_active()
-            && !app.side_threads.contains_key(&thread_id);
+            && !app.threads.side_threads.contains_key(&thread_id);
         crate::daybreak::program_for_turn(
-            &app.chat_widget.model_catalog().models,
+            app.chat_widget.model_catalog().models(),
             model,
             app.chat_widget.daybreak_account_eligible(),
             enabled,
@@ -82,8 +82,21 @@ pub(super) async fn try_submit_user_turn(
             start_settings,
         )
         .await;
+    // A lost response can still mean the server accepted the paths. Only leave
+    // copies registered for cleanup when we know the turn was not admitted.
+    if !matches!(
+        &result,
+        Err(UserMessageSubmissionFailure::Preflight(_) | UserMessageSubmissionFailure::Rejected(_))
+            | Ok((UserMessageAdmission::Queued(_), _))
+    ) {
+        for item in items {
+            if let codex_app_server_protocol::UserInput::LocalImage { path, .. } = item {
+                app.app_event_tx.pasted_images.keep(path);
+            }
+        }
+    }
     if active != original_active
-        && let Some(channel) = app.thread_event_channels.get(&thread_id)
+        && let Some(channel) = app.threads.thread_event_channels.get(&thread_id)
     {
         let mut store = channel.store.lock().await;
         if store.active_turn_id() == original_active.as_deref() {
@@ -179,11 +192,7 @@ pub(super) async fn try_submit_user_turn(
     Ok(true)
 }
 
-fn turn_start_settings<'a>(
-    app: &'a App,
-    thread_id: ThreadId,
-    op: &AppCommand,
-) -> TurnStartSettings<'a> {
+fn turn_start_settings(app: &App, thread_id: ThreadId, op: &AppCommand) -> TurnStartSettings {
     let AppCommand::UserTurn {
         approval_policy,
         approvals_reviewer,
@@ -193,11 +202,16 @@ fn turn_start_settings<'a>(
         unreachable!("turn/start requires a user turn");
     };
     let config = app.chat_widget.config_ref();
-    let selected_profile = app.pending_server_profiles.get(&thread_id).or_else(|| {
-        app.agents_overview
-            .requested_permission_profiles
-            .get(&thread_id)
-    });
+    let selected_profile = app
+        .threads
+        .pending_server_profiles
+        .get(&thread_id)
+        .or_else(|| {
+            app.threads
+                .overview
+                .requested_permission_profiles
+                .get(&thread_id)
+        });
     let selected_active =
         selected_profile.map(|profile| ActivePermissionProfile::new(profile.profile_id.clone()));
     // Ordinary turns inherit the server reviewer; echoing its effective value loses the request.
@@ -234,6 +248,5 @@ fn turn_start_settings<'a>(
         approval_policy: turn_approval_policy,
         approvals_reviewer: turn_approvals_reviewer,
         permissions: permissions_override,
-        workspace_roots: config.permissions.user_visible_workspace_roots(),
     }
 }

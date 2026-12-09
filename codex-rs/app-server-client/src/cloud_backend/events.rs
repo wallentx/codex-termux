@@ -46,7 +46,15 @@ pub(super) fn transcript(
                 turn: turn(summary)?,
             })
         }
-        cloud::TranscriptUpdate::TurnCompleted(summary) => {
+        cloud::TranscriptUpdate::TurnCompleted(mut summary) => {
+            // Completion is terminal even when this client cannot interpret its status.
+            if matches!(summary.status, cloud::TurnStatus::Unknown(_)) {
+                summary.status = cloud::TurnStatus::Failed;
+                summary.error.get_or_insert_with(|| cloud::TurnFailure {
+                    message: "The cloud returned an unsupported turn status.".into(),
+                    additional_details: None,
+                });
+            }
             Notification::TurnCompleted(protocol::TurnCompletedNotification {
                 thread_id,
                 turn: turn(summary)?,
@@ -136,6 +144,9 @@ pub(super) fn item_summary(item: cloud::ItemSummary) -> Option<protocol::ThreadI
                                 cloud::ImageDetail::Original => ImageDetail::Original,
                             }),
                         }
+                    }
+                    cloud::UserMessageInput::Mention { name, path } => {
+                        protocol::UserInput::Mention { name, path }
                     }
                 })
                 .collect(),

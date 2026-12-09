@@ -664,7 +664,8 @@ impl McpRuntime {
 
     /// Returns whether the published snapshot still belongs to the current credentials.
     pub fn current_auth_matches(&self, auth: Option<&CodexAuth>) -> bool {
-        self.current.load().auth_matches(auth)
+        let current = self.current.load();
+        current.auth_matches(auth) && !current.connections.needs_request_auth_refresh()
     }
 
     pub(crate) fn auth_cache_key_for_server(
@@ -689,6 +690,14 @@ impl McpRuntime {
             .connections
             .updated_oauth_credentials_after_auth_failure(config)
             .await
+    }
+
+    /// Checks for completed startup failures eligible for retry without polling any client.
+    pub fn has_failed_startup_for_retry(&self) -> bool {
+        self.current
+            .load()
+            .connections
+            .has_failed_startup_for_retry()
     }
 
     /// Checks the current generation before retrying servers detected outside the refresh gate.
@@ -1212,6 +1221,15 @@ pub fn apply_http_headers_helper(
     config: &codex_config::McpServerConfig,
     local_process_cwd: PathBuf,
 ) -> Result<Arc<dyn HttpClient>, String> {
+    apply_http_headers_helper_at(client, config, local_process_cwd, /*wire_url*/ None)
+}
+
+pub(crate) fn apply_http_headers_helper_at(
+    client: Arc<dyn HttpClient>,
+    config: &codex_config::McpServerConfig,
+    local_process_cwd: PathBuf,
+    wire_url: Option<&str>,
+) -> Result<Arc<dyn HttpClient>, String> {
     if matches!(
         config.disabled_reason,
         Some(
@@ -1223,7 +1241,7 @@ pub fn apply_http_headers_helper(
     }
     let codex_config::McpServerTransportConfig::StreamableHttp {
         url,
-        http_headers_helper: Some(command),
+        http_headers_helper: Some(helper),
         ..
     } = &config.transport
     else {
@@ -1232,7 +1250,7 @@ pub fn apply_http_headers_helper(
     if !config.is_local_environment() {
         return Err("HTTP headers helpers can only run in the local environment".to_string());
     }
-    with_http_headers_helper(client, url, command, local_process_cwd)
+    with_http_headers_helper(client, wire_url.unwrap_or(url), helper, local_process_cwd)
         .map_err(|error| error.to_string())
 }
 
@@ -1285,14 +1303,41 @@ impl McpRuntimeContext {
         Arc::clone(&self.local_http_client)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn desktop_http_client(
+        &self,
+        id: uuid::Uuid,
+    ) -> std::io::Result<Arc<dyn HttpClient>> {
+        let path =
+            codex_uds::prepare_shared_daemon_socket_directory()?.join(format!("desktop-{id}.sock"));
+        Ok(Arc::new(RouteAwareHttpClient::for_unix_socket(
+            self.environment_manager.http_client_factory().clone(),
+            path,
+        )))
+    }
+
     pub(crate) fn resolve_server_environment(
         &self,
         server_name: &str,
         config: &codex_config::McpServerConfig,
     ) -> Result<Option<Arc<Environment>>, String> {
-        // Resolve `"local"` through the shared registry when available. Local
-        // HTTP is the one current exception: it can use the ambient HTTP client
-        // even when no local Environment is configured.
+        // Ambient HTTP and dynamically attached executors do not grant permission
+        // to run a headers helper on the host.
+        if config.is_local_environment()
+            && matches!(
+                config.transport,
+                codex_config::McpServerTransportConfig::StreamableHttp {
+                    http_headers_helper: Some(_),
+                    ..
+                }
+            )
+            && !self.environment_manager.has_local_runtime()
+        {
+            return Err(format!(
+                "HTTP headers helper for MCP server `{server_name}` requires a local runtime"
+            ));
+        }
+
         if let Some(environment) = self
             .ready_environments
             .get(&config.environment_id)
@@ -1305,6 +1350,7 @@ impl McpRuntimeContext {
             return Ok(Some(environment));
         }
 
+        // HTTP can use the ambient client without a registered local executor.
         if config.is_local_environment() {
             return match config.transport {
                 codex_config::McpServerTransportConfig::Stdio { .. } => Err(format!(
@@ -1579,6 +1625,7 @@ mod tests {
                 http_headers: None,
                 env_http_headers: None,
                 http_headers_helper: None,
+                http_headers_helper_env_vars: None,
             },
             environment_id: environment_id.to_string(),
             ..stdio_server(environment_id)
@@ -1618,6 +1665,42 @@ mod tests {
             Err(error) => panic!("local HTTP MCP should resolve: {error}"),
         };
         assert!(resolved_runtime.is_none());
+    }
+
+    #[tokio::test]
+    async fn http_headers_helper_requires_a_host_runtime() -> anyhow::Result<()> {
+        let config: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "url": "http://127.0.0.1:1",
+            "http_headers_helper": "echo {}",
+        }))
+        .expect("HTTP server with an implicit local environment");
+        let remote_url = "ws://127.0.0.1:1".to_string();
+        let hosted = environment_manager_without_environments();
+        hosted.upsert_environment(
+            "remote".to_string(),
+            remote_url.clone(),
+            /*connect_timeout*/ None,
+        )?;
+        let hosted = McpRuntimeContext::new(Arc::new(hosted), std::env::temp_dir());
+        assert_eq!(
+            hosted.resolve_http_client("http", &config).err().as_deref(),
+            Some("HTTP headers helper for MCP server `http` requires a local runtime")
+        );
+
+        let paths = codex_exec_server::ExecServerRuntimeOptions::new(
+            std::env::current_exe()?,
+            /*codex_linux_sandbox_exe*/ None,
+        )?;
+        let remote_only = EnvironmentManager::create_for_tests(Some(remote_url), Some(paths)).await;
+        assert!(remote_only.try_local_environment().is_none());
+        for manager in [EnvironmentManager::default_for_tests(), remote_only] {
+            let local = McpRuntimeContext::new(Arc::new(manager), std::env::temp_dir());
+            let client = local
+                .resolve_http_client("http", &config)
+                .expect("a local runtime permits the helper");
+            assert!(!Arc::ptr_eq(&client, &local.local_http_client()));
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1707,7 +1790,9 @@ mod tests {
         else {
             unreachable!("HTTP helper should build streamable HTTP transport");
         };
-        *http_headers_helper = Some("helper-that-must-not-run".to_string());
+        *http_headers_helper = Some(codex_config::McpHttpHeadersHelper::new(
+            "helper-that-must-not-run",
+        ));
         let error = match runtime_context.resolve_http_client("http", &remote_http_with_helper) {
             Ok(_) => panic!("remote HTTP helper should be rejected"),
             Err(error) => error,

@@ -122,6 +122,9 @@ pub struct CreateThreadParams {
     pub history_mode: ThreadHistoryMode,
     /// Exclusive prefix of another paginated rollout inherited by this thread.
     pub history_base: Option<HistoryPosition>,
+    /// Last turn included in `history_base`, when the backend resolved a turn boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_inherited_turn_id: Option<String>,
     /// Visibility of the history inherited through `history_base`.
     #[serde(default)]
     pub inherited_history_visibility: InheritedHistoryVisibility,
@@ -257,6 +260,8 @@ pub struct PreparedFork {
     pub source_thread_id: ThreadId,
     /// Frozen physical rollout prefix inherited by the child.
     pub history_base: Option<HistoryPosition>,
+    /// Last turn included in `history_base`, when the backend resolved a turn boundary.
+    pub last_inherited_turn_id: Option<String>,
     /// Bounded model context selected by the requested fork boundary.
     pub model_context: Arc<Vec<RolloutItem>>,
     /// Opening preview from the frozen transcript when compaction omitted it from model context.
@@ -280,6 +285,7 @@ impl PreparedFork {
         Self {
             source_thread_id,
             history_base,
+            last_inherited_turn_id: None,
             model_context,
             preview_before_compaction: None,
             _source_reservation: Some(Box::new(source_reservation)),
@@ -296,6 +302,7 @@ impl PreparedFork {
         Self {
             source_thread_id,
             history_base,
+            last_inherited_turn_id: None,
             model_context,
             preview_before_compaction: None,
             _source_reservation: None,
@@ -650,6 +657,20 @@ pub struct StoredThreadItem {
     pub completed_at_ms: Option<i64>,
     /// Serialized app-server item payload. Its lifecycle times are stored in the columns above.
     pub item_json: Vec<u8>,
+}
+
+pub struct TurnItem {
+    /// Original display order, stable across replacements.
+    pub ordinal: i64,
+    pub json: String,
+    pub in_summary: bool,
+}
+
+pub struct TurnItemBatch {
+    pub items: Vec<TurnItem>,
+    pub final_agent_ordinal: Option<i64>,
+    /// Resume after this position, or stop at the requested revision.
+    pub position: i64,
 }
 
 /// A page of persisted items within a thread, optionally filtered to a turn.

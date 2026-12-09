@@ -12,6 +12,7 @@ use codex_utils_critical_path::CriticalPath;
 use codex_utils_critical_path::PathDurations;
 use codex_utils_critical_path::WorkKind;
 use pretty_assertions::assert_eq;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -231,12 +232,39 @@ fn response_item_records_turn_ttft_ignores_empty_non_output_items() {
 }
 
 #[test]
+fn first_sample_takes_total_world_state_wait_per_contributor() {
+    let timing = TurnTimingState::default();
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    timing.profile_state().start(start);
+    timing.add_world_state_wait("a", ms(8));
+    timing.add_world_state_wait("b", ms(3));
+    timing.add_world_state_wait("a", ms(12));
+
+    assert_eq!(
+        timing.profile_state().begin_sampling(start + ms(23)),
+        Some((true, ms(23), HashMap::from([("a", ms(20)), ("b", ms(3))])))
+    );
+    timing
+        .profile_state()
+        .end_phase(start + ms(30), TurnProfilePhase::Sampling);
+    timing.add_world_state_wait("a", ms(5));
+    assert_eq!(
+        timing.profile_state().begin_sampling(start + ms(35)),
+        Some((false, ms(5), HashMap::new()))
+    );
+}
+
+#[test]
 fn turn_profile_breaks_down_sampling_blocking_and_retry_overhead() {
     let started_at = Instant::now();
     let mut state = TurnProfileState::default();
     state.start(started_at);
 
-    let _ = state.begin_sampling(started_at + Duration::from_millis(100));
+    assert_eq!(
+        state.begin_sampling(started_at + Duration::from_millis(100)),
+        Some((true, Duration::from_millis(100), HashMap::new()))
+    );
     state.end_phase(
         started_at + Duration::from_millis(600),
         TurnProfilePhase::Sampling,
@@ -247,23 +275,35 @@ fn turn_profile_breaks_down_sampling_blocking_and_retry_overhead() {
         TurnProfilePhase::ToolBlocking,
     );
     state.record_sampling_retry();
-    let _ = state.begin_sampling(started_at + Duration::from_millis(1_000));
+    assert_eq!(
+        state.begin_sampling(started_at + Duration::from_millis(1_000)),
+        Some((false, Duration::from_millis(100), HashMap::new()))
+    );
     state.end_phase(
         started_at + Duration::from_millis(1_200),
         TurnProfilePhase::Sampling,
     );
 
     assert_eq!(
-        state.complete(started_at + Duration::from_millis(1_300)),
+        state.begin_sampling(started_at + Duration::from_millis(1_250)),
+        Some((false, Duration::from_millis(50), HashMap::new()))
+    );
+    state.end_phase(
+        started_at + Duration::from_millis(1_300),
+        TurnProfilePhase::Sampling,
+    );
+
+    assert_eq!(
+        state.complete(started_at + Duration::from_millis(1_400)),
         TurnProfile {
             critical_path: codex_analytics::TurnCriticalPath::Disabled,
             before_first_sampling_ms: 100,
-            sampling_ms: 700,
+            sampling_ms: 750,
             compaction_ms: 0,
-            between_sampling_overhead_ms: 100,
+            between_sampling_overhead_ms: 150,
             tool_blocking_ms: 300,
             after_last_sampling_ms: 100,
-            sampling_request_count: 2,
+            sampling_request_count: 3,
             sampling_retry_count: 1,
             tools_change_count: 0,
         }
@@ -285,7 +325,10 @@ fn turn_profile_counts_compaction_as_an_exclusive_phase() {
         started_at + Duration::from_millis(300),
         TurnProfilePhase::Compaction,
     );
-    let _ = state.begin_sampling(started_at + Duration::from_millis(400));
+    assert_eq!(
+        state.begin_sampling(started_at + Duration::from_millis(400)),
+        Some((true, Duration::from_millis(200), HashMap::new()))
+    );
     state.end_phase(
         started_at + Duration::from_millis(700),
         TurnProfilePhase::Sampling,
@@ -379,7 +422,7 @@ fn capture_preserves_phases_and_freezes_missing_dependencies() {
     assert!(state.path_at(time_after_turn_start(10)).is_none());
     state.capture_enabled = true;
     state.path = Some(CriticalPath::default());
-    assert!(state.begin_sampling(time_after_turn_start(10)));
+    assert!(state.begin_sampling(time_after_turn_start(10)).is_some());
     state.end_phase(time_after_turn_start(20), TurnProfilePhase::Sampling);
     assert!(state.begin_tool_blocking(time_after_turn_start(20)));
     state.end_phase(time_after_turn_start(50), TurnProfilePhase::ToolBlocking);
@@ -521,7 +564,7 @@ fn critical_path_report_retains_fractional_millisecond_rounding_and_compaction()
         ..Default::default()
     };
     state.start(start);
-    state.begin_sampling(start);
+    let _ = state.begin_sampling(start);
     let compact_at = start + Duration::from_nanos(999_999);
     state.end_phase(compact_at, TurnProfilePhase::Sampling);
     state.begin_compaction(compact_at);

@@ -5,6 +5,7 @@ pub(super) const WORKSPACE_NUDGE_VIEW_ID: &str = "workspace-usage-nudge";
 use crate::bottom_pane::ActionableBanner;
 use crate::model_catalog::LUNA_RESERVE_MODEL;
 use codex_app_server_protocol::CodexErrorInfo as AppServerCodexErrorInfo;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use uuid::Uuid;
 
 pub(super) struct PendingCreditsNudge {
@@ -65,7 +66,7 @@ impl RateLimitWarningState {
                     limit_label_for_window(secondary_window_minutes, /*is_secondary*/ true);
                 let remaining_percent = 100.0 - threshold;
                 warnings.push(format!(
-                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left. Run /status for a breakdown."
+                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left."
                 ));
             }
         }
@@ -91,7 +92,7 @@ impl RateLimitWarningState {
                     limit_label_for_window(primary_window_minutes, /*is_secondary*/ false);
                 let remaining_percent = 100.0 - threshold;
                 warnings.push(format!(
-                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left. Run /status for a breakdown."
+                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left."
                 ));
             }
         }
@@ -193,6 +194,7 @@ pub(super) fn is_app_server_cyber_policy_error(info: &AppServerCodexErrorInfo) -
 pub(super) enum RateLimitSnapshotSource {
     AccountUsage,
     RollingUpdate,
+    ProviderTurn,
 }
 
 fn has_usable_workspace_credits(credits: &CreditsSnapshot) -> bool {
@@ -289,7 +291,12 @@ impl ChatWidget {
             self.clear_backend_banner();
         }
         // Rolling app-server notifications are sparse. Preserve metadata learned from the full read.
-        self.on_rate_limit_snapshot_from(Some(snapshot), RateLimitSnapshotSource::RollingUpdate);
+        let source = if self.uses_account_quota() {
+            RateLimitSnapshotSource::RollingUpdate
+        } else {
+            RateLimitSnapshotSource::ProviderTurn
+        };
+        self.on_rate_limit_snapshot_from(Some(snapshot), source);
     }
 
     fn on_rate_limit_snapshot_from(
@@ -408,6 +415,7 @@ impl ChatWidget {
 
             if used_percent.is_some_and(|used| used >= RATE_LIMIT_SWITCH_PROMPT_THRESHOLD)
                 && should_warn_about_rate_limit_usage
+                && self.quota_provider_id() == OPENAI_PROVIDER_ID
                 && !self.rate_limit_switch_prompt_hidden()
                 && self.current_model() != NUDGE_MODEL_SLUG
                 && matches!(
@@ -418,25 +426,68 @@ impl ChatWidget {
                 self.rate_limit_switch_prompt = RateLimitSwitchPromptState::Pending;
             }
 
-            // /wham/usage identifies ordinary and additional model limits separately. Streamed
-            // updates still drive warnings/recovery above, but must not overwrite status data.
-            if matches!(source, RateLimitSnapshotSource::AccountUsage) {
+            // Custom providers can also use a saved API key through the OpenAI auth
+            // path. They have no ChatGPT account read to populate /status.
+            let provider_turn = match source {
+                RateLimitSnapshotSource::ProviderTurn => true,
+                RateLimitSnapshotSource::RollingUpdate => {
+                    self.quota_provider_id() != OPENAI_PROVIDER_ID
+                        && self.status_account_display == Some(StatusAccountDisplay::ApiKey)
+                }
+                RateLimitSnapshotSource::AccountUsage => false,
+            };
+            if matches!(source, RateLimitSnapshotSource::AccountUsage) || provider_turn {
                 let limit_label = snapshot
                     .limit_name
                     .clone()
                     .unwrap_or_else(|| limit_id.clone());
-                let display = rate_limit_snapshot_display_for_limit(
+                let mut display = rate_limit_snapshot_display_for_limit(
                     &snapshot,
                     limit_label,
                     Local::now(),
                     self.clock_format,
                 );
+                if provider_turn
+                    && let Some(previous) = self.rate_limit_snapshots_by_limit_id.remove(&limit_id)
+                {
+                    for (current, prior) in [
+                        (&mut display.primary, previous.primary),
+                        (&mut display.secondary, previous.secondary),
+                    ] {
+                        let Some(prior) = prior else { continue };
+                        let Some(window) = current else {
+                            // Only the omitted window retains its original age.
+                            display.captured_at = display.captured_at.min(prior.captured_at);
+                            *current = Some(prior);
+                            continue;
+                        };
+                        window.window_minutes = window.window_minutes.or(prior.window_minutes);
+                        if window.window_minutes == prior.window_minutes
+                            && window.resets_at_unix.is_none()
+                            && prior
+                                .resets_at_unix
+                                .is_some_and(|reset| reset > window.captured_at.timestamp())
+                        {
+                            window.resets_at_unix = prior.resets_at_unix;
+                            window.resets_at = prior.resets_at;
+                        }
+                    }
+                    display.credits = display.credits.or(previous.credits);
+                    display.individual_limit =
+                        display.individual_limit.or(previous.individual_limit);
+                    if snapshot.limit_name.is_none() {
+                        display.limit_name = previous.limit_name;
+                    }
+                }
                 self.rate_limit_snapshots_by_limit_id
                     .insert(limit_id, display);
             }
 
             if !warnings.is_empty() {
-                for warning in warnings {
+                for mut warning in warnings {
+                    if !matches!(source, RateLimitSnapshotSource::ProviderTurn) {
+                        warning.push_str(" Run /status for a breakdown.");
+                    }
                     self.add_to_history(history_cell::new_visible_warning_event(warning));
                 }
                 self.request_redraw();
@@ -457,16 +508,20 @@ impl ChatWidget {
         self.refresh_status_line();
     }
 
-    pub(super) fn stop_rate_limit_poller(&mut self) {}
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn prefetch_rate_limits(&mut self) {
-        self.stop_rate_limit_poller();
+    pub(crate) fn uses_account_quota(&self) -> bool {
+        if self.thread_params_mode == crate::ThreadParamsMode::Cloud {
+            return self.requires_openai_auth;
+        }
+        // The server authenticated the quota read, but its default provider may differ
+        // from the one serving this thread.
+        self.config
+            .model_providers
+            .get(self.quota_provider_id())
+            .is_some_and(codex_model_provider::provider_uses_first_party_auth_path)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn should_prefetch_rate_limits(&self) -> bool {
-        self.requires_openai_auth && self.has_chatgpt_account
+    pub(crate) fn should_prefetch_rate_limits(&self) -> bool {
+        self.requires_openai_auth && self.has_chatgpt_account && self.uses_account_quota()
     }
 
     fn lower_cost_preset(&self) -> Option<ModelPreset> {

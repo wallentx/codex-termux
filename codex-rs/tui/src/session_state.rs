@@ -4,10 +4,12 @@
 //! TUI, this module holds the small internal state shape used by app orchestration and widgets.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ThreadEnvironment;
 use codex_protocol::ThreadId;
+use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
@@ -26,6 +28,64 @@ pub(crate) struct MessageHistoryMetadata {
     pub(crate) entry_count: usize,
 }
 
+/// Display-only snapshot of the server's legacy sandbox projection and approval settings.
+/// A profile name does not imply that we know the profile's full definition.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ConfirmedPermissions {
+    pub(crate) profile: PermissionProfile,
+    pub(crate) active: Option<ActivePermissionProfile>,
+    pub(crate) policy: AskForApproval,
+    pub(crate) reviewer: codex_protocol::config_types::ApprovalsReviewer,
+    pub(crate) cwd: PathUri,
+    pub(crate) roots: Vec<PathUri>,
+}
+
+impl ConfirmedPermissions {
+    pub(crate) fn approval_label(&self) -> String {
+        if self.policy == AskForApproval::OnRequest {
+            return match self.reviewer {
+                ApprovalsReviewer::AutoReview => "Approve for me".into(),
+                ApprovalsReviewer::User => "Ask for approval".into(),
+            };
+        }
+        self.policy.to_core().to_string()
+    }
+
+    pub(crate) fn from_update(
+        settings: &codex_app_server_protocol::ThreadSettings,
+        profile: &PermissionProfile,
+        cwd: &PathUri,
+        previous: Option<&Self>,
+    ) -> Arc<Self> {
+        // TODO(anp): Track confirmed permissions and workspace roots per environment.
+        let roots = match &settings.environments {
+            Some(environments) => environments
+                .first()
+                .map(|env| {
+                    env.runtime_workspace_roots
+                        .iter()
+                        .cloned()
+                        .map(PathUri::try_from)
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default(),
+            None => previous
+                .filter(|snapshot| &snapshot.cwd == cwd)
+                .map(|snapshot| snapshot.roots.clone())
+                .unwrap_or_default(),
+        };
+        Arc::new(Self {
+            profile: profile.clone(),
+            active: settings.active_permission_profile.clone().map(Into::into),
+            policy: settings.approval_policy,
+            reviewer: settings.approvals_reviewer.to_core(),
+            cwd: cwd.clone(),
+            roots,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ThreadSessionState {
     /// This TUI opened saved history without a live attachment.
@@ -41,9 +101,12 @@ pub(crate) struct ThreadSessionState {
     pub(crate) model: String,
     pub(crate) model_provider_id: String,
     pub(crate) service_tier: Option<String>,
+    /// Only server responses and notifications populate this. The execution fields below
+    /// may include local overrides or defaults borrowed from another thread.
+    pub(crate) confirmed_permissions: Option<Arc<ConfirmedPermissions>>,
     pub(crate) approval_policy: AskForApproval,
     pub(crate) approvals_reviewer: codex_protocol::config_types::ApprovalsReviewer,
-    /// Permission snapshot used by TUI display surfaces. Legacy app-server
+    /// Permission snapshot used to restore widget configuration. Legacy app-server
     /// responses are converted to a profile at ingestion time using the
     /// response cwd so cached sessions do not reinterpret cwd-bound grants.
     /// Turn requests must not treat this snapshot as a local permission
@@ -53,8 +116,9 @@ pub(crate) struct ThreadSessionState {
     /// when the server knows it.
     pub(crate) active_permission_profile: Option<ActivePermissionProfile>,
     pub(crate) cwd: PathUri,
-    /// Native cwd of the primary executor, which can differ from the app-server cwd.
-    pub(crate) primary_environment_cwd: Option<EnvironmentCwd>,
+    /// Native cwd of the sole selected executor, which can differ from the app-server cwd.
+    // TODO(anp): Track each workspace so the sidebar and status line can show its environment.
+    pub(crate) default_environment_cwd: Option<EnvironmentCwd>,
     pub(crate) runtime_workspace_roots: Vec<PathUri>,
     pub(crate) instruction_source_paths: Vec<PathUri>,
     pub(crate) reasoning_effort: Option<codex_protocol::openai_models::ReasoningEffort>,
@@ -68,14 +132,19 @@ pub(crate) struct ThreadSessionState {
 pub(crate) struct EnvironmentCwd {
     pub(crate) path: LegacyAppPathString,
     pub(crate) is_server_local: bool,
+    pub(crate) cwd_is_only_root: bool,
 }
 
-pub(crate) fn primary_environment_cwd(
+pub(crate) fn default_environment_cwd(
     environments: &[ThreadEnvironment],
 ) -> Option<EnvironmentCwd> {
-    environments.first().map(|primary| EnvironmentCwd {
-        path: primary.cwd.clone(),
-        is_server_local: primary.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID,
+    let [only] = environments else {
+        return None;
+    };
+    Some(EnvironmentCwd {
+        path: only.cwd.clone(),
+        cwd_is_only_root: only.runtime_workspace_roots == std::slice::from_ref(&only.cwd),
+        is_server_local: only.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID,
     })
 }
 
