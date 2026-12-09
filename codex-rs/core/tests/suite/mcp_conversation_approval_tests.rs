@@ -6,6 +6,9 @@ use codex_core::McpToolApprovalKey;
 use codex_core::McpToolApprovalStore;
 use codex_protocol::ThreadId;
 use codex_protocol::mcp_approval_meta::CONVERSATION_GRANT_KEY;
+use codex_protocol::openai_models::GuardianModelPolicy;
+use codex_protocol::openai_models::GuardianReviewMode;
+use core_test_support::AnswerPrompt;
 use core_test_support::hooks::trust_discovered_hooks;
 use core_test_support::wait_for_successful_turn;
 use futures::future::BoxFuture;
@@ -135,9 +138,9 @@ async fn legacy_user_input_approvals_are_not_saved_by_the_host() -> Result<()> {
     })
     .await;
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     request.questions[0].id.clone(),
                     RequestUserInputAnswer {
@@ -145,7 +148,7 @@ async fn legacy_user_input_approvals_are_not_saved_by_the_host() -> Result<()> {
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_successful_turn(&test.codex).await;
     assert!(host.grants.lock().unwrap().is_empty());
@@ -301,7 +304,69 @@ async fn changed_policy_or_member_requires_fresh_approval(mode: Option<&str>) ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn link_auto_review_still_reviews_a_host_approved_tool() -> Result<()> {
+async fn auto_review_human_fallback_remembers_session_approval_after_restart() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let apps = AppsTestServer::mount(&server).await?;
+    mount_calendar_write_tool(&server, Arc::new(Mutex::new(true))).await;
+    mount_sse_sequence(
+        &server,
+        ["once", "session", "resumed"]
+            .into_iter()
+            .flat_map(|id| calendar_responses(id, Some("link_a")))
+            .collect(),
+    )
+    .await;
+    let builder = || {
+        calendar_approval_builder(&apps.chatgpt_base_url)
+            .with_config(|config| {
+                config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+                config.features.enable(Feature::GuardianV2).unwrap();
+            })
+            .with_model_info_override("gpt-5.5", |model| {
+                model.guardian = Some(GuardianModelPolicy {
+                    mcp: Some(GuardianReviewMode::Disabled),
+                    ..Default::default()
+                });
+            })
+    };
+    let host = Arc::new(HostApprovals::default());
+    let initial = builder().build_with_auto_env(&server).await?;
+    host.attach(&initial);
+    let prompt = start_calendar_event(&initial)
+        .await?
+        .expect("human fallback");
+    assert!(matches!(
+        &prompt.request,
+        ElicitationRequest::Form { meta: Some(meta), .. }
+            if meta.get(CONVERSATION_GRANT_KEY).and_then(serde_json::Value::as_bool) == Some(true)
+    ));
+    resolve_calendar_approval(
+        &initial,
+        prompt,
+        ElicitationAction::Accept,
+        /*persist*/ None,
+    )
+    .await?;
+    assert!(host.grants.lock().unwrap().is_empty());
+    create_calendar_event(&initial, /*expected_prompt*/ true).await?;
+    assert_eq!(host.grants.lock().unwrap().len(), 1);
+
+    let resumed = builder().restart_with_auto_env(&server, &initial).await?;
+    host.attach(&resumed);
+    create_calendar_event(&resumed, /*expected_prompt*/ false).await?;
+    recorded_apps_tool_call_by_call_id(&server, "resumed").await;
+    Ok(())
+}
+
+#[test_case(false; "text")]
+#[test_case(true; "audio_on_a_manual_turn")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_auto_review_still_reviews_a_host_approved_tool(with_audio: bool) -> Result<()> {
+    use codex_core::context::AudioTranscriber;
+    use codex_core::context::AudioTranscriptProvider;
+    use codex_protocol::openai_models::InputModality;
+
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
     let mut replies = Vec::from(calendar_responses("original", Some("link_a")));
@@ -316,7 +381,14 @@ async fn link_auto_review_still_reviews_a_host_approved_tool() -> Result<()> {
     ]);
     let responses = mount_sse_sequence(&server, replies).await;
     let (initial, url, host) = approved_calendar_thread(&server).await?;
-    let resumed = calendar_approval_builder(&url)
+    let mut builder = calendar_approval_builder(&url);
+    let speech = "Only schedule the event after I confirm.";
+    if with_audio {
+        builder = builder.with_model_info_override("gpt-5.5", |model| {
+            model.input_modalities.push(InputModality::Audio);
+        });
+    }
+    let resumed = builder
         .with_config(|config| {
             config.apps_mcp_product_sku = Some("tpp".to_string());
             let policy = toml::from_str(
@@ -337,11 +409,41 @@ approvals_reviewer = "auto_review"
         .restart_with_auto_env(&server, &initial)
         .await?;
     host.attach(&resumed);
+    if with_audio {
+        assert_eq!(resumed.config.approvals_reviewer, ApprovalsReviewer::User);
+        // Legacy resume does not replay host extensions. Install this one on
+        // the resumed thread, just like the approval store above.
+        let provider = AudioTranscriptProvider::with_transcriber(move |_| {
+            let resolve: AudioTranscriber = Box::new(move |clips, slots| {
+                assert_eq!(clips.len(), 1);
+                slots[0] = Some(speech.into());
+                Box::pin(std::future::ready(()))
+            });
+            Box::pin(std::future::ready(Some(resolve)))
+        });
+        resumed.codex.thread_extension_data().insert(provider);
+        let audio_url =
+            super::super::audio_truncation::pcm_wav_data_url(/*sample_count*/ 4_000);
+        resumed.codex.inject_response_items(vec![serde_json::from_value(json!({
+            "type":"message", "role":"user", "content":[{"type":"input_audio","audio_url":audio_url}]
+        }))?]).await?;
+    }
     create_calendar_event(&resumed, /*expected_prompt*/ false).await?;
-    assert!(responses.requests().iter().any(|request| {
-        request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian"
-            && request.body_contains_text("calendar_create_event")
-    }));
+    let requests = responses.requests();
+    let review = requests
+        .iter()
+        .find(|request| {
+            request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian"
+                && request.body_contains_text("calendar_create_event")
+        })
+        .expect("the link override must trigger Guardian on a manual turn");
+    assert_eq!(review.body_contains_text(speech), with_audio);
+    if with_audio {
+        assert!(requests.iter().any(|request| {
+            !request.message_input_audio_urls("user").is_empty()
+                && !request.body_contains_text(speech)
+        }));
+    }
     assert_eq!(recorded_apps_tool_calls(&server).await.len(), 1);
     Ok(())
 }

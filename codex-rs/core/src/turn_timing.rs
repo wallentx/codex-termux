@@ -591,7 +591,7 @@ fn response_event_records_turn_ttft(event: &ResponseEvent) -> bool {
     }
 }
 
-fn response_item_records_turn_ttft(item: &ResponseItem) -> bool {
+pub(crate) fn response_item_records_turn_ttft(item: &ResponseItem) -> bool {
     match item {
         ResponseItem::Message { .. } => {
             raw_assistant_output_text_from_item(item).is_some_and(|text| !text.is_empty())
@@ -630,6 +630,8 @@ fn response_item_records_turn_ttft(item: &ResponseItem) -> bool {
     }
 }
 
+mod blockers;
+pub(crate) use blockers::CriticalPathBlockers;
 pub mod milestones;
 mod report;
 pub(crate) mod review_execution;

@@ -5,6 +5,17 @@
       "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
       "type": "string"
     },
+    "AccountVoiceSettingsReadParams": {
+      "properties": {
+        "spokenLanguage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "AddCreditsNudgeCreditType": {
       "enum": [
         "credits",
@@ -835,6 +846,9 @@
             "name": {
               "type": "string"
             },
+            "outputSchema": {
+              "description": "JSON Schema for the `structuredContent` payload. Supply this for tools that return `structuredContent` on success and `errorMessage` on failure in Code Mode."
+            },
             "type": {
               "enum": [
                 "function"
@@ -867,6 +881,9 @@
             "inputSchema": true,
             "name": {
               "type": "string"
+            },
+            "outputSchema": {
+              "description": "JSON Schema for the `structuredContent` payload. Supply this for tools that return `structuredContent` on success and `errorMessage` on failure in Code Mode."
             },
             "type": {
               "enum": [
@@ -6095,7 +6112,7 @@
               "type": "null"
             }
           ],
-          "description": "How much item detail to include for each returned turn; defaults to summary."
+          "description": "How much item detail to include for each returned turn; defaults to summary. With experimental API enabled, summary turns can also carry saved metadata."
         },
         "limit": {
           "description": "Optional turn page size.",

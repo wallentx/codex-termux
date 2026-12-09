@@ -54,8 +54,7 @@ impl App {
         model: String,
         effort: Option<ReasoningEffort>,
     ) {
-        self.app_event_tx
-            .send(crate::app_event::AppEvent::FollowTranscript);
+        self.request_follow_transcript();
         match self
             .persist_model_defaults(
                 request_handle,
@@ -95,7 +94,7 @@ impl App {
     ) {
         if app_server.thread_params_mode() == ThreadParamsMode::Cloud {
             let Some(thread_id) = self
-                .active_thread_id
+                .active_thread_id()
                 .filter(|id| Some(*id) == self.chat_widget.thread_id())
             else {
                 self.chat_widget.add_error_message(
@@ -127,6 +126,7 @@ impl App {
             match app_server.stage_cloud_model_selection(thread_id, preset, effort) {
                 Ok(dropped_tier) => {
                     self.chat_widget.sync_service_tier_commands();
+                    self.chat_widget.refresh_status_surfaces();
                     self.chat_widget.add_info_message(message, /*hint*/ None);
                     if let Some(tier) = dropped_tier {
                         let tier = if tier == "priority" { "fast" } else { &tier };

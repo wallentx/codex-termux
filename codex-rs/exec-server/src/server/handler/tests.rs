@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use codex_exec_server_protocol::RequestId;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_utils_path_uri::PathUri;
@@ -151,11 +152,16 @@ async fn terminate_reports_false_after_process_exit() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
         let response = handler
-            .terminate(TerminateParams {
-                process_id: ProcessId::from("proc-1"),
-            })
+            .terminate(
+                RequestId::Integer(1),
+                TerminateParams {
+                    process_id: ProcessId::from("proc-1"),
+                    graceful: false,
+                },
+            )
             .await
-            .expect("terminate response");
+            .expect("terminate response")
+            .expect("immediate response");
         if response == (TerminateResponse { running: false }) {
             break;
         }
@@ -250,7 +256,7 @@ async fn long_poll_read_fails_after_session_resume() {
 }
 
 #[tokio::test]
-async fn active_session_resume_is_rejected() {
+async fn active_session_resume_is_rejected_until_previous_owner_detaches() {
     let (first_tx, _first_rx) = mpsc::channel(16);
     let registry = SessionRegistry::new(crate::ExecServerTelemetry::default());
     let first_handler = Arc::new(ExecServerHandler::new(
@@ -294,6 +300,15 @@ async fn active_session_resume_is_rejected() {
     );
 
     first_handler.shutdown().await;
+    let resumed = second_handler
+        .initialize(InitializeParams {
+            client_name: "exec-server-test".to_string(),
+            resume_session_id: Some(initialize_response.session_id.clone()),
+        })
+        .await
+        .expect("the rejected connection can resume after detachment");
+    assert_eq!(resumed.session_id, initialize_response.session_id);
+    second_handler.shutdown().await;
 }
 
 #[tokio::test]

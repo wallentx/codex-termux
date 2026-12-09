@@ -72,7 +72,7 @@ async fn experimental_features_use_selected_server_profile_and_preserve_task_set
     let (catalog_tx, catalog_rx) = oneshot::channel();
     app.fetch_experimental_features(&server, thread, catalog_tx);
     // Navigation while the write is pending must not change the new task's settings.
-    app.active_thread_id = Some(ThreadId::new());
+    app.bind_thread_view(Some(ThreadId::new()));
     let result = tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 15), response_rx)
         .await??
         .map_err(|error| color_eyre::eyre::eyre!(error))?;
@@ -139,10 +139,20 @@ async fn experimental_features_use_selected_server_profile_and_preserve_task_set
         "subagents_enable_overridden",
         notice_text(&app).replace(managed.display().to_string().as_str(), "<managed config>")
     );
-    // A failed save still reports to history after its popup has closed.
+    // A failed save still reports to history after its popup and widget have closed.
+    let (app_tx, mut events) = mpsc::unbounded_channel();
+    app.app_event_tx = AppEventSender::for_app(app_tx);
+    let init = app.chatwidget_init_for_forked_or_resumed_thread(
+        &mut tui,
+        app.config.clone(),
+        /*initial_user_message*/ None,
+    );
+    let replacement = std::mem::replace(&mut app.chat_widget, ChatWidget::new_with_app_event(init));
+    while events.try_recv().is_ok() {}
     let (tx, rx) = oneshot::channel();
     drop(rx);
     app.save_experimental_features(&server, thread, vec![("missing_feature".into(), true)], tx);
+    app.chat_widget = replacement;
     assert!(matches!(
         events.recv().await,
         Some(AppEvent::InsertHistoryCell(_))

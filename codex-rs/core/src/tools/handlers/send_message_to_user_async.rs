@@ -1,3 +1,5 @@
+use super::request_user_input_spec::AsyncUserToolNamespace;
+use super::request_user_input_spec::SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME as TOOL_NAME;
 use crate::function_tool::FunctionCallError;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
@@ -19,10 +21,8 @@ use codex_tools::ToolSpec;
 use codex_tools::with_catalog_tool_message;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-
-const TOOL_NAME: &str = "send_message_to_user_async";
-
 pub struct SendMessageToUserAsyncHandler {
+    namespace: AsyncUserToolNamespace,
     spec: ToolSpec,
 }
 
@@ -33,7 +33,28 @@ struct SendMessageToUserAsyncArgs {
 }
 
 impl SendMessageToUserAsyncHandler {
-    pub(crate) fn new(messages: Option<&ToolMessage>) -> Self {
+    pub(in crate::tools) fn parse_message(
+        payload: &ToolPayload,
+    ) -> Result<String, FunctionCallError> {
+        let ToolPayload::Function { arguments } = payload else {
+            return Err(FunctionCallError::RespondToModel(format!(
+                "{TOOL_NAME} handler received unsupported payload"
+            )));
+        };
+        let args: SendMessageToUserAsyncArgs = parse_arguments(arguments)?;
+        let message = args.message.trim();
+        if message.is_empty() {
+            return Err(FunctionCallError::RespondToModel(
+                "message must not be empty".to_string(),
+            ));
+        }
+        Ok(message.to_owned())
+    }
+
+    pub(in crate::tools) fn new(
+        namespace: AsyncUserToolNamespace,
+        messages: Option<&ToolMessage>,
+    ) -> Self {
         let properties = BTreeMap::from([(
             "message".to_string(),
             JsonSchema::string(Some(
@@ -55,14 +76,15 @@ impl SendMessageToUserAsyncHandler {
             output_schema: None,
         };
         Self {
-            spec: ToolSpec::Function(with_catalog_tool_message(tool, messages)),
+            namespace,
+            spec: namespace.spec(with_catalog_tool_message(tool, messages)),
         }
     }
 }
 
 impl ToolExecutor<ToolInvocation> for SendMessageToUserAsyncHandler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain(TOOL_NAME)
+        self.namespace.tool_name(TOOL_NAME)
     }
 
     fn spec(&self) -> ToolSpec {
@@ -78,25 +100,12 @@ impl ToolExecutor<ToolInvocation> for SendMessageToUserAsyncHandler {
                 payload,
                 ..
             } = invocation;
-            let ToolPayload::Function { arguments } = payload else {
-                return Err(FunctionCallError::RespondToModel(format!(
-                    "{TOOL_NAME} handler received unsupported payload"
-                )));
-            };
-            let args: SendMessageToUserAsyncArgs = parse_arguments(&arguments)?;
-            let message = args.message.trim();
-            if message.is_empty() {
-                return Err(FunctionCallError::RespondToModel(
-                    "message must not be empty".to_string(),
-                ));
-            }
+            let message = Self::parse_message(&payload)?;
 
             let item = TurnItem::AgentMessage(AgentMessageItem {
                 moderation: None,
                 id: call_id.into(),
-                content: vec![AgentMessageContent::Text {
-                    text: message.to_string(),
-                }],
+                content: vec![AgentMessageContent::Text { text: message }],
                 phase: Some(MessagePhase::FinalAnswer),
                 memory_citation: None,
                 delivery: Some(AgentMessageDelivery::Async),

@@ -1291,34 +1291,31 @@ async fn recovery_preserves_durable_turn_attribution(
         })
         .await;
     }
-    let request_received = Arc::new(tokio::sync::Notify::new());
-    if matches!(pause, RecoveryPause::BeforeContext) {
+    let initial = if matches!(pause, RecoveryPause::BeforeContext) {
         barrier.block_next.store(true, Ordering::SeqCst);
+        None
     } else {
-        let notify = Arc::clone(&request_received);
-        responses::mount_response_once_match(
-            &server,
-            move |_: &wiremock::Request| {
-                notify.notify_one();
-                true
-            },
-            responses::sse_response(responses::sse_completed("initial"))
-                .set_delay(Duration::from_secs(/*secs*/ 60)),
+        Some(
+            responses::mount_response_once(
+                &server,
+                responses::sse_response(responses::sse_completed("initial"))
+                    .set_delay(Duration::from_secs(/*secs*/ 60)),
+            )
+            .await,
         )
-        .await;
-    }
+    };
     let parent = trigger.map(|_| "parent-turn");
     let initiating_agent_path =
         parent.map(|_| AgentPath::root().join("requester").expect("requester path"));
     let root = "root-turn";
-    let client_turn_id = "caller-turn";
+    let client_turn_id = (!matches!(pause, RecoveryPause::LegacyRollout)).then_some("caller-turn");
     let request = if trigger == Some("automation") {
         TurnInputRequest::user_input(Vec::new())
     } else {
         user_message_request("recover this work")
     };
     let request = request.on_start(TurnStartOptions {
-        client_turn_id: Some(client_turn_id.to_owned()),
+        client_turn_id: client_turn_id.map(str::to_owned),
         turn_trigger: trigger.map(str::to_owned),
         parent_turn_id: parent.map(str::to_owned),
         root_turn_id: Some(root.to_owned()),
@@ -1341,10 +1338,10 @@ async fn recovery_preserves_durable_turn_attribution(
         turn_id
     };
     timeout(Duration::from_secs(/*secs*/ 10), async {
-        if matches!(pause, RecoveryPause::BeforeContext) {
-            barrier.entered.notified().await;
+        if let Some(initial) = initial {
+            initial.wait_for_request(/*index*/ 0).await;
         } else {
-            request_received.notified().await;
+            barrier.entered.notified().await;
         }
     })
     .await?;
@@ -1385,13 +1382,8 @@ async fn recovery_preserves_durable_turn_attribution(
             std::fs::write(&rollout_path, legacy_rollout)?;
         }
         server = responses::start_mock_server().await;
-        let notify = Arc::clone(&request_received);
-        let response = responses::mount_response_once_match(
+        let response = responses::mount_response_once(
             &server,
-            move |_: &wiremock::Request| {
-                notify.notify_one();
-                true
-            },
             responses::sse_response(responses::sse_completed("recovered"))
                 .set_delay(Duration::from_secs(/*secs*/ 60)),
         )
@@ -1417,31 +1409,28 @@ async fn recovery_preserves_durable_turn_attribution(
                 turn_id: turn_id.clone()
             },
         );
-        let attribution = wait_for_event_match(&test.codex, |event| match event {
-            EventMsg::TurnStarted(event) if event.turn_id == turn_id => {
-                Some(event.turn_attribution.clone())
-            }
+        let started = wait_for_event_match(&test.codex, |event| match event {
+            EventMsg::TurnStarted(event) if event.turn_id == turn_id => Some(event.clone()),
             _ => None,
         })
         .await;
+        assert_eq!(started.client_turn_id.as_deref(), client_turn_id);
         assert_eq!(
-            attribution,
+            started.turn_attribution,
             Some(TurnAttribution {
                 turn_id: turn_id.clone(),
-                client_turn_id: (!matches!(pause, RecoveryPause::LegacyRollout))
-                    .then(|| client_turn_id.to_owned()),
+                client_turn_id: client_turn_id.map(str::to_owned),
                 turn_trigger: trigger.map(str::to_owned),
                 parent_turn_id: parent.map(str::to_owned),
                 root_turn_id: Some(root.to_owned()),
                 initiating_agent_path: initiating_agent_path.clone(),
             }),
         );
-        timeout(
+        let request = timeout(
             Duration::from_secs(/*secs*/ 10),
-            request_received.notified(),
+            response.wait_for_request(/*index*/ 0),
         )
         .await?;
-        let request = response.single_request();
         let metadata: Value = serde_json::from_str(
             &request
                 .header("x-codex-turn-metadata")
@@ -1466,8 +1455,12 @@ async fn recovery_preserves_durable_turn_attribution(
     })
     .await;
     assert_eq!(
-        (aborted.turn_id.as_deref(), aborted.root_turn_id.as_deref()),
-        (Some(turn_id.as_str()), Some(root)),
+        (
+            aborted.turn_id.as_deref(),
+            aborted.root_turn_id.as_deref(),
+            aborted.client_turn_id.as_deref(),
+        ),
+        (Some(turn_id.as_str()), Some(root), client_turn_id),
     );
     if trigger != Some("automation") {
         return Ok(());
@@ -1819,14 +1812,19 @@ async fn turn_input_submission_reports_started_and_steered_for_concurrent_submis
         _ => None,
     })
     .await;
-    assert_eq!(
-        attribution.client_turn_id,
-        Some(format!("caller-turn:{started_message}")),
-    );
-    wait_for_event(codex.as_ref(), |event| {
-        matches!(event, EventMsg::TurnComplete(_))
+    let completed_client_turn_id = wait_for_event_match(codex.as_ref(), |event| match event {
+        EventMsg::TurnComplete(event) if &event.turn_id == started_turn_id => {
+            Some(event.client_turn_id.clone())
+        }
+        _ => None,
     })
     .await;
+    let client_turn_id = format!("caller-turn:{started_message}");
+    assert_eq!(
+        attribution.client_turn_id.as_deref(),
+        Some(client_turn_id.as_str())
+    );
+    assert_eq!(completed_client_turn_id, Some(client_turn_id));
 
     let requests = server.requests().await;
     assert_eq!(requests.len(), 2);
@@ -2115,9 +2113,15 @@ async fn sampling_is_ready_for_daemon_recovery(
         builder = builder.with_exec_server_url(&remote.websocket_url);
     }
     let test = builder.build_with_streaming_server(&server).await?;
+    let client_turn_id = "caller:daemon-turn/01";
     let StartIfIdleSubmission::Started { turn_id, .. } = test
         .codex
-        .start_turn_if_idle(TurnInputRequest::user_input(input))
+        .start_turn_if_idle(
+            TurnInputRequest::user_input(input).on_start(TurnStartOptions {
+                client_turn_id: Some(client_turn_id.to_owned()),
+                ..Default::default()
+            }),
+        )
         .await?
     else {
         panic!("sampling should start");
@@ -2129,8 +2133,8 @@ async fn sampling_is_ready_for_daemon_recovery(
     .await?;
     let active = test.codex.interrupted_turn().await;
     assert_eq!(
-        active.map(|(id, _, _)| id),
-        (executor == "local").then_some(turn_id)
+        active.map(|(id, options, _)| (id, options.client_turn_id)),
+        (executor == "local").then_some((turn_id, Some(client_turn_id.to_owned())))
     );
     release.send(()).expect("sampling is waiting");
     wait_for_event(&test.codex, |event| {

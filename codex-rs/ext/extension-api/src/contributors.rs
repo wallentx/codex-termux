@@ -99,8 +99,11 @@ pub trait McpServerContributor<C: Sync>: Send + Sync {
         context: McpServerContributionContext<'a, C>,
     ) -> ExtensionFuture<'a, Vec<McpServerContribution>>;
 
-    /// Reads canonical hosted-plugin IDs from published state without discovery or MCP I/O.
-    fn hosted_plugin_ids(&self, _context: McpServerContributionContext<'_, C>) -> Vec<String> {
+    /// Reads (remote ID, display name) pairs from published state without discovery or MCP I/O.
+    fn hosted_plugins(
+        &self,
+        _context: McpServerContributionContext<'_, C>,
+    ) -> Vec<(String, String)> {
         Vec::new()
     }
 
@@ -489,6 +492,19 @@ pub trait ToolLifecycleContributor: Send + Sync {
         _mcp_tool: &McpToolContext,
     ) -> Option<(&'static str, serde_json::Value)> {
         None
+    }
+
+    /// Contributes to a single entry selected by the host inside the turn's MCP request metadata.
+    /// The host supplies the issuing step and the exact destination. Only one contributor may
+    /// provide the entry. An error prevents the call from being sent.
+    fn mcp_tool_request_meta_entry(
+        &self,
+        _step_store: &ExtensionData,
+        _mcp_tool: &McpToolContext,
+        _key: &str,
+        _incoming: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+        Ok(None)
     }
 
     /// Runs before the MCP result is sent to the client and model.

@@ -897,10 +897,10 @@ async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted
         root_turn_id,
         turn_id,
         reason,
-        error: _,
         started_at,
         completed_at,
         duration_ms,
+        ..
     }) = second.msg
     else {
         panic!("expected turn aborted event");
@@ -1267,6 +1267,7 @@ async fn start_managed_network_proxy_applies_execpolicy_network_rules() -> anyho
         &spec,
         &exec_policy,
         &permission_profile,
+        crate::NetworkProxyHosting::Local,
         SandboxType::None,
         /*network_policy_decider*/ None,
         /*blocked_request_observer*/ None,
@@ -1283,9 +1284,14 @@ async fn start_managed_network_proxy_applies_execpolicy_network_rules() -> anyho
     Ok(())
 }
 
+#[test_case(crate::NetworkProxyHosting::Local; "local")]
+#[test_case(crate::NetworkProxyHosting::ExecutorOnly; "executor only")]
 #[tokio::test]
-async fn new_turn_refreshes_managed_network_proxy_for_sandbox_change() -> anyhow::Result<()> {
-    let (session, _turn_context) = make_session_and_context().await;
+async fn new_turn_refreshes_managed_network_proxy_for_sandbox_change(
+    hosting: crate::NetworkProxyHosting,
+) -> anyhow::Result<()> {
+    let (mut session, _turn_context) = make_session_and_context().await;
+    session.services.network_proxy_hosting = hosting;
     let initial_permission_profile = PermissionProfile::workspace_write();
 
     let mut network_config = NetworkProxyConfig::default();
@@ -1311,6 +1317,7 @@ async fn new_turn_refreshes_managed_network_proxy_for_sandbox_change() -> anyhow
         &spec,
         &Policy::empty(),
         &initial_permission_profile,
+        hosting,
         SandboxType::None,
         Some(Arc::clone(&network_policy_decider)),
         /*blocked_request_observer*/ None,
@@ -1366,10 +1373,18 @@ async fn new_turn_refreshes_managed_network_proxy_for_sandbox_change() -> anyhow
         started_proxy.proxy().current_cfg().await?.allowed_domains(),
         Some(vec!["*.example.com".to_string()])
     );
+    assert_eq!(
+        started_proxy.proxy().local_runtime().is_some(),
+        hosting == crate::NetworkProxyHosting::Local
+    );
     #[cfg(windows)]
-    {
+    if hosting == crate::NetworkProxyHosting::Local {
         assert_eq!(
-            started_proxy.proxy().managed_proxy_routing(),
+            started_proxy
+                .proxy()
+                .local_runtime()
+                .unwrap()
+                .managed_proxy_routing(),
             ManagedProxyRouting::DedicatedListeners
         );
         let rebuilt_policy_decider = started_proxy
@@ -3990,6 +4005,7 @@ async fn start_new_context_window_persists_checkpoint_state(clear_tools: bool) {
             name: "check_release".into(),
             description: "Check the release.".into(),
             input_schema: json!({"type": "object", "properties": {}}),
+            output_schema: None,
             defer_loading: false,
         },
     )];
@@ -4408,6 +4424,7 @@ async fn record_initial_history_forked_hydrates_previous_turn_settings() {
             codex_protocol::protocol::TurnStartedEvent {
                 turn_attribution: None,
                 turn_id: turn_id.clone(),
+                client_turn_id: None,
                 root_turn_id: None,
                 trace_id: None,
                 started_at: None,
@@ -4430,6 +4447,7 @@ async fn record_initial_history_forked_hydrates_previous_turn_settings() {
             codex_protocol::protocol::TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id,
+                client_turn_id: None,
                 last_agent_message: None,
                 error: None,
                 started_at: None,
@@ -4808,6 +4826,12 @@ fn success_flag_true_with_no_error_and_content_used() {
 
 async fn open_thread_persistence(session: &mut Session) -> PathBuf {
     let config = session.get_config().await;
+    let history_mode = session
+        .state
+        .lock()
+        .await
+        .session_configuration
+        .history_mode;
     let live_thread = LiveThread::create(
         Arc::clone(&session.services.thread_store),
         CreateThreadParams {
@@ -4826,7 +4850,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
             dynamic_tools: session.dynamic_tools().await.to_vec(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
-            history_mode: Default::default(),
+            history_mode,
             subagent_history_start_ordinal: None,
             history_base: None,
             last_inherited_turn_id: None,
@@ -5130,6 +5154,7 @@ pub(crate) async fn make_session_configuration_for_tests() -> SessionConfigurati
         step_settings: Arc::new(StepSettings {
             request_country: RequestCountry::default(),
             collaboration_mode,
+            effort_before_override: None,
             reasoning_summary: config.model_reasoning_summary,
             service_tier: None,
             spawn_service_tier_override: None,
@@ -5778,7 +5803,6 @@ async fn active_profile_update_rebuilds_network_proxy_config(
     Ok(())
 }
 
-#[cfg_attr(windows, ignore)]
 #[tokio::test]
 async fn new_default_turn_uses_config_aware_skills_for_role_overrides() {
     let (session, _turn_context) = make_session_and_context().await;
@@ -5786,9 +5810,8 @@ async fn new_default_turn_uses_config_aware_skills_for_role_overrides() {
     let codex_home = parent_config.codex_home.clone();
     let skill_dir = codex_home.join("skills").join("demo");
     std::fs::create_dir_all(&skill_dir).expect("create skill dir");
-    let skill_path = skill_dir.join("SKILL.md");
     std::fs::write(
-        &skill_path,
+        skill_dir.join("SKILL.md"),
         "---\nname: demo-skill\ndescription: demo description\n---\n\n# Body\n",
     )
     .expect("write skill");
@@ -5821,15 +5844,12 @@ async fn new_default_turn_uses_config_aware_skills_for_role_overrides() {
     let role_path = codex_home.join("skills-role.toml");
     std::fs::write(
         &role_path,
-        format!(
-            r#"developer_instructions = "Stay focused"
+        r#"developer_instructions = "Stay focused"
 
 [[skills.config]]
-path = "{}"
+path = "skills/demo/SKILL.md"
 enabled = false
 "#,
-            skill_path.display()
-        ),
     )
     .expect("write role config");
 
@@ -5850,6 +5870,11 @@ enabled = false
         let mut state = session.state.lock().await;
         state.session_configuration.original_config_do_not_use = Arc::new(child_config);
     }
+
+    let prewarm = session
+        .new_startup_prewarm_turn_with_sub_id("role-prewarm".to_string())
+        .await;
+    assert!(prewarm.skills_snapshot().outcome().skills.is_empty());
 
     let child_turn = session
         .new_turn_with_default_settings("role-skill-turn".to_string(), Default::default())
@@ -6149,7 +6174,20 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
         .await;
 
     session.multi_agent_version = std::sync::OnceLock::from(MultiAgentVersion::V2);
+    Arc::make_mut(
+        &mut session
+            .state
+            .lock()
+            .await
+            .session_configuration
+            .original_config_do_not_use,
+    )
+    .spawn_environment_ids = Some(Vec::new());
     let expected = CompactionResumeMetadata {
+        spawn_environment_grant: Some(codex_history::SpawnEnvironmentGrant {
+            thread_id: session.thread_id(),
+            environment_ids: Vec::new(),
+        }),
         next_item_ordinal: None,
         rejected_audio_file_ids: Default::default(),
         dynamic_tools: Some(Box::new(DynamicToolsSnapshot {
@@ -6266,6 +6304,23 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
     else {
         panic!("unexpected compaction records: {compaction_items:#?}");
     };
+    // A crash can leave only the checkpoint. An empty grant must still deny all environments.
+    let checkpoint_only = |conversation_id| {
+        InitialHistory::Resumed(ResumedHistory {
+            history_revision: None,
+            conversation_id,
+            history: Arc::new(vec![RolloutItem::Compacted(compacted.clone())]),
+            rollout_path: None,
+        })
+    };
+    assert_eq!(
+        checkpoint_only(session.thread_id()).resumed_spawn_environment_ids(),
+        Some([].as_slice())
+    );
+    assert_eq!(
+        checkpoint_only(ThreadId::new()).resumed_spawn_environment_ids(),
+        None
+    );
     // A goal edit accepted after installation must not appear in either checkpoint history.
     session
         .record_user_goal_update(crate::context::UserGoalUpdate::Clear)
@@ -6340,6 +6395,7 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
                 TurnCompleteEvent {
                     root_turn_id: None,
                     turn_id,
+                    client_turn_id: None,
                     last_agent_message: None,
                     error: None,
                     started_at: None,
@@ -6701,6 +6757,29 @@ async fn responses_metadata_uses_selected_harness_analytics_client() {
     }
 }
 
+pub(crate) async fn make_session_and_context_with_post_tool_use_hook(
+    matcher: &str,
+) -> (Session, TurnContext) {
+    let (session, mut turn) = make_session_and_context().await;
+    let hooks = session.hooks().reconfigured(HooksConfig {
+        feature_enabled: true,
+        ..HooksConfig::default()
+    });
+    session.services.hooks.store(Arc::new(hooks));
+    let TurnEnvironmentState::Ready(environment) = &mut turn.initial_environments.environments[0]
+    else {
+        panic!("primary environment should be ready");
+    };
+    environment.config_mut().environment_hooks = serde_json::from_value(json!({
+        "PostToolUse": [{
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": "echo"}]
+        }]
+    }))
+    .expect("valid PostToolUse hook");
+    (session, turn)
+}
+
 // todo: use online model info
 pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
     let (tx_event, _rx_event) = async_channel::unbounded();
@@ -6741,6 +6820,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         step_settings: Arc::new(StepSettings {
             request_country: RequestCountry::default(),
             collaboration_mode,
+            effort_before_override: None,
             reasoning_summary: config.model_reasoning_summary,
             service_tier: None,
             spawn_service_tier_override: None,
@@ -6901,6 +6981,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         .expect("test budget policy"),
         agent_control: Arc::new(agent_control),
         network_proxy: arc_swap::ArcSwapOption::from(None),
+        network_proxy_hosting: crate::NetworkProxyHosting::default(),
         network_proxy_audit_metadata: crate::config::NetworkProxyAuditMetadata::default(),
         managed_network_requirements_configured: false,
         network_approval: Arc::clone(&network_approval),
@@ -6940,6 +7021,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
             Vec::new(),
         ),
         executed_tool_calls: executed_tool_calls.clone(),
+        critical_path_blockers: Default::default(),
         code_mode_service: crate::tools::code_mode::CodeModeService::new(
             thread_id,
             Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
@@ -6952,10 +7034,11 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
 
     let session = Session {
         thread_id,
+        is_resumed: false,
         context_ids,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
         outcome_reporting: None,
-        command_approval_publications: tokio_util::task::TaskTracker::new(),
+        approval_publications: tokio_util::task::TaskTracker::new(),
         preserve_review_writes: false,
         installation_id: "11111111-1111-4111-8111-111111111111".to_string(),
         tx_event,
@@ -6969,6 +7052,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         features: config.features.clone(),
 
         isolation: codex_extension_api::SessionIsolation::Inherit,
+        skip_executor_capability_discovery: false,
         tool_policy: Arc::default(),
         windows_sandbox_proxy_settings_mode:
             codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
@@ -7099,6 +7183,7 @@ async fn make_session_with_config_and_rx(
         step_settings: Arc::new(StepSettings {
             request_country: RequestCountry::default(),
             collaboration_mode,
+            effort_before_override: None,
             reasoning_summary: config.model_reasoning_summary,
             service_tier: None,
             spawn_service_tier_override: None,
@@ -7177,6 +7262,7 @@ async fn make_session_with_config_and_rx(
         skills_service,
         plugins_manager,
         mcp_manager,
+        crate::NetworkProxyHosting::Local,
         Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
         Arc::new(codex_extension_api::ExtensionRegistryBuilder::new().build()),
         codex_extension_api::ExtensionDataInit::default(),
@@ -7243,6 +7329,7 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
         step_settings: Arc::new(StepSettings {
             request_country: RequestCountry::default(),
             collaboration_mode,
+            effort_before_override: None,
             reasoning_summary: config.model_reasoning_summary,
             service_tier: None,
             spawn_service_tier_override: None,
@@ -7322,6 +7409,7 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
         skills_service,
         plugins_manager,
         mcp_manager,
+        crate::NetworkProxyHosting::Local,
         Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
         Arc::new(codex_extension_api::ExtensionRegistryBuilder::new().build()),
         codex_extension_api::ExtensionDataInit::default(),
@@ -7474,34 +7562,6 @@ async fn resumed_copied_fork_ignores_source_history_base() {
 
     assert_eq!(session.thread_id(), thread_id);
     assert_eq!(session.forked_from_ordinal_exclusive, None);
-}
-
-#[tokio::test]
-async fn notify_request_permissions_response_ignores_unmatched_call_id() {
-    let (session, turn_context) = make_session_and_context().await;
-    let active_turn = ActiveTurn::default();
-    *session.active_turn.lock().await = Some(active_turn);
-
-    session
-        .notify_request_permissions_response(
-            "missing",
-            codex_protocol::request_permissions::RequestPermissionsResponse {
-                permissions: RequestPermissionProfile {
-                    network: Some(codex_protocol::models::NetworkPermissions {
-                        enabled: Some(true),
-                    }),
-                    ..RequestPermissionProfile::default()
-                },
-                scope: PermissionGrantScope::Turn,
-                strict_auto_review: false,
-            },
-        )
-        .await;
-
-    assert_eq!(
-        turn_context.granted_permissions(codex_exec_server::LOCAL_ENVIRONMENT_ID),
-        None
-    );
 }
 
 #[tokio::test]
@@ -7731,7 +7791,7 @@ async fn request_permissions_emits_event_when_granular_policy_allows_requests() 
     assert_eq!(request.cwd, Some(turn_cwd.into()));
 
     session
-        .notify_request_permissions_response(&request.call_id, expected_response.clone())
+        .answer_permissions(request.reply_id.unwrap(), expected_response.clone())
         .await;
 
     let response = tokio::time::timeout(StdDuration::from_secs(1), handle)
@@ -7824,7 +7884,7 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
                 cancellation_token: CancellationToken::new(),
                 tracker,
                 call_id: call_id.into(),
-                tool_name: codex_tools::ToolName::plain("request_permissions"),
+                tool_name: codex_tools::ToolName::namespaced("permissions", "request_permissions"),
                 source: ToolCallSource::Direct,
                 native_call: None,
                 environments: Default::default(),
@@ -7867,8 +7927,8 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
     assert_eq!(request.permissions, expected_permissions);
 
     session
-        .notify_request_permissions_response(
-            &request.call_id,
+        .answer_permissions(
+            request.reply_id.unwrap(),
             codex_protocol::request_permissions::RequestPermissionsResponse {
                 permissions: request.permissions,
                 scope: PermissionGrantScope::Turn,
@@ -7911,7 +7971,7 @@ async fn request_permissions_tool_rejects_invalid_requests(
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
         call_id: "call-1".into(),
-        tool_name: codex_tools::ToolName::plain("request_permissions"),
+        tool_name: codex_tools::ToolName::namespaced("permissions", "request_permissions"),
         source: ToolCallSource::Direct,
         native_call: None,
         environments: Default::default(),
@@ -8012,8 +8072,8 @@ async fn request_permissions_response_materializes_session_cwd_grants_before_rec
         PathUri::try_from(request.cwd.clone().expect("request cwd")).expect("request cwd URI");
 
     session
-        .notify_request_permissions_response(
-            &request.call_id,
+        .answer_permissions(
+            request.reply_id.unwrap(),
             codex_protocol::request_permissions::RequestPermissionsResponse {
                 permissions: request.permissions,
                 scope: PermissionGrantScope::Session,
@@ -9070,6 +9130,7 @@ where
         step_settings: Arc::new(StepSettings {
             request_country: RequestCountry::default(),
             collaboration_mode,
+            effort_before_override: None,
             reasoning_summary: config.model_reasoning_summary,
             service_tier: None,
             spawn_service_tier_override: None,
@@ -9229,6 +9290,7 @@ where
         .expect("test budget policy"),
         agent_control: Arc::new(agent_control),
         network_proxy: arc_swap::ArcSwapOption::from(None),
+        network_proxy_hosting: crate::NetworkProxyHosting::default(),
         network_proxy_audit_metadata: crate::config::NetworkProxyAuditMetadata::default(),
         managed_network_requirements_configured: false,
         network_approval: Arc::clone(&network_approval),
@@ -9268,6 +9330,7 @@ where
             Vec::new(),
         ),
         executed_tool_calls: executed_tool_calls.clone(),
+        critical_path_blockers: Default::default(),
         code_mode_service: crate::tools::code_mode::CodeModeService::new(
             thread_id,
             Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
@@ -9280,10 +9343,11 @@ where
 
     let session = Arc::new(Session {
         thread_id,
+        is_resumed: false,
         context_ids,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
         outcome_reporting: None,
-        command_approval_publications: tokio_util::task::TaskTracker::new(),
+        approval_publications: tokio_util::task::TaskTracker::new(),
         preserve_review_writes: false,
         installation_id: "11111111-1111-4111-8111-111111111111".to_string(),
         tx_event,
@@ -9297,6 +9361,7 @@ where
         features: config.features.clone(),
 
         isolation: codex_extension_api::SessionIsolation::Inherit,
+        skip_executor_capability_discovery: false,
         tool_policy: Arc::default(),
         windows_sandbox_proxy_settings_mode:
             codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,

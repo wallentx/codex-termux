@@ -71,8 +71,9 @@ async fn managed_runtime_mode_pins_defaults_and_rejects_overrides() -> anyhow::R
             managed_features::resolve_runtime_auth_mode(&configured, Some(&requirements)).is_err()
         );
         assert!(
-            managed_features::validate_explicit_feature_settings_in_config_toml(
+            validate_feature_requirements_for_config_toml(
                 &configured,
+                &ConfigToml::default(),
                 Some(&requirements)
             )
             .is_err()
@@ -655,6 +656,23 @@ fn local_dev_builds_force_file_mcp_oauth_store_modes() {
         resolve_mcp_oauth_credentials_store_mode(OAuthCredentialsStoreMode::Keyring, "1.2.3"),
         OAuthCredentialsStoreMode::Keyring,
     );
+}
+
+#[tokio::test]
+async fn config_honors_disabled_mcp_oauth_storage() -> anyhow::Result<()> {
+    let codex_home = TempDir::new()?;
+    let cfg = toml::from_str(r#"mcp_oauth_credentials_store = "disabled""#)?;
+    let config = load_base_config(codex_home.abs(), cfg).await?;
+
+    assert_eq!(
+        config.mcp_oauth_credentials_store_mode,
+        OAuthCredentialsStoreMode::Disabled,
+    );
+    assert_eq!(
+        resolve_mcp_oauth_credentials_store_mode(OAuthCredentialsStoreMode::Disabled, "0.0.0"),
+        OAuthCredentialsStoreMode::Disabled,
+    );
+    Ok(())
 }
 
 #[tokio::test]

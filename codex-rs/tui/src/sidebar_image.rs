@@ -17,7 +17,6 @@ use crate::image_decode::MAX_PREVIEW_EDGE;
 use crate::pets::ImageProtocol;
 use crate::transcript_image::ImagePlacement;
 use crate::transcript_image::TranscriptImage;
-use crate::transcript_image::terminal_cell_size;
 
 #[cfg(test)]
 #[path = "sidebar_image_tests.rs"]
@@ -86,6 +85,7 @@ impl SidebarImage {
         area: Rect,
         buf: &mut Buffer,
         protocol: Option<ImageProtocol>,
+        cell_size: Option<(u32, u32)>,
     ) -> Option<ImagePlacement> {
         Line::from(self.label.as_str()).dim().render(area, buf);
         let available_rows = area.height.saturating_sub(1 + u16::from(area.height > 2));
@@ -101,12 +101,19 @@ impl SidebarImage {
             return None;
         }
         let Some((protocol, (cw, ch))) = protocol.and_then(|protocol| {
-            let size = terminal_cell_size()
-                .or_else(|| (protocol != ImageProtocol::Sixel).then_some((8, 16)))?;
+            let size =
+                cell_size.or_else(|| (protocol != ImageProtocol::Sixel).then_some((8, 16)))?;
             Some((protocol, size))
         }) else {
             Line::from("Image preview unavailable in this terminal").render(body, buf);
             return None;
+        };
+        let survives_history_insertion = protocol.survives_history_insertion();
+        // Send pixels directly so the thread cannot recover a temporary PNG. iTerm2 still
+        // needs its placements cleared before history scrolls, even with a direct upload.
+        let protocol = match protocol {
+            ImageProtocol::KittyLocalFile => ImageProtocol::Kitty,
+            other => other,
         };
         let (width, height) = self.source_size;
         let (max_width, max_height) = match protocol {
@@ -122,6 +129,7 @@ impl SidebarImage {
         let rows = pixel_height.div_ceil(ch) as u16;
         if !self.fitted.as_ref().is_some_and(|image| {
             image.protocol == protocol
+                && image.survives_history_insertion == survives_history_insertion
                 && image.cell_width == cw
                 && image.cell_height == ch
                 && image.columns == columns
@@ -136,6 +144,7 @@ impl SidebarImage {
                 .to_rgba8();
             self.fitted = Some(Arc::new(TranscriptImage {
                 protocol,
+                survives_history_insertion,
                 columns,
                 rows,
                 pixels,

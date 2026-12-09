@@ -14,7 +14,6 @@ use codex_core::config::Config;
 use codex_core::guardian_review::PreserveReviewWrites;
 use codex_core::guardian_review::ReviewPreparationError;
 use codex_core::guardian_review::ReviewRetrieval;
-use codex_core::guardian_review::ShadowIntake;
 use codex_core::guardian_review::ShadowReviewer;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionFuture;
@@ -31,7 +30,6 @@ use codex_features::GuardianV3ConfigToml;
 use codex_guardian_reviewer::ReviewerTasks;
 use codex_guardian_reviewer::routes_approval_policy_to_guardian;
 use codex_history::HistoryInitialization;
-use codex_message_board::AgentMessageBoard;
 use codex_message_board::LocalAgentMessageBoard;
 use codex_message_board::MessageBoardHost;
 use codex_protocol::AgentPath;
@@ -49,7 +47,6 @@ use crate::LiveDelivery;
 use crate::local_board;
 use crate::local_board_options;
 use crate::shadow_metrics::BoardSize;
-use crate::shadow_metrics::PayloadLimit;
 use crate::shadow_metrics::ShadowMetrics;
 
 #[path = "shadow.rs"]
@@ -191,7 +188,7 @@ struct Host {
 
 pub(super) struct RootWorker {
     pub(super) shadow: bool,
-    pub(super) reader: Arc<dyn AgentMessageBoard>,
+    pub(super) reader: Arc<LocalAgentMessageBoard>,
     // Live wakes coalesce. Callers that need to wait supply a reply sender.
     wake: mpsc::Sender<Option<oneshot::Sender<()>>>,
     lifetime: ReviewerTasks,
@@ -304,7 +301,7 @@ impl Host {
         if tree.stop.is_cancelled() {
             return Ok(());
         }
-        let reader: Arc<dyn AgentMessageBoard> = Arc::new(board.read_only_handle());
+        let reader = Arc::new(board.read_only_handle());
         let lifetime = ReviewerTasks {
             cancellation: tree.stop.child_token(),
             ..Default::default()
@@ -429,11 +426,7 @@ impl Host {
                 && !stopping
             {
                 if let Some(metrics) = metrics {
-                    metrics.stopped(if error.is::<PayloadLimit>() {
-                        "payload_limit"
-                    } else {
-                        failure_stage
-                    });
+                    metrics.stopped(failure_stage, &error);
                 }
                 // Provider error messages can quote the evidence being routed.
                 tracing::warn!(%root, "Guardian housekeeping stopped");
@@ -563,7 +556,6 @@ impl ThreadLifecycleContributor<Config> for Host {
                 enrollment.drain().await;
             }
             input.thread_store.remove::<ShadowReviewer>();
-            input.thread_store.remove::<ShadowIntake>();
             if let Some(actor) = input.thread_store.remove::<ActorReviewer>() {
                 actor.shutdown(crate::actor::Shutdown::ThreadStop).await;
             }

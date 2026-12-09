@@ -36,7 +36,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             last_recapped_turn_count: Some(3),
         };
         app.config.model = Some("gpt-test".into());
-        app.active_thread_id = previous_thread;
+        app.bind_thread_view(previous_thread);
         app.primary_thread_id = previous_thread;
         if let Some(id) = previous_thread {
             app.config
@@ -148,7 +148,10 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
         view.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         view.handle_paste("Keep this task draft!".into());
         app.agents_overview.visible_thread_ids = view.thread_ids();
-        app.chat_widget.show_bottom_pane_view(Box::new(view));
+        app.thread_views
+            .current_mut()
+            .chat_widget
+            .show_bottom_pane_view(Box::new(view));
         let draft = |app: &App| {
             app.agents_overview
                 .view_state
@@ -159,7 +162,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                 .to_string()
         };
         let stale_request = Uuid::new_v4();
-        let refresh_owner = crate::backend_id::BackendId::new();
+        let refresh_owner = app.thread_views.selected_backend_id();
         app.agents_overview.active_refresh = Some((stale_request, refresh_owner));
         let (refresh_guard, refresh_dropped) = tokio::sync::oneshot::channel::<()>();
         app.agents_overview.refresh_task = Some(tokio::spawn(async move {
@@ -186,7 +189,10 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                 Some((WindowsSandboxEnableMode::Elevated, preset, None));
             app.windows_sandbox.setup_started_at = Some(Instant::now());
         } else if previous_thread.is_none() {
-            app.chat_widget.windows_sandbox_elevated_setup_complete = true;
+            app.thread_views
+                .current_mut()
+                .chat_widget
+                .windows_sandbox_elevated_setup_complete = true;
         }
         let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_available = Arc::clone(&available);
@@ -351,7 +357,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             app.reconnect.presentation,
         )
         .await?;
-        let old_event_tx = app.app_event_tx.app_event_tx.clone();
+        let old_event_tx = app.app_event_tx.channel();
         app.agents_overview.active_refresh = Some((Uuid::new_v4(), parked_owner));
         crate::boxed_future!(app.finish_reconnect(
             &mut tui,
@@ -645,12 +651,12 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                     crate::boxed_future!(app.handle_event(&mut tui, &mut session, event)).await?;
                 }
             }
-            let channel = app.threads.thread_event_channels.get(&id).unwrap();
             let event = ThreadBufferedEvent::Notification(Box::new(
                 agent_message_delta_notification(id, "new-turn", "new-item", "fresh delivery"),
             ));
-            channel.sender.send(event).await?;
-            assert!(app.active_thread_rx_mut().unwrap().try_recv().is_ok());
+            let store = Arc::clone(&app.ensure_thread_channel(id).store);
+            app.deliver_view_event(id, &store, event);
+            assert!(app.pop_active_thread_event().is_some());
         }
         session.shutdown().await?;
         let methods = server.await??;

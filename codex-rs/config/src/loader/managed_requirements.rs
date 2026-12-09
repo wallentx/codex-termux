@@ -33,13 +33,23 @@ pub async fn load_managed_requirements_state(
     codex_home: &Path,
     options: impl Into<ConfigLoadOptions>,
 ) -> io::Result<ConfigRequirementsToml> {
+    let (requirements, _) = load_managed_requirements_with_layers(fs, codex_home, options).await?;
+    Ok(requirements)
+}
+
+/// Return the effective policy and the layers that contributed to it from the same read.
+pub async fn load_managed_requirements_with_layers(
+    fs: &dyn ExecutorFileSystem,
+    codex_home: &Path,
+    options: impl Into<ConfigLoadOptions>,
+) -> io::Result<(ConfigRequirementsToml, Vec<RequirementsLayerEntry>)> {
     let ConfigLoadOptions {
         loader_overrides: overrides,
         strict_config,
         cloud_config_bundle,
     } = options.into();
     if overrides.ignore_managed_requirements {
-        return Ok(ConfigRequirementsToml::default());
+        return Ok((ConfigRequirementsToml::default(), Vec::new()));
     }
 
     let mut bundle_requirements = Vec::new();
@@ -53,7 +63,7 @@ pub async fn load_managed_requirements_state(
             .map(|layer| layer.with_base_dir(base_dir.clone()))
             .collect();
     }
-    let (requirements, _, _) = load_requirements_from_sources(
+    let (requirements, _, layers) = load_requirements_from_sources(
         fs,
         codex_home,
         &overrides,
@@ -67,7 +77,7 @@ pub async fn load_managed_requirements_state(
     // Full config loads also validate required provider definitions when
     // constructing ConfigLayerStack, including providers not in use by this thread.
     let _ = crate::model_provider_requirements::to_config(&requirements_toml)?;
-    Ok(requirements_toml)
+    Ok((requirements_toml, layers))
 }
 
 /// Loads only managed review requirements, preserving their provenance and source validity.
@@ -154,6 +164,7 @@ pub async fn load_guardian_policy_snapshot(
                             | "auto_review"
                             | "guardian_policy_config"
                             | "guardian_extra_policy"
+                            | "model_catalog_json"
                             | "config_server"
                             | "gateway"
                     )
@@ -212,9 +223,25 @@ pub(super) async fn load_requirements_from_sources(
     .await?;
     let mut requirements = crate::requirements_layers::compose_requirements_with_config_server(
         requirements_layers.clone(),
-        applied.and_then(crate::BundleConfigServer::resolution),
+        applied,
     )?
     .unwrap_or_default();
+    // An old server's allowlist must not authorize routes after local enrollment
+    // changes. This also guards live chats, which reload requirements without
+    // constructing a full session configuration.
+    if requirements.allowed_model_providers.is_some()
+        && let Some(applied) = applied
+        && requirements
+            .config_server
+            .as_ref()
+            .map(|server| &server.value)
+            != Some(applied.configured())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The configuration server changed. Reload managed configuration before using its model providers.",
+        ));
+    }
     if overrides.ignore_login_requirements {
         requirements.allowed_login_methods = None;
         requirements.allowed_chatgpt_workspaces = None;

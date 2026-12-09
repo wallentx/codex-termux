@@ -156,7 +156,10 @@ async fn daybreak_refusal_offers_enable_for_the_next_turn() {
     model.model = "gpt-5.6-sol".into();
     model.available_access_programs = Some(codex_protocol::openai_models::ModelAccessPrograms {
         daybreak_availability: Default::default(),
-        cyber: vec![codex_protocol::turn_input::CyberAccessProgram::DaybreakBlue],
+        cyber: vec![
+            codex_protocol::turn_input::CyberAccessProgram::Standard,
+            codex_protocol::turn_input::CyberAccessProgram::DaybreakBlue,
+        ],
     });
     set_test_model_catalog(&mut chat, vec![model]);
 
@@ -261,7 +264,10 @@ async fn daybreak_refusal_offers_enable_for_the_next_turn() {
     daybreak.model = "gpt-5.6-sol".into();
     daybreak.available_access_programs = Some(codex_protocol::openai_models::ModelAccessPrograms {
         daybreak_availability: Default::default(),
-        cyber: vec![codex_protocol::turn_input::CyberAccessProgram::DaybreakBlue],
+        cyber: vec![
+            codex_protocol::turn_input::CyberAccessProgram::Standard,
+            codex_protocol::turn_input::CyberAccessProgram::DaybreakBlue,
+        ],
     });
     set_test_model_catalog(&mut chat, vec![daybreak.clone()]);
     chat.set_model("gpt-5.6-sol");
@@ -536,26 +542,74 @@ async fn status_line_branch_changes_render_no_changes() {
 
 #[tokio::test]
 async fn stale_status_line_git_summary_update_is_ignored() {
-    let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.status_line_git_summary_cwd = Some(PathBuf::from("/expected"));
-    chat.status_line_git_summary_pending = true;
-
-    chat.set_status_line_git_summary(
-        PathBuf::from("/other"),
-        StatusLineGitSummary {
-            pull_request: Some(crate::branch_summary::StatusLinePullRequest {
-                number: 20_252,
-                url: "https://github.com/openai/codex/pull/20252".to_string(),
-            }),
-            branch_change_stats: Some(crate::branch_summary::GitBranchDiffStats {
-                additions: 143,
-                deletions: 22,
-            }),
-        },
+    let (mut chat, mut events, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    install_workspace_command_runner(&mut chat);
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    let cwd = chat.session_cwd().clone();
+    let mut settings = super::app_server::thread_settings_for_test(chat.current_model(), thread_id);
+    settings.thread_settings.cwd = cwd.clone().into();
+    settings.thread_settings.environments =
+        Some(vec![codex_app_server_protocol::ThreadEnvironment {
+            environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.into(),
+            cwd: cwd.clone().into(),
+            runtime_workspace_roots: vec![cwd.into()],
+        }]);
+    settings.thread_settings.active_permission_profile = Some(
+        codex_app_server_protocol::ActivePermissionProfile::new("work"),
     );
+    settings.thread_settings.sandbox_policy = codex_app_server_protocol::SandboxPolicy::ReadOnly {
+        network_access: true,
+    };
+    chat.remote_connection = Some(crate::status::remote_connection::RemoteConnectionStatus {
+        address: "local".into(),
+        version: None,
+        is_local_daemon: true,
+        is_managed_daemon: false,
+    });
+    chat.local_settings.tui.status_line = Some(vec!["pull-request-number".into()]);
+    chat.on_thread_settings_updated(settings.clone());
+    let (task, summary) = loop {
+        if let AppEvent::StatusLineGitSummaryUpdated { task, summary } =
+            events.recv().await.unwrap()
+        {
+            break (task, summary);
+        }
+    };
+    chat.set_status_line_git_summary(task, summary.clone());
+    chat.on_thread_settings_updated(settings.clone());
+    insta::assert_snapshot!(status_line_text(&chat).unwrap(), @"PR #42");
 
+    // A reselected custom profile can change permissions without changing its name.
+    chat.request_status_line_git_summary_refresh();
+    let pending = chat
+        .status_line_git_summary_pending
+        .as_ref()
+        .unwrap()
+        .abort_handle();
+    settings.thread_settings.sandbox_policy = codex_app_server_protocol::SandboxPolicy::ReadOnly {
+        network_access: false,
+    };
+    chat.on_thread_settings_updated(settings);
+    chat.set_status_line_git_summary(pending.id(), summary.clone());
     assert!(chat.status_line_git_summary.is_none());
-    assert!(!chat.status_line_git_summary_pending);
+
+    chat.set_permission_profile_from_session_snapshot(PermissionProfileSnapshot::legacy(
+        PermissionProfile::read_only(),
+    ))
+    .unwrap();
+    chat.set_status_line_git_summary(task, summary.clone());
+    assert!(chat.status_line_git_summary.is_none());
+    let previous = chat
+        .status_line_git_summary_pending
+        .as_ref()
+        .unwrap()
+        .abort_handle();
+    chat.current_cwd = chat.session_cwd().join("other").unwrap();
+    chat.refresh_status_line();
+    chat.set_status_line_git_summary(previous.id(), summary);
+    assert!(chat.status_line_git_summary.is_none());
+    assert!(chat.status_line_git_summary_pending.is_some());
 }
 
 #[tokio::test]
@@ -749,12 +803,14 @@ async fn completed_plan_table_tail_skips_provisional_history_insert() {
     );
 }
 
-#[tokio::test]
-#[cfg_attr(target_os = "windows", ignore = "disabled on windows")]
-async fn configured_pet_load_is_deferred_until_after_construction() {
-    let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
+async fn configured_pet_init() -> (
+    tempfile::TempDir,
+    ChatWidgetInit,
+    tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+) {
+    let (tx_raw, rx) = unbounded_channel::<AppEvent>();
     let tx = AppEventSender::new(tx_raw);
-    let (_codex_home, cfg) = test_config().await;
+    let (codex_home, cfg) = test_config().await;
     let mut local_settings = crate::test_support::client_settings(&cfg);
     local_settings.tui.pet = Some(crate::pets::DEFAULT_PET_ID.to_string());
     crate::pets::write_test_pack(&cfg.codex_home);
@@ -783,9 +839,39 @@ async fn configured_pet_load_is_deferred_until_after_construction() {
         session_telemetry,
     };
 
+    (codex_home, init, rx)
+}
+
+#[tokio::test]
+async fn managed_pets_requirement_prevents_loading_a_saved_pet() {
+    let (_codex_home, mut init, _rx) = configured_pet_init().await;
+    init.config.features =
+        crate::legacy_core::config::ManagedFeatures::from_configured_with_warnings(
+            init.config.features.get().clone(),
+            Some(codex_config::Sourced::new(
+                toml::from_str("pets = false").unwrap(),
+                codex_config::RequirementSource::Unknown,
+            )),
+            &mut Vec::new(),
+        )
+        .unwrap();
+    let mut chat = ChatWidget::new_with_app_event(init);
+    assert!(!chat.set_feature_enabled(Feature::Pets, /*enabled*/ true));
+    assert!(chat.configured_pet_load_generation.is_none());
+    assert!(chat.ambient_pet.is_none());
+    assert_eq!(
+        chat.local_settings.tui.pet.as_deref(),
+        Some(crate::pets::DEFAULT_PET_ID)
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "windows", ignore = "disabled on windows")]
+async fn configured_pet_load_is_deferred_until_after_construction() {
+    let (_codex_home, init, mut rx) = configured_pet_init().await;
     let chat = ChatWidget::new_with_app_event(init);
 
-    assert!(!chat.ambient_pet_image_enabled());
+    assert!(chat.ambient_pet.is_none());
     let event = tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 30), rx.recv())
         .await
         .unwrap()
@@ -2628,13 +2714,11 @@ async fn request_user_input_interrupt_pauses_active_goal_turn() {
     ] {
         let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
         let thread_id = start_active_goal_turn(&mut chat);
-        chat.handle_request_user_input_now(ToolRequestUserInputParams {
-            thread_id: thread_id.to_string(),
-            item_id: "call-1".to_string(),
-            turn_id: "turn-1".to_string(),
+        chat.handle_request_user_input_now(crate::bottom_pane::UserInputRequest {
+            request_id: codex_app_server_protocol::RequestId::String("call-1".to_string()),
+            thread_id,
             questions: Vec::new(),
             is_blocking: true,
-            auto_resolution_ms: None,
         });
 
         chat.handle_key_event(key_event);
@@ -4400,7 +4484,7 @@ async fn status_line_branch_state_resets_when_git_branch_disabled() {
 #[tokio::test]
 async fn status_line_branch_refreshes_after_turn_complete() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    install_noop_workspace_command_runner(&mut chat);
+    install_workspace_command_runner(&mut chat);
     chat.local_settings.tui.status_line = Some(vec!["git-branch".to_string()]);
     chat.status_line_branch_lookup_complete = true;
     chat.status_line_branch_pending = false;
@@ -4413,7 +4497,7 @@ async fn status_line_branch_refreshes_after_turn_complete() {
 #[tokio::test]
 async fn status_line_branch_refreshes_after_interrupt() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    install_noop_workspace_command_runner(&mut chat);
+    install_workspace_command_runner(&mut chat);
     chat.local_settings.tui.status_line = Some(vec!["git-branch".to_string()]);
     chat.status_line_branch_lookup_complete = true;
     chat.status_line_branch_pending = false;
@@ -4423,16 +4507,16 @@ async fn status_line_branch_refreshes_after_interrupt() {
     assert!(chat.status_line_branch_pending);
 }
 
-fn install_noop_workspace_command_runner(chat: &mut ChatWidget) {
-    chat.workspace_command_runner = Some(std::sync::Arc::new(NoopWorkspaceCommandRunner));
+fn install_workspace_command_runner(chat: &mut ChatWidget) {
+    chat.workspace_command_runner = Some(std::sync::Arc::new(FooterCommandRunner));
 }
 
-struct NoopWorkspaceCommandRunner;
+struct FooterCommandRunner;
 
-impl crate::workspace_command::WorkspaceCommandExecutor for NoopWorkspaceCommandRunner {
+impl crate::workspace_command::WorkspaceCommandExecutor for FooterCommandRunner {
     fn run(
         &self,
-        _command: crate::workspace_command::WorkspaceCommand,
+        command: crate::workspace_command::WorkspaceCommand,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
@@ -4444,10 +4528,17 @@ impl crate::workspace_command::WorkspaceCommandExecutor for NoopWorkspaceCommand
                 + '_,
         >,
     > {
-        Box::pin(async {
+        Box::pin(async move {
+            let stdout = if command.argv[0] == "gh"
+                && command.permission_profile.as_deref() == Some("work")
+            {
+                r#"{"number":42,"url":"https://github.com/openai/codex/pull/42","state":"OPEN"}"#
+            } else {
+                ""
+            };
             Ok(crate::workspace_command::WorkspaceCommandOutput {
-                exit_code: 1,
-                stdout: String::new(),
+                exit_code: i32::from(stdout.is_empty()),
+                stdout: stdout.into(),
                 stderr: String::new(),
             })
         })

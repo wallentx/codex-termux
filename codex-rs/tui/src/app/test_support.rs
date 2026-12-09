@@ -15,6 +15,82 @@ use codex_models_manager::test_support::get_model_offline_for_tests;
 pub(crate) use super::cloud_switch_wait::ClipboardHandoff;
 pub(crate) use super::cloud_switch_wait::wait_for_cloud_switch;
 
+impl App {
+    pub(super) fn handle_consolidate_agent_message(
+        &mut self,
+        tui: &mut tui::Tui,
+        source: history_cell::AgentMarkdownCell,
+        emitted_cells: usize,
+        scrollback_reflow: crate::app_event::ConsolidationScrollbackReflow,
+        deferred_history_cell: Option<Box<dyn HistoryCell>>,
+    ) -> Result<()> {
+        let reflow = self.update_history(tui, |view, output| {
+            view.consolidate_agent_message(
+                output,
+                source,
+                emitted_cells,
+                scrollback_reflow,
+                deferred_history_cell,
+            )
+        });
+        self.finish_stream_reflow(tui, reflow)
+    }
+
+    pub(super) fn prepend_older_transcript_cells(&mut self, cells: Vec<Arc<dyn HistoryCell>>) {
+        self.thread_views
+            .current_mut()
+            .prepend_older_transcript_cells(cells, self.overlay.as_mut());
+    }
+
+    pub(super) fn join_older_activity_group(&mut self, boundary: usize, turns: &[Turn]) {
+        self.thread_views.current_mut().join_older_activity_group(
+            boundary,
+            turns,
+            self.overlay.as_mut(),
+        );
+    }
+}
+
+impl super::thread_views::ThreadView {
+    pub(super) fn render_transcript(&mut self, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+        self.transcript_view
+            .render(area, buf, &self.transcript_cells);
+    }
+
+    pub(super) fn selected_transcript_text(&mut self) -> Option<String> {
+        self.transcript_view.selected_text(&self.transcript_cells)
+    }
+}
+
+impl App {
+    fn set_test_displayed_thread(&mut self, thread_id: ThreadId) {
+        if self.active_thread_id().is_none() {
+            self.bind_thread_view(Some(thread_id));
+            self.thread_views.detach();
+        }
+    }
+
+    pub(super) fn configure_test_thread(&mut self, thread_id: ThreadId) {
+        let session = super::tests::test_thread_session(thread_id, self.config.cwd.to_path_buf());
+        self.configure_test_session(session);
+    }
+
+    pub(super) fn configure_test_session(&mut self, session: ThreadSessionState) {
+        self.set_test_displayed_thread(session.thread_id);
+        self.chat_widget.handle_thread_session(session);
+    }
+
+    pub(super) fn configure_test_thread_quiet(&mut self, thread_id: ThreadId) {
+        let session = super::tests::test_thread_session(thread_id, self.config.cwd.to_path_buf());
+        self.configure_test_session_quiet(session);
+    }
+
+    pub(super) fn configure_test_session_quiet(&mut self, session: ThreadSessionState) {
+        self.set_test_displayed_thread(session.thread_id);
+        self.chat_widget.handle_thread_session_quiet(session);
+    }
+}
+
 /// Opt in to testing the original Command Center modal through the chat widget.
 pub(super) fn use_modal_agents_overview(app: &mut App) {
     app.config
@@ -64,10 +140,10 @@ pub(crate) async fn make_test_app() -> Box<App> {
         session_telemetry,
         terminal_size_tags: Vec::new(),
         backend_event_generations: HashMap::new(),
-        app_event_tx,
         backend_registry: Default::default(),
         local_settings: chat_widget.local_settings.clone(),
-        chat_widget,
+        app_event_tx,
+        thread_views: ThreadViews::new(Default::default(), chat_widget),
         workspace_command_runner: None,
         backend_preference_context: backend_selection::BackendPreferenceContext::new(
             &config,
@@ -86,29 +162,17 @@ pub(crate) async fn make_test_app() -> Box<App> {
         runtime_approvals_reviewer_override: None,
         runtime_permission_profile_override: None,
         file_search,
-        transcript_cells: Vec::new(),
-        native_history: Default::default(),
-        transcript_view: Default::default(),
         conversation_frame: Default::default(),
         overlay: None,
         retained_analytics: None,
-        deferred_history_lines: Vec::new(),
-        has_emitted_history_lines: false,
-        transcript_reflow: TranscriptReflowState::default(),
-        initial_history_replay_buffer: None,
         pending_thread_switch_resets: 0,
         pending_input_drain: None,
-        scrollback_has_older_history: false,
         enhanced_keys_supported: false,
         keymap: crate::keymap::RuntimeKeymap::defaults(),
         key_chord_matcher: crate::keymap::KeyChordMatcher::default(),
         routed_key_activation: None,
-        commit_animation: None,
         status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
         terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
-        skill_load_warnings: SkillLoadWarningState::default(),
-        backtrack: BacktrackState::default(),
-        backtrack_render_pending: false,
         feedback: codex_feedback::CodexFeedback::new(),
         feedback_audience: FeedbackAudience::External,
         environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
@@ -140,7 +204,6 @@ pub(crate) async fn make_test_app() -> Box<App> {
         pane_resize: None,
         passive_link_drag: None,
         sidebar_press: None,
-        active_thread_id: None,
         primary_thread_id: None,
         last_subagent_backfill_attempt: None,
         primary_session_configured: None,
@@ -164,7 +227,6 @@ pub(crate) async fn make_test_app() -> Box<App> {
         active_mcp_login_ids: HashMap::new(),
         pending_plugin_enabled_writes: HashMap::new(),
         pending_hook_enabled_writes: HashMap::new(),
-        recap: recap::RecapState::default(),
         _test_codex_home: test_codex_home,
     })
 }

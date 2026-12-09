@@ -10,7 +10,6 @@ use crate::guardian::review_session::review_turn;
 use crate::guardian_review::AttachedReviewer;
 use crate::guardian_review::PreparedAssessment;
 use crate::guardian_review::ReviewPreparationError;
-use codex_analytics::GuardianReviewSessionKind;
 use codex_guardian_context::ComposedContext;
 use codex_guardian_reviewer::GuardianReviewSessionOutcome;
 use codex_guardian_reviewer::SessionDisposition;
@@ -135,19 +134,18 @@ impl AttachedApproval {
             };
             let model = reservation.insert(model);
             let config = &self.config;
-            let kind = model.session_kind();
             let runtime = model.runtime();
             analytics = runtime.analytics(
                 &config.review_model,
                 config.default_reasoning_effort.as_ref(),
                 &config.spawn_config.model_provider_id,
-                kind,
-                matches!(kind, GuardianReviewSessionKind::TrunkReused),
+                model.session_kind(),
+                model.has_prior_review_context(),
             );
-            let action = codex_guardian_reviewer::build_guardian_planned_action(
+            let action = crate::guardian::prompt::planned_action(
                 &approval.request,
                 reasons.retry.clone().or_else(|| reasons.approval.clone()),
-                approval.context.enclosing_invocation_id.as_deref(),
+                Some(&approval.context),
                 config.spawn_config.guardian_sync_elastic_budget.as_ref(),
             )
             .map_err(GuardianReviewSessionOutcome::PromptBuildFailed)?;
@@ -173,7 +171,7 @@ impl AttachedApproval {
                     text: super::super::super::prompt::GUARDIAN_TRANSCRIPT_START.to_owned(),
                     text_elements: Vec::new(),
                 }],
-                guardian_output_schema(),
+                config.deny_threshold_basis_points,
             );
             let turn = PreparedVerdictTurn {
                 request,
@@ -184,8 +182,9 @@ impl AttachedApproval {
                 node_repl_evidence_sequence: None,
             };
             usage_at_start = Some(runtime.token_usage_baseline().await);
-            if matches!(kind, GuardianReviewSessionKind::TrunkReused) {
-                ensure_guardian_followup_reminder(runtime).await;
+            if model.has_prior_review_context() {
+                ensure_guardian_followup_reminder(runtime, config.deny_threshold_basis_points)
+                    .await;
             }
             prepare_verdict_session(
                 runtime,

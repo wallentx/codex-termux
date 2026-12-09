@@ -739,6 +739,13 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadSectionMoveResponse,
     },
+    #[experimental("thread/environment/attach")]
+    /// Add a prepared environment to a thread with an active turn (stdio host only).
+    ThreadEnvironmentAttach => "thread/environment/attach" {
+        params: v2::ThreadEnvironmentAttachParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadEnvironmentAttachResponse,
+    },
     #[experimental("thread/settings/update")]
     ThreadSettingsUpdate => "thread/settings/update" {
         params: v2::ThreadSettingsUpdateParams,
@@ -946,6 +953,12 @@ client_request_definitions! {
         serialization: None,
         response: v2::ThreadTurnsListResponse,
     },
+    #[experimental("thread/metadata/list")]
+    ThreadMetadataList => "thread/metadata/list" {
+        params: v2::ThreadMetadataListParams,
+        serialization: None,
+        response: v2::ThreadMetadataListResponse,
+    },
     ThreadItemsList => "thread/items/list" {
         params: v2::ThreadItemsListParams,
         inspect_params: true,
@@ -1096,6 +1109,12 @@ client_request_definitions! {
         params: v2::FsCreateDirectoryParams,
         serialization: None,
         response: v2::FsCreateDirectoryResponse,
+    },
+    #[experimental("fs/createUniqueDirectory")]
+    FsCreateUniqueDirectory => "fs/createUniqueDirectory" {
+        params: v2::FsCreateUniqueDirectoryParams,
+        serialization: None,
+        response: v2::FsCreateUniqueDirectoryResponse,
     },
     FsGetMetadata => "fs/getMetadata" {
         params: v2::FsGetMetadataParams,
@@ -1498,7 +1517,7 @@ client_request_definitions! {
 
     #[experimental("account/voiceSettings/read")]
     AccountVoiceSettingsRead => "account/voiceSettings/read" {
-        params: #[ts(type = "undefined")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
+        params: #[ts(optional, as = "Option<v2::AccountVoiceSettingsReadParams>")] #[serde(default, skip_serializing_if = "Option::is_none")] v2::NullableAccountVoiceSettingsReadParams,
         serialization: None,
         response: v2::AccountVoiceSettingsReadResponse,
     },

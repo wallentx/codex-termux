@@ -297,11 +297,10 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
         if mode == "remote-null-fast" {
             app.config.features.enable(Feature::FastMode)?;
         }
-        app.chat_widget
-            .handle_thread_session_quiet(test_thread_session(
-                ThreadId::new(),
-                launch.path().to_path_buf(),
-            ));
+        app.configure_test_session_quiet(test_thread_session(
+            ThreadId::new(),
+            launch.path().to_path_buf(),
+        ));
         trust_launch_folder(&mut app);
         let mut server_config = app.config.clone();
         server_config.codex_home = server_home.path().to_path_buf().abs();
@@ -917,8 +916,10 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
     app.pending_startup_thread_start = true;
     app.handle_startup_thread_started(&mut server, Ok(started))
         .await?;
+    app.chat_widget.insert_str("Background draft");
     app.new_agents_overview_session(&mut tui, &mut server, /*cwd*/ None)
         .await?;
+    assert_eq!(app.threads.overview.unused_startup_thread, None);
     app.select_agents_overview_thread(&mut tui, &mut server, startup)
         .await?;
     assert_eq!(app.chat_widget.thread_id(), Some(startup));
@@ -1037,7 +1038,6 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
     assert!(recorded_params(&requests, "turn/start").is_empty());
     app.select_agents_overview_thread(&mut tui, &mut server, startup)
         .await?;
-    app.chat_widget.insert_str("Background draft");
     app.select_agents_overview_thread(&mut tui, &mut server, first)
         .await?;
     assert!(

@@ -29,6 +29,8 @@ use codex_app_server_client::InProcessClientStartArgs;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
+use codex_app_server_protocol::GetAuthStatusParams;
+use codex_app_server_protocol::GetAuthStatusResponse;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::McpServerElicitationAction;
 use codex_app_server_protocol::McpServerElicitationRequest;
@@ -44,6 +46,7 @@ use codex_app_server_protocol::ThreadForkParams;
 use codex_app_server_protocol::ThreadForkResponse;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadItemsListCursor;
 use codex_app_server_protocol::ThreadItemsListParams;
 use codex_app_server_protocol::ThreadItemsListResponse;
@@ -60,6 +63,8 @@ use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadUnsubscribeParams;
 use codex_app_server_protocol::ThreadUnsubscribeResponse;
+use codex_app_server_protocol::Turn;
+use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnInterruptParams;
 use codex_app_server_protocol::TurnInterruptResponse;
 use codex_app_server_protocol::TurnStartParams;
@@ -100,6 +105,7 @@ use codex_login::enforce_login_restrictions;
 use codex_login::is_workload_identity_selected;
 use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
 use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_otel::set_parent_from_context;
 use codex_otel::traceparent_context_from_env;
 use codex_protocol::SessionId;
@@ -317,6 +323,11 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         output_schema: output_schema_path,
         mut config_overrides,
     } = cli;
+    if output_schema_path.is_some() && matches!(command, Some(ExecCommand::Review(_))) {
+        anyhow::bail!(
+            "--output-schema is not supported with `codex exec review`. Use `codex exec --output-schema` with a review prompt instead."
+        );
+    }
     if cyber_access_program.is_some() {
         match command.as_ref() {
             Some(ExecCommand::Review(_)) => {
@@ -649,6 +660,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     };
 
     let overrides = ConfigOverrides {
+        use_search_mcp: None,
         model,
         review_model: None,
         approval_policy: dangerously_bypass_approvals_and_sandbox.then_some(AskForApproval::Never),
@@ -1129,6 +1141,38 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             })?,
     );
 
+    // An overridden endpoint may supply credentials upstream. Only reject a
+    // confirmed missing login for the built-in provider's default endpoint.
+    if !matches!(initial_operation, InitialOperation::ForkOnly)
+        && config.model_provider_id == OPENAI_PROVIDER_ID
+        && config.model_provider.base_url.is_none()
+        && !is_workload_identity_selected()
+        && let Ok(status) = client
+            .request_typed::<GetAuthStatusResponse>(ClientRequest::GetAuthStatus {
+                request_id: request_ids.next(),
+                params: GetAuthStatusParams {
+                    include_token: Some(false),
+                    refresh_token: Some(false),
+                },
+            })
+            .await
+        && status.requires_openai_auth == Some(true)
+        && status.auth_method.is_none()
+    {
+        let message = "Not logged in. Run `codex login` or set CODEX_API_KEY.";
+        if let Some(worktree) = &managed_worktree
+            && let Err(err) = worktree
+                .manager
+                .remove(&worktree.source_cwd, &worktree.checkout)
+        {
+            anyhow::bail!(
+                "{message} Could not remove unused checkout at {}: {err}. Remove it manually with `git worktree remove` when safe.",
+                worktree.checkout.display()
+            );
+        }
+        anyhow::bail!(message);
+    }
+
     let mut daybreak_enabled = config.daybreak_enabled;
     let mut resumed_workspace_roots = None;
     let mut first_turn_cwd = Some(default_cwd);
@@ -1343,7 +1387,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         let _ = interrupt_output.send(event_processor::WriteStatus::Interrupted);
     });
 
-    let task_id = match initial_operation {
+    let (task_id, pending_review) = match initial_operation {
         InitialOperation::ForkOnly => {
             request_shutdown(&client, &mut request_ids, &primary_thread_id_for_span)
                 .await
@@ -1436,7 +1480,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             }
             let task_id = response.turn.id;
             info!("Sent prompt with event ID: {task_id}");
-            task_id
+            (task_id, None)
         }
         InitialOperation::Review { review_request } => {
             let response: ReviewStartResponse = send_request_with_response(
@@ -1459,9 +1503,9 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                     turn: response.turn.clone(),
                 },
             ));
-            let task_id = response.turn.id;
+            let task_id = response.turn.id.clone();
             info!("Sent review request with event ID: {task_id}");
-            task_id
+            (task_id, Some(response.turn))
         }
     };
     exec_span.record("turn.id", task_id.as_str());
@@ -1472,6 +1516,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         ExecTurn {
             thread_id: primary_thread_id.to_string(),
             turn_id: task_id,
+            pending_review,
             ephemeral: config.ephemeral,
             history_mode,
         },
@@ -1485,6 +1530,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
 struct ExecTurn {
     thread_id: String,
     turn_id: String,
+    pending_review: Option<Turn>,
     ephemeral: bool,
     history_mode: ThreadHistoryMode,
 }
@@ -1500,6 +1546,7 @@ async fn finish_turn(
     let ExecTurn {
         thread_id,
         turn_id: task_id,
+        mut pending_review,
         ephemeral: thread_ephemeral,
         history_mode,
     } = turn;
@@ -1598,6 +1645,28 @@ async fn finish_turn(
                             anyhow::bail!("Could not recover the Cloud reply: {err}");
                         }
                         warn!("{err}");
+                    }
+
+                    // Exec announces the review before Git resolves its target. If setup
+                    // fails, no task exists to send the matching completion.
+                    if let ServerNotification::ItemCompleted(item) = &notification
+                        && matches!(
+                            item.item.payload,
+                            ThreadItemPayload::EnteredReviewMode { .. }
+                        )
+                    {
+                        pending_review = None;
+                    } else if let ServerNotification::Error(error) = &notification
+                        && !error.will_retry
+                        && let Some(mut turn) = pending_review.take()
+                    {
+                        let _ = event_processor.process_server_notification(notification);
+                        turn.status = codex_app_server_protocol::TurnStatus::Failed;
+                        notification =
+                            ServerNotification::TurnCompleted(TurnCompletedNotification {
+                                thread_id: primary_thread_id_for_requests.clone(),
+                                turn,
+                            });
                     }
 
                     match event_processor.process_server_notification(notification) {

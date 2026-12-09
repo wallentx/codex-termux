@@ -20,6 +20,11 @@ use codex_windows_sandbox::CODEX_WINDOWS_SANDBOX_ARG1;
 use std::os::unix::fs::symlink;
 use tempfile::TempDir;
 
+/// Pane-scoped credential. Only the interactive CLI may retain a private copy.
+pub const TERMINAL_RESUME_TOKEN_ENV: &str = "OSC7577_TOKEN";
+// Older draft terminals also pass a credential. Strip it, but never report with it.
+const LEGACY_RESUME_TOKEN_ENV: &str = "PROGRAM_RESUME_TOKEN";
+
 const APPLY_PATCH_ARG0: &str = "apply_patch";
 const MISSPELLED_APPLY_PATCH_ARG0: &str = "applypatch";
 const LOCK_FILENAME: &str = ".lock";
@@ -61,6 +66,20 @@ impl Arg0PathEntryGuard {
 }
 
 pub fn arg0_dispatch() -> Option<Arg0PathEntryGuard> {
+    // Linux procfs retains the initial environment even after remove_var.
+    let keys = [TERMINAL_RESUME_TOKEN_ENV, LEGACY_RESUME_TOKEN_ENV];
+    #[cfg(target_os = "linux")]
+    if keys.iter().any(|key| std::env::var_os(key).is_some())
+        && let Err(err) = codex_process_hardening::disable_process_dumping()
+    {
+        eprintln!("Could not protect the terminal resume credential: {err}");
+        std::process::exit(1);
+    }
+    for key in keys {
+        // SAFETY: single-threaded startup, before even the Linux spawn helper.
+        unsafe { std::env::remove_var(key) };
+    }
+
     #[cfg(target_os = "linux")]
     codex_utils_pty::init_spawn_helper(std::env::args_os());
     // Determine if we were invoked via the special alias.
@@ -71,6 +90,19 @@ pub fn arg0_dispatch() -> Option<Arg0PathEntryGuard> {
         .and_then(|s| s.to_str())
         .unwrap_or("");
 
+    // Older system bwrap cannot override argv[0]. Network and mount
+    // verification options may precede the inner descriptor argument.
+    #[cfg(target_os = "linux")]
+    if Path::new(&argv0).parent() == Some(Path::new("/proc/self/fd")) {
+        let marker = format!("--inner-exe-fd={exe_name}");
+        if std::env::args_os()
+            .skip(1)
+            .take_while(|arg| arg != "--")
+            .any(|arg| arg == marker.as_str())
+        {
+            codex_linux_sandbox::run_main();
+        }
+    }
     if exe_name == CODEX_LINUX_SANDBOX_ARG0 {
         // Safety: [`run_main`] never returns.
         codex_linux_sandbox::run_main();
@@ -297,7 +329,10 @@ where
             Err(dotenvy::Error::Io(err)) if err.kind() != std::io::ErrorKind::InvalidData => break,
             Err(_) => continue,
         };
-        if !key.to_ascii_uppercase().starts_with(ILLEGAL_ENV_VAR_PREFIX) {
+        if !key.to_ascii_uppercase().starts_with(ILLEGAL_ENV_VAR_PREFIX)
+            && !key.eq_ignore_ascii_case(TERMINAL_RESUME_TOKEN_ENV)
+            && !key.eq_ignore_ascii_case(LEGACY_RESUME_TOKEN_ENV)
+        {
             // It is safe to call set_var() because our process is
             // single-threaded at this point in its execution.
             unsafe { std::env::set_var(&key, &value) };
@@ -323,20 +358,22 @@ fn prepare_path_entry_for_codex_aliases(
 ) -> std::io::Result<(Arg0PathEntryGuard, OsString)> {
     let codex_home = find_codex_home()?;
     #[cfg(not(debug_assertions))]
-    {
-        // Guard against placing helpers in system temp directories outside debug builds.
-        let temp_root = std::env::temp_dir();
-        if codex_home.starts_with(&temp_root) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Refusing to create helper binaries under temporary dir {temp_root:?} (codex_home: {codex_home:?})"
-                ),
-            ));
-        }
-    }
+    validate_codex_home_for_aliases(&codex_home, &std::env::temp_dir())?;
 
     prepare_aliases_in_home(&codex_home, existing_path)
+}
+
+#[cfg(any(not(debug_assertions), test))]
+fn validate_codex_home_for_aliases(codex_home: &Path, temp_root: &Path) -> std::io::Result<()> {
+    if codex_home.starts_with(temp_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Cannot create Codex helper binaries because CODEX_HOME resolves to {codex_home:?} under the system temporary directory {temp_root:?}. Set CODEX_HOME to an existing writable directory outside the system temporary directory."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 // The production entry point validates the home before reaching this filesystem seam.
@@ -692,6 +729,17 @@ mod tests {
             ],
         );
         Ok(())
+    }
+
+    #[test]
+    fn temporary_codex_home_warning_explains_how_to_fix_path() {
+        let error = super::validate_codex_home_for_aliases(
+            Path::new("/system-temp/codex"),
+            Path::new("/system-temp"),
+        )
+        .expect_err("temporary Codex home should be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        insta::assert_snapshot!(error.to_string(), @r#"Cannot create Codex helper binaries because CODEX_HOME resolves to "/system-temp/codex" under the system temporary directory "/system-temp". Set CODEX_HOME to an existing writable directory outside the system temporary directory."#);
     }
 
     #[test]

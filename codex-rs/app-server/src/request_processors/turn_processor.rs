@@ -2,6 +2,8 @@ use super::thread_input::can_accept_direct_input;
 use super::thread_input::ensure_direct_input_allowed;
 use super::*;
 use codex_app_server_protocol::ImageReference as V2ImageReference;
+use codex_app_server_protocol::ThreadEnvironmentAttachParams;
+use codex_app_server_protocol::ThreadEnvironmentAttachResponse;
 use codex_app_server_protocol::ThreadGuardianAssessment;
 use codex_app_server_protocol::ThreadGuardianReviewParams;
 use codex_app_server_protocol::ThreadGuardianReviewResponse;
@@ -301,6 +303,36 @@ impl TurnRequestProcessor {
         self.thread_settings_update_inner(request_id, params)
             .await
             .map(|response| Some(response.into()))
+    }
+
+    pub(crate) async fn thread_environment_attach(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: ThreadEnvironmentAttachParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        let (_, thread) = self.load_thread(&params.thread_id).await?;
+        let environment = resolve_turn_environment_requests(
+            self.thread_manager.as_ref(),
+            Some(vec![TurnEnvironmentParams {
+                environment_id: params.environment_id,
+                cwd: params.cwd,
+                runtime_workspace_roots: None,
+            }]),
+        )?
+        .and_then(|mut requests| requests.pop())
+        .ok_or_else(|| internal_error("missing resolved environment for attach"))?;
+        thread
+            .attach_environment(
+                params.turn_id,
+                environment,
+                self.request_trace_context(request_id).await,
+            )
+            .await
+            .map_err(|err| match err.details() {
+                CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
+                _ => internal_error(format!("failed to attach environment: {err}")),
+            })?;
+        Ok(Some(ThreadEnvironmentAttachResponse {}.into()))
     }
 
     pub(crate) async fn turn_settings_update(
@@ -630,7 +662,8 @@ impl TurnRequestProcessor {
                 })?;
         self.ensure_direct_input_allowed(&request_id, thread.as_ref())
             .await?;
-        self.config_manager
+        let requirements = self
+            .config_manager
             .check_thread_model_provider(thread.config().await.as_ref())
             .await
             .map_err(|error| config_load_error(&error))?;
@@ -750,6 +783,7 @@ impl TurnRequestProcessor {
         let thread_settings = self
             .build_thread_settings_overrides(
                 thread.as_ref(),
+                Some(&requirements),
                 ThreadSettingsBuildParams {
                     method: "turn/start",
                     disabled_plugin_ids: params.disabled_plugin_ids,
@@ -841,6 +875,7 @@ impl TurnRequestProcessor {
             .await;
         let turn = Turn {
             id: turn_id,
+            client_turn_id: None,
             root_turn_id: Some(root_turn_id),
             items: vec![],
             items_view: TurnItemsView::NotLoaded,
@@ -915,6 +950,7 @@ impl TurnRequestProcessor {
     async fn build_thread_settings_overrides(
         &self,
         thread: &CodexThread,
+        requirements: Option<&codex_config::ConfigRequirementsToml>,
         params: ThreadSettingsBuildParams,
     ) -> Result<codex_protocol::protocol::ThreadSettingsOverrides, JSONRPCErrorError> {
         let ThreadSettingsBuildParams {
@@ -969,10 +1005,66 @@ impl TurnRequestProcessor {
             approval_policy.map(codex_app_server_protocol::AskForApproval::to_core);
         let approvals_reviewer =
             approvals_reviewer.map(codex_app_server_protocol::ApprovalsReviewer::to_core);
-        let sandbox_policy = sandbox_policy
-            .map(|policy| policy.try_to_core())
-            .transpose()
-            .map_err(|err| invalid_request(format!("invalid sandboxPolicy: {err}")))?;
+        let sandbox_policy = if let Some(mut policy) = sandbox_policy {
+            let requirements = match requirements {
+                Some(requirements) => requirements,
+                None => &self
+                    .config_manager
+                    .load_managed_requirements()
+                    .await
+                    .map_err(|err| config_load_error(&err))?,
+            };
+            if ConfigManager::legacy_profile_id(requirements, &policy)?.is_some()
+                && let codex_app_server_protocol::SandboxPolicy::WorkspaceWrite {
+                    writable_roots,
+                    ..
+                } = &mut policy
+                && !writable_roots.is_empty()
+            {
+                let selections;
+                let (id, roots) = match &environment_requests {
+                    Some(requests) => requests
+                        .environment_requests
+                        .as_slice()
+                        .as_array()
+                        .map(|[env]| (&env.environment_id, &env.workspace_roots)),
+                    None => {
+                        selections = thread.environment_selections().await;
+                        selections
+                            .as_slice()
+                            .as_array()
+                            .map(|[env]| (&env.environment_id, &env.workspace_roots))
+                    }
+                }
+                .ok_or_else(|| {
+                    invalid_request("sandboxPolicy.writableRoots requires one selected environment")
+                })?;
+                // The legacy response can expand /var to /private/var. Only
+                // resolve system aliases for local roots, never mutable symlinks.
+                let aliases = roots
+                    .iter()
+                    .filter(|_| id == LOCAL_ENVIRONMENT_ID)
+                    .filter_map(|root| root.to_abs_path().ok()?.normalize_system_aliases().ok())
+                    .map(|root| PathUri::from_abs_path(&root))
+                    .collect::<Vec<_>>();
+                if writable_roots.iter().any(|root| {
+                    root.to_inferred_path_uri()
+                        .is_none_or(|path| !roots.contains(&path) && !aliases.contains(&path))
+                }) {
+                    return Err(invalid_request(
+                        "sandboxPolicy.writableRoots exceeds the selected workspace roots",
+                    ));
+                }
+                // Echoed folders must follow the environment, not become absolute grants.
+                writable_roots.clear();
+            }
+            let policy = policy
+                .try_to_core()
+                .map_err(|err| invalid_request(format!("invalid sandboxPolicy: {err}")))?;
+            Some(policy)
+        } else {
+            None
+        };
         let (permission_profile, active_permission_profile, profile_workspace_roots) =
             if let Some(permissions) = permissions {
                 let Some(snapshot) = snapshot.as_ref() else {
@@ -990,6 +1082,15 @@ impl TurnRequestProcessor {
                     .load_permission_config_for_thread(&thread_config, cwd, permissions)
                     .await
                     .map_err(|error| config_load_error(&error))?;
+                if requirements.is_some_and(|checked| {
+                    let resolved = config.config_layer_stack.requirements_toml();
+                    checked.model_provider != resolved.model_provider
+                        || checked.model_providers != resolved.model_providers
+                }) {
+                    return Err(invalid_request(
+                        "provider requirements changed during turn/start, please retry",
+                    ));
+                }
                 // Startup config is allowed to fall back when requirements
                 // disallow a configured profile. An explicit settings update
                 // is different: reject it before accepting the request.
@@ -1082,6 +1183,7 @@ impl TurnRequestProcessor {
         let thread_settings = self
             .build_thread_settings_overrides(
                 thread.as_ref(),
+                /*requirements*/ None,
                 ThreadSettingsBuildParams {
                     method: "thread/settings/update",
                     disabled_plugin_ids: params.disabled_plugin_ids,
@@ -1572,6 +1674,7 @@ impl TurnRequestProcessor {
 
         Turn {
             id: turn_id,
+            client_turn_id: None,
             root_turn_id: None,
             items: vec![item],
             items_view: TurnItemsView::NotLoaded,

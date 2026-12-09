@@ -131,7 +131,7 @@ async fn referenced_files_record_the_exact_bytes_read_for_each_request() {
             input_images: inputs
                 .iter()
                 .map(|(path, bytes)| ImageGenerationInputImage {
-                    path: (*path).clone(),
+                    path: (*path).clone().into(),
                     sha256: format!("{:x}", Sha256::digest(bytes)),
                 })
                 .collect(),
@@ -209,7 +209,7 @@ fn imagegen_code_mode_declaration_describes_generated_image_result() {
     );
     let definitions = codex_tools::collect_code_mode_tool_definitions(
         [&spec],
-        /*code_mode_input_schema_max_bytes*/ None,
+        Default::default(),
         Default::default(),
     );
     let [definition] = definitions.as_slice() else {

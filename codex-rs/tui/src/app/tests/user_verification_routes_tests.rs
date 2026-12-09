@@ -1,7 +1,10 @@
 use super::*;
 use pretty_assertions::assert_eq;
 
-fn user_verification_server_request(thread_id: ThreadId, request_id: i64) -> ServerRequest {
+pub(super) fn user_verification_server_request(
+    thread_id: ThreadId,
+    request_id: i64,
+) -> ServerRequest {
     ServerRequest::McpServerElicitationRequest {
         request_id: AppServerRequestId::Integer(request_id),
         params: McpServerElicitationRequestParams {
@@ -48,7 +51,7 @@ async fn inactive_thread_user_verification_replays_queued_request_once() -> Resu
     params.environment_id = Some("env-b".to_string());
 
     app.primary_thread_id = Some(primary_thread_id);
-    app.active_thread_id = Some(side_thread_id);
+    app.bind_thread_view(Some(side_thread_id));
     app.threads
         .side_threads
         .insert(side_thread_id, SideThreadState::new(primary_thread_id));
@@ -68,7 +71,7 @@ async fn inactive_thread_user_verification_replays_queued_request_once() -> Resu
     );
 
     app.threads.side_threads.remove(&side_thread_id);
-    app.active_thread_id = Some(primary_thread_id);
+    app.bind_thread_view(Some(primary_thread_id));
     app.surface_pending_inactive_thread_interactive_requests()
         .await?;
     app.surface_pending_inactive_thread_interactive_requests()
@@ -127,7 +130,7 @@ async fn side_toggle_surfaces_pending_verification_from_an_inactive_thread() -> 
         tui.set_owned_screen(/*owned*/ true)?;
         app.select_agent_thread(&mut tui, &mut app_server, side_thread_id)
             .await?;
-        assert_eq!(app.active_thread_id, Some(side_thread_id));
+        assert_eq!(app.active_thread_id(), Some(side_thread_id));
 
         let agent_thread_id = ThreadId::new();
         app.threads.agent_navigation.upsert(
@@ -150,7 +153,7 @@ async fn side_toggle_surfaces_pending_verification_from_an_inactive_thread() -> 
             app.toggle_side_conversation(&mut tui, &mut app_server)
                 .await?;
         }
-        assert_eq!(app.active_thread_id, Some(primary_thread_id));
+        assert_eq!(app.active_thread_id(), Some(primary_thread_id));
         assert!(
             app.chat_widget.has_active_view(),
             "missing verification prompt after return (hide={hide})"
@@ -173,7 +176,7 @@ async fn discarding_side_cancels_verification_and_ignores_late_proof() -> Result
     let primary_thread_id = ThreadId::new();
     let side_thread_id = ThreadId::new();
     let request = user_verification_server_request(side_thread_id, /*request_id*/ 19);
-    app.active_thread_id = Some(primary_thread_id);
+    app.bind_thread_view(Some(primary_thread_id));
     app.threads
         .side_threads
         .insert(side_thread_id, SideThreadState::new(primary_thread_id));
@@ -225,7 +228,7 @@ async fn inactive_thread_user_verification_preserves_foreground_stream() -> Resu
     let foreground_thread_id = ThreadId::new();
     let thread_id = ThreadId::new();
     app.primary_thread_id = Some(foreground_thread_id);
-    app.active_thread_id = Some(foreground_thread_id);
+    app.bind_thread_view(Some(foreground_thread_id));
     app.chat_widget.handle_thread_session(test_thread_session(
         foreground_thread_id,
         test_path_buf("/tmp/project"),

@@ -11,6 +11,7 @@ use async_channel::Sender;
 use codex_environment_id::EnvironmentIdPair;
 use codex_environment_id::RegisteredEnvironmentId;
 use codex_exec_server::Environment;
+use codex_exec_server::EnvironmentConnectionState;
 use codex_exec_server::EnvironmentInfo;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::ExecServerError;
@@ -333,8 +334,9 @@ impl StartingTurnEnvironment {
         skip_all,
         fields(environment_id = %self.selection.environment_id)
     )]
-    pub(crate) async fn wait_until_ready(&self) -> Result<(), Arc<ExecServerError>> {
-        self.resolution.clone().await.map(|_| ())
+    pub(crate) async fn wait_until_ready(&self) -> Result<&Environment, Arc<ExecServerError>> {
+        self.resolution.clone().await?;
+        Ok(&self.attachment.environment)
     }
 }
 
@@ -641,6 +643,27 @@ impl ThreadEnvironments {
         }
         // Retry configured bindings with their own settings, keeping turn-only changes temporary.
         self.apply_configured_selections(&self.configured_snapshot_now().all_selections(), retry);
+    }
+
+    /// Publish both lists under their locks. Reuse the prepared bindings for the active turn.
+    pub(crate) fn update_thread_selections(
+        &self,
+        active: &[TurnEnvironmentSelection],
+        inherited: &[TurnEnvironmentSelection],
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut configured = self
+            .configured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let retry = StartupRetry::AfterSelectionUpdate;
+        self.update_selections_with_bindings(
+            &mut configured,
+            inherited,
+            &state.environments,
+            retry,
+        );
+        self.update_selections_with_bindings(&mut state, active, &configured.environments, retry);
     }
 
     /// Retains configured bindings without changing the active turn's attachments.
@@ -1241,6 +1264,40 @@ impl ThreadEnvironments {
     }
 }
 
+/// Model-visible status. An admitted environment stays selected during a transport outage.
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EnvironmentStatus {
+    Starting,
+    Available,
+    Failed,
+    Reconnecting,
+    Offline,
+}
+
+impl EnvironmentStatus {
+    pub(crate) fn attached(environment: &Environment) -> Self {
+        match environment
+            .subscribe_connection_state()
+            .map(|state| *state.borrow())
+        {
+            None | Some(EnvironmentConnectionState::Connected) => Self::Available,
+            Some(EnvironmentConnectionState::Recovering) => Self::Reconnecting,
+            Some(EnvironmentConnectionState::Disconnected) => Self::Offline,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Available => "ready",
+            Self::Failed => "failed",
+            Self::Reconnecting => "reconnecting",
+            Self::Offline => "offline",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum TurnEnvironmentState {
     Ready(TurnEnvironment),
@@ -1267,7 +1324,7 @@ pub(crate) enum ResolveEnvError {
 }
 
 impl TurnEnvironmentState {
-    fn selection(&self) -> &TurnEnvironmentSelection {
+    pub(crate) fn selection(&self) -> &TurnEnvironmentSelection {
         match self {
             Self::Ready(environment) => &environment.selection,
             Self::Starting(environment) => &environment.selection,
@@ -1557,6 +1614,21 @@ impl TurnEnvironmentSnapshot {
                 })
             }
         })
+    }
+
+    /// Select from the captured bindings, never the global executor registry.
+    pub(crate) fn select_for_child(&self, ids: &[String]) -> Result<Self, String> {
+        let mut seen = HashSet::new();
+        let ready = self.refresh_readiness();
+        let mut environments = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !seen.insert(id) {
+                return Err(format!("duplicate environment id `{id}`"));
+            }
+            let environment = ready.resolve_env(Some(id)).map_err(|err| err.to_string())?;
+            environments.push(TurnEnvironmentState::Ready(environment.clone()));
+        }
+        Ok(Self { environments })
     }
 
     /// Requests for native children retain ready and starting attachments from their spawning step.

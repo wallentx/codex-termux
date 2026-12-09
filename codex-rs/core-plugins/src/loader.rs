@@ -57,7 +57,7 @@ use codex_utils_plugins::SkillDiscoveryMode;
 use codex_utils_plugins::find_plugin_manifest_path;
 use codex_utils_plugins::migrated_command_skills_root;
 use futures::StreamExt;
-use futures::stream;
+use futures::stream::FuturesOrdered;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -77,7 +77,6 @@ const DEFAULT_MCP_CONFIG_FILE: &str = ".mcp.json";
 const DEFAULT_APP_CONFIG_FILE: &str = ".app.json";
 const CONFIG_TOML_FILE: &str = "config.toml";
 const CURATED_PLUGIN_CACHE_VERSION_SHA_PREFIX_LEN: usize = 8;
-const MAX_CONCURRENT_PLUGIN_LOADS: usize = 8;
 
 /// Hook declarations and warnings resolved without loading other plugin capabilities.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -197,12 +196,13 @@ async fn load_plugins_from_layer_stack_with_scope(
     let scope = &scope;
     // Overlap independent filesystem/skill loads, but consume them in configured-name order:
     // that order determines duplicate MCP precedence and startup hook warning order.
-    let mut pending_plugins = stream::iter(configured_plugins)
+    let mut pending_plugins = configured_plugins
+        .into_iter()
         .map(|(configured_name, plugin)| async move {
             let loaded_plugin = load_plugin(configured_name.clone(), &plugin, store, scope).await;
             (configured_name, loaded_plugin)
         })
-        .buffered(MAX_CONCURRENT_PLUGIN_LOADS);
+        .collect::<FuturesOrdered<_>>();
     while let Some((configured_name, loaded_plugin)) = pending_plugins.next().await {
         for name in loaded_plugin.mcp_servers.keys() {
             if let Some(previous_plugin) =
@@ -962,11 +962,18 @@ async fn load_plugin(
     loaded_plugin
 }
 
-fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginMcpServerConfig) {
-    config.enabled = policy.enabled && !policy.has_unsupported_ema_auth;
+fn apply_plugin_mcp_server_enablement(
+    config: &mut McpServerConfig,
+    policy: &PluginMcpServerConfig,
+) {
+    config.enabled = policy.enabled.unwrap_or(config.enabled) && !policy.has_unsupported_ema_auth;
     if policy.has_unsupported_ema_auth {
         config.auth = codex_config::McpServerAuth::EmaAuth;
     }
+}
+
+fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginMcpServerConfig) {
+    apply_plugin_mcp_server_enablement(config, policy);
     if let Some(approval_mode) = policy.default_tools_approval_mode {
         config.default_tools_approval_mode = Some(approval_mode);
     }
@@ -1459,17 +1466,14 @@ pub async fn load_configured_plugin_mcp_servers(
     load_plugin_mcp_servers_with_policy(plugin_root, plugin_id, auth_mode, plugin_policy).await
 }
 
-/// Applies user policy without widening the selected plugin's declared restrictions.
+/// Applies selected plugin policy, preserving declared tool restrictions.
 pub fn apply_configured_plugin_mcp_server_policies(
     policies: &HashMap<String, PluginMcpServerConfig>,
     servers: &mut HashMap<String, McpServerConfig>,
 ) {
     for (name, server) in servers {
         if let Some(policy) = policies.get(name) {
-            server.enabled &= policy.enabled && !policy.has_unsupported_ema_auth;
-            if policy.has_unsupported_ema_auth {
-                server.auth = codex_config::McpServerAuth::EmaAuth;
-            }
+            apply_plugin_mcp_server_enablement(server, policy);
             let declared_approval_mode = server.default_tools_approval_mode.unwrap_or_default();
 
             if let Some(approval_mode) = policy.default_tools_approval_mode {

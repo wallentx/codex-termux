@@ -372,7 +372,8 @@ async fn document_preview_scenario() -> Result<()> {
         TuiEvent::Key(KeyCode::Char('q').into()),
     ))
     .await?;
-    assert!(app.transcript_view.begin_select_mode(&app.transcript_cells));
+    let view = app.thread_views.current_mut();
+    assert!(view.begin_transcript_selection());
     for key in [
         KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
         KeyCode::End.into(),
@@ -681,20 +682,22 @@ size 123
     app.threads
         .side_threads
         .insert(child, SideThreadState::new(parent));
-    let (stream, display) = app.chat_widget.take_side_display(/*width*/ 120);
     assert!(app.transcript_view.document_links);
-    Box::pin(app.handle_event(
+    let init = app.chatwidget_init_for_forked_or_resumed_thread(
         &mut tui,
-        &mut server,
-        AppEvent::ParkSideCompanion {
-            pair: child,
-            thread_id: parent,
-            stream,
-            display,
-        },
-    ))
-    .await?;
-    assert!(!app.threads.side_companions[&parent].view.document_links);
+        app.config.clone(),
+        /*initial_user_message*/ None,
+    );
+    app.install_thread_widget(
+        child, init, /*provider*/ None, /*retain_previous*/ true,
+    );
+    assert!(
+        !app.view_for_thread(parent)
+            .unwrap()
+            .transcript_view
+            .document_links
+    );
+    app.select_loaded_view(app.thread_view_key(parent));
     for directory in ["featureA", "featureB"] {
         std::fs::create_dir_all(dir.path().join(directory).join("shared"))?;
         std::fs::write(
@@ -907,6 +910,36 @@ fn visible_sidebar_row(tui: &crate::tui::Tui, sidebar: Rect, row: u16) -> String
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+#[test]
+fn closing_a_preview_waits_for_image_decoding() -> Result<()> {
+    let path = PathUri::parse("file:///preview.jpg")?;
+    let bytes = std::fs::read(codex_utils_cargo_bin::find_resource!(
+        "tests/fixtures/progressive-squares.jpg"
+    )?)?;
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(/*val*/ 1)
+        .build()?
+        .block_on(async {
+            // Occupy the only blocking worker so the decode cannot finish before the tab closes.
+            let (release, wait) = oneshot::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            let (close, canceled) = oneshot::channel();
+            let mut load = std::pin::pin!(load_model_document(
+                std::future::ready(Ok(bytes)),
+                canceled,
+                &path,
+                /*location*/ None,
+            ));
+            assert!(futures::poll!(&mut load).is_pending());
+            drop(close);
+            assert!(futures::poll!(&mut load).is_pending());
+            release.send(()).unwrap();
+            worker.await??;
+            assert!(matches!(load.await?, DocumentContent::Image(_)));
+            Ok(())
+        })
 }
 
 #[tokio::test]

@@ -2,6 +2,14 @@ use codex_app_server_protocol::JSONRPCErrorError;
 use codex_thread_store::ThreadStoreError;
 use pretty_assertions::assert_eq;
 
+impl super::ThreadRequestProcessor {
+    pub(crate) async fn block_connection_registration(&self) -> impl Drop + '_ {
+        self.thread_state_manager
+            .block_connection_registration()
+            .await
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn thread_cwd_rejects_invalid_utf8() {
@@ -354,6 +362,7 @@ mod thread_processor_behavior_tests {
             name: name.into(),
             description: "test".to_string(),
             input_schema,
+            output_schema: None,
             defer_loading,
         };
         match namespace {
@@ -462,6 +471,7 @@ mod thread_processor_behavior_tests {
                 "properties": {},
                 "additionalProperties": false
             }),
+            output_schema: None,
             defer_loading: true,
         };
         let tools = vec![DynamicToolSpec::Namespace(
@@ -493,6 +503,7 @@ mod thread_processor_behavior_tests {
         ))];
         let active_turn = Turn {
             id: "live-turn".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             items: vec![ThreadItem::untimed(ThreadItemPayload::UserMessage {
                 id: "live-user-message".to_string(),
@@ -897,6 +908,7 @@ mod thread_processor_behavior_tests {
     fn collect_resume_override_mismatches_includes_service_tier() {
         let cwd = test_path_buf("/tmp").abs();
         let request = ThreadResumeParams {
+            use_search_mcp: None,
             thread_id: "thread-1".to_string(),
             history: None,
             path: None,
@@ -1496,6 +1508,7 @@ mod thread_processor_behavior_tests {
                 &EventMsg::TurnStarted(codex_protocol::protocol::TurnStartedEvent {
                     turn_attribution: None,
                     turn_id: "turn-1".to_string(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     trace_id: None,
                     started_at: None,

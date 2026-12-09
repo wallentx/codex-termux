@@ -29,7 +29,7 @@ use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
+use codex_app_server_protocol::TurnsPage;
 use codex_protocol::ThreadId;
 use futures::StreamExt;
 use std::collections::HashMap;
@@ -63,6 +63,11 @@ impl App {
     pub(super) fn remove_agents_overview_thread(&mut self, thread_id: ThreadId) {
         self.prepare_agents_overview_removal(&std::collections::HashSet::from([thread_id]));
         self.threads.overview.search_matches.remove(&thread_id);
+        self.threads.overview.archived_threads.remove(&thread_id);
+        self.threads
+            .overview
+            .archived_pins
+            .retain(|id| *id != thread_id);
         self.threads.overview.removed_threads.insert(thread_id);
         self.threads
             .overview
@@ -99,12 +104,39 @@ impl App {
         }
     }
 
-    pub(super) fn track_agents_overview_notification(&mut self, notification: &ServerNotification) {
+    /// Returns whether a hidden startup task needs a metadata read to reappear.
+    pub(super) fn track_agents_overview_notification(
+        &mut self,
+        notification: &ServerNotification,
+    ) -> bool {
         let ServerNotificationThreadTarget::Thread(thread_id) =
             server_notification_thread_target(notification)
         else {
-            return;
+            return false;
         };
+        let mut startup_restored = false;
+        let overview = &mut self.threads.overview;
+        if overview.is_unused_startup(thread_id) {
+            // Another client can start work while the server awaits idle unload.
+            if matches!(
+                notification,
+                ServerNotification::TurnStarted(_)
+                    | ServerNotification::ThreadGoalUpdated(_)
+                    | ServerNotification::ThreadNameUpdated(_)
+                    | ServerNotification::ThreadUnarchived(_)
+            ) || matches!(notification, ServerNotification::ThreadStatusChanged(n) if matches!(n.status, ThreadStatus::Active { .. }))
+            {
+                if overview.clear_unused_startup(thread_id) {
+                    overview.threads.entry(thread_id).or_default();
+                    overview.refresh_thread_ids.insert(thread_id);
+                    startup_restored = true;
+                }
+            } else if matches!(notification, ServerNotification::ThreadStarted(_))
+                && overview.removed_threads.contains(&thread_id)
+            {
+                return false;
+            }
+        }
         if matches!(
             notification,
             ServerNotification::TurnStarted(_)
@@ -128,6 +160,15 @@ impl App {
             .or_else(|| self.threads.overview.search_matches.get_mut(&thread_id));
         match notification {
             ServerNotification::ThreadReadStateChanged(change) => {
+                if let Some(search) = &mut self
+                    .agents_overview
+                    .view_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .history
+                {
+                    search.changed_receipts.insert(thread_id);
+                }
                 if change.read_state.first_unread.is_some() {
                     self.threads.overview.unread.insert(thread_id);
                 } else {
@@ -148,9 +189,19 @@ impl App {
             }
             ServerNotification::ThreadStarted(started) => {
                 if started.thread.ephemeral {
-                    return;
+                    return false;
+                }
+                if let Some(search) = &mut self
+                    .agents_overview
+                    .view_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .history
+                {
+                    search.archive_changes.insert(thread_id);
                 }
                 self.threads.overview.removed_threads.remove(&thread_id);
+                self.threads.overview.archived_threads.remove(&thread_id);
                 let mut thread = started.thread.clone();
                 thread.turns.clear();
                 self.threads.overview.search_matches.remove(&thread_id);
@@ -160,6 +211,7 @@ impl App {
                     .insert(thread_id, Some(thread));
             }
             ServerNotification::ThreadArchived(_) | ServerNotification::ThreadDeleted(_) => {
+                self.threads.overview.clear_unused_startup(thread_id);
                 self.threads
                     .overview
                     .requested_permission_profiles
@@ -171,11 +223,15 @@ impl App {
                 self.threads.overview.activity.remove(&thread_id);
                 self.threads.overview.last_messages.remove(&thread_id);
                 self.threads.overview.usage.remove(&thread_id);
-                self.remove_agents_overview_thread(thread_id);
+                if matches!(notification, ServerNotification::ThreadArchived(_)) {
+                    self.archive_agents_overview_thread(thread_id);
+                } else {
+                    self.remove_agents_overview_thread(thread_id);
+                }
                 self.threads.overview.refresh_thread_ids.remove(&thread_id);
             }
             ServerNotification::ThreadUnarchived(_) => {
-                self.threads.overview.removed_threads.remove(&thread_id);
+                self.unarchive_agents_overview_thread(thread_id);
             }
             ServerNotification::ThreadClosed(_) => {
                 self.threads
@@ -253,7 +309,7 @@ impl App {
                         .clone_from(&settings.thread_settings.model_provider);
                 }
             }
-            _ => return,
+            _ => return startup_restored,
         }
         if !matches!(
             notification,
@@ -278,6 +334,7 @@ impl App {
             });
             pending.push(notification.clone());
         }
+        startup_restored
     }
 
     pub(super) fn refresh_agents_overview_threads(&mut self, app_server: &AppServerSession) {
@@ -473,12 +530,18 @@ impl App {
             state.loading = discover && !refresh_recent;
             state.initial_discovery_started_at = (!initialized).then(std::time::Instant::now);
         }
+        let startup = self
+            .threads
+            .overview
+            .unused_startup_thread
+            .map(|(_, id)| id);
         let refresh_task = tokio::spawn(async move {
             let result = async {
                 let mut threads = HashMap::new();
                 let mut last_messages = HashMap::new();
                 let mut recent_seed_complete = true;
-                let pinned_thread_ids = match list_pinned_threads(&request_handle).await {
+                let pins = list_pinned_threads(&request_handle, /*archived*/ false).await;
+                let pinned_thread_ids = match pins {
                     Ok(Some(pinned_threads)) => {
                         let mut ids = Vec::with_capacity(pinned_threads.len());
                         for (thread, is_unread) in pinned_threads {
@@ -531,6 +594,7 @@ impl App {
                             threads.insert(thread_id, Some((thread, is_unread, None)));
                         }
                     }
+                    discovery.listed_startup = startup.filter(|id| threads.contains_key(id));
                 }
 
                 // Recheck dots on older rows without fetching their transcript previews.
@@ -580,7 +644,7 @@ impl App {
                                 // Legacy turn listing replays the entire rollout, even for one turn.
                                 if response.thread.history_mode == ThreadHistoryMode::Paginated
                                     && let Ok(turns) = request_handle
-                                        .request_typed::<ThreadTurnsListResponse>(
+                                        .request_typed::<TurnsPage>(
                                             ClientRequest::ThreadTurnsList {
                                                 request_id: RequestId::String(
                                                     Uuid::new_v4().to_string(),

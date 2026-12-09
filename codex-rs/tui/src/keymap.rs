@@ -71,6 +71,8 @@ pub(crate) use bindings::keymap_action_ids;
 use bindings::runtime_action_bindings;
 #[cfg(test)]
 pub(crate) use chords::CHORD_REVEAL_DELAY;
+#[cfg(test)]
+pub(crate) use chords::KEY_CHORD_TIMEOUT;
 pub(crate) use chords::KeyChordMatch;
 pub(crate) use chords::KeyChordMatcher;
 pub(crate) use chords::KeymapContextSet;
@@ -99,7 +101,7 @@ pub(crate) struct RuntimeKeymap {
     pub(crate) chat: ChatKeymap,
     pub(crate) composer: ComposerKeymap,
     pub(crate) editor: Arc<EditorKeymap>,
-    pub(crate) vim_normal: VimNormalKeymap,
+    pub(crate) vim_normal: Arc<VimNormalKeymap>,
     pub(crate) vim_operator: VimOperatorKeymap,
     pub(crate) vim_search: VimSearchKeymap,
     pub(crate) vim_text_object: VimTextObjectKeymap,
@@ -166,6 +168,10 @@ pub(crate) struct AppKeymap {
 /// handler code, not here.
 #[derive(Clone, Debug)]
 pub(crate) struct ChatKeymap {
+    /// Scroll the fullscreen chat up by one row.
+    pub(crate) scroll_up: Vec<KeyBinding>,
+    /// Scroll the fullscreen chat down by one row.
+    pub(crate) scroll_down: Vec<KeyBinding>,
     /// Open the preset submenu.
     pub(crate) open_presets: Vec<KeyBinding>,
     /// Start or stop a voice conversation.
@@ -284,6 +290,9 @@ pub(crate) struct VimNormalKeymap {
     pub(crate) delete_to_line_end: Vec<KeyBinding>,
     pub(crate) change_to_line_end: Vec<KeyBinding>,
     pub(crate) yank_line: Vec<KeyBinding>,
+    pub(crate) paste_before: Vec<KeyBinding>,
+    pub(crate) delete_char_backward: Vec<KeyBinding>,
+    pub(crate) substitute_line: Vec<KeyBinding>,
     pub(crate) paste_after: Vec<KeyBinding>,
     pub(crate) start_delete_operator: Vec<KeyBinding>,
     pub(crate) start_yank_operator: Vec<KeyBinding>,
@@ -1007,6 +1016,8 @@ impl RuntimeKeymap {
                 }));
 
         let mut chat = ChatKeymap {
+            scroll_up: resolve_local!(keymap, defaults, chat, scroll_up),
+            scroll_down: resolve_local!(keymap, defaults, chat, scroll_down),
             open_presets: resolve_local!(keymap, defaults, chat, open_presets),
             toggle_voice: if voice_toggle_default_is_shadowed {
                 Vec::new()
@@ -1123,6 +1134,14 @@ impl RuntimeKeymap {
             delete_to_line_end: resolve_local!(keymap, defaults, vim_normal, delete_to_line_end),
             change_to_line_end: resolve_local!(keymap, defaults, vim_normal, change_to_line_end),
             yank_line: resolve_local!(keymap, defaults, vim_normal, yank_line),
+            paste_before: resolve_local!(keymap, defaults, vim_normal, paste_before),
+            delete_char_backward: resolve_local!(
+                keymap,
+                defaults,
+                vim_normal,
+                delete_char_backward
+            ),
+            substitute_line: resolve_local!(keymap, defaults, vim_normal, substitute_line),
             paste_after: resolve_local!(keymap, defaults, vim_normal, paste_after),
             start_delete_operator: resolve_local!(
                 keymap,
@@ -1258,6 +1277,18 @@ impl RuntimeKeymap {
             (
                 keymap.vim_normal.yank_line.as_ref(),
                 vim_normal.yank_line.as_slice(),
+            ),
+            (
+                keymap.vim_normal.paste_before.as_ref(),
+                vim_normal.paste_before.as_slice(),
+            ),
+            (
+                keymap.vim_normal.delete_char_backward.as_ref(),
+                vim_normal.delete_char_backward.as_slice(),
+            ),
+            (
+                keymap.vim_normal.substitute_line.as_ref(),
+                vim_normal.substitute_line.as_slice(),
             ),
             (
                 keymap.vim_normal.paste_after.as_ref(),
@@ -1843,7 +1874,7 @@ impl RuntimeKeymap {
             chat,
             composer,
             editor,
-            vim_normal,
+            vim_normal: Arc::new(vim_normal),
             vim_operator,
             vim_search: VimSearchKeymap {
                 forward: resolve_local!(keymap, defaults, vim_search, forward),
@@ -1870,18 +1901,25 @@ impl RuntimeKeymap {
             })
             .flat_map(|action| action.bindings.iter().copied())
             .collect();
+        let vim_normal = Arc::make_mut(&mut resolved.vim_normal);
         for (setting, bindings) in [
-            (
-                keymap.vim_normal.undo.as_ref(),
-                &mut resolved.vim_normal.undo,
-            ),
-            (
-                keymap.vim_normal.redo.as_ref(),
-                &mut resolved.vim_normal.redo,
-            ),
+            (keymap.vim_normal.undo.as_ref(), &mut vim_normal.undo),
+            (keymap.vim_normal.redo.as_ref(), &mut vim_normal.redo),
             (
                 keymap.vim_normal.enter_replace_mode.as_ref(),
-                &mut resolved.vim_normal.enter_replace_mode,
+                &mut vim_normal.enter_replace_mode,
+            ),
+            (
+                keymap.vim_normal.paste_before.as_ref(),
+                &mut vim_normal.paste_before,
+            ),
+            (
+                keymap.vim_normal.delete_char_backward.as_ref(),
+                &mut vim_normal.delete_char_backward,
+            ),
+            (
+                keymap.vim_normal.substitute_line.as_ref(),
+                &mut vim_normal.substitute_line,
             ),
         ] {
             if setting.is_none() {
@@ -2011,6 +2049,8 @@ impl RuntimeKeymap {
             },
             chords: Arc::default(),
             chat: ChatKeymap {
+                scroll_up: default_bindings![],
+                scroll_down: default_bindings![],
                 open_presets: Vec::new(),
                 toggle_voice: default_bindings![plain(KeyCode::F(8))],
                 toggle_voice_mute: default_bindings![plain(KeyCode::F(9))],
@@ -2114,7 +2154,7 @@ impl RuntimeKeymap {
                 kill_line_end: default_bindings![ctrl(KeyCode::Char('k'))],
                 yank: default_bindings![ctrl(KeyCode::Char('y'))],
             }),
-            vim_normal: VimNormalKeymap {
+            vim_normal: Arc::new(VimNormalKeymap {
                 enter_insert: default_bindings![plain(KeyCode::Char('i')), plain(KeyCode::Insert)],
                 append_after_cursor: default_bindings![plain(KeyCode::Char('a'))],
                 append_line_end: default_bindings![
@@ -2168,6 +2208,18 @@ impl RuntimeKeymap {
                     plain(KeyCode::Char('C'))
                 ],
                 yank_line: default_bindings![shift(KeyCode::Char('y')), plain(KeyCode::Char('Y'))],
+                paste_before: default_bindings![
+                    shift(KeyCode::Char('p')),
+                    plain(KeyCode::Char('P'))
+                ],
+                delete_char_backward: default_bindings![
+                    shift(KeyCode::Char('x')),
+                    plain(KeyCode::Char('X'))
+                ],
+                substitute_line: default_bindings![
+                    shift(KeyCode::Char('s')),
+                    plain(KeyCode::Char('S'))
+                ],
                 paste_after: default_bindings![plain(KeyCode::Char('p'))],
                 start_delete_operator: default_bindings![plain(KeyCode::Char('d'))],
                 start_yank_operator: default_bindings![plain(KeyCode::Char('y'))],
@@ -2175,7 +2227,7 @@ impl RuntimeKeymap {
                 undo: default_bindings![plain(KeyCode::Char('u'))],
                 redo: default_bindings![ctrl(KeyCode::Char('r'))],
                 cancel_operator: default_bindings![plain(KeyCode::Esc)],
-            },
+            }),
             vim_search: VimSearchKeymap::default(),
             vim_operator: VimOperatorKeymap {
                 delete_line: default_bindings![plain(KeyCode::Char('d'))],
@@ -2315,6 +2367,19 @@ impl RuntimeKeymap {
         }
     }
 
+    fn action_strokes<'a>(
+        &'a self,
+        action: bindings::RuntimeActionBinding<'a>,
+    ) -> impl Iterator<Item = KeyBinding> + 'a {
+        action.bindings.iter().copied().chain(
+            self.chords
+                .bindings
+                .iter()
+                .filter(move |binding| binding.action == action.id)
+                .flat_map(|binding| [binding.chord.prefix, binding.chord.completion]),
+        )
+    }
+
     /// Reject ambiguous bindings in scopes that are evaluated together.
     ///
     /// We validate in multiple passes because runtime handling has mixed
@@ -2325,6 +2390,24 @@ impl RuntimeKeymap {
     /// 2. Contexts with hard-coded sequence behavior, such as edit-previous
     ///    backtracking, intentionally stay outside this configurable keymap.
     fn validate_conflicts(&self) -> Result<(), String> {
+        for action in runtime_action_bindings(self).filter(|action| {
+            matches!(
+                action.id.context,
+                KeymapContext::VimNormal | KeymapContext::VimOperator | KeymapContext::VimSearch
+            )
+        }) {
+            if action.bindings.iter().any(|binding| {
+                matches!(
+                    binding.parts(),
+                    (KeyCode::Char('1'..='9'), KeyModifiers::NONE)
+                )
+            }) {
+                let path = action.id.config_path();
+                return Err(format!(
+                    "Invalid `{path}`: plain digits 1-9 are reserved for Vim counts. Choose a different binding."
+                ));
+            }
+        }
         // Non-ASCII characters can alias denial or cancellation keys on another
         // layout, including plain UTF-8 input without physical-key metadata.
         // Keep consent shortcuts ASCII and validate resolved strokes so
@@ -2345,14 +2428,7 @@ impl RuntimeKeymap {
                     )
             )
         }) {
-            let mut strokes = action.bindings.iter().copied().chain(
-                self.chords
-                    .bindings
-                    .iter()
-                    .filter(|binding| binding.action == action.id)
-                    .flat_map(|binding| [binding.chord.prefix, binding.chord.completion]),
-            );
-            if strokes.any(|binding| {
+            if self.action_strokes(action).any(|binding| {
                 let (code, _) = binding.parts();
                 matches!(code, KeyCode::Char(ch) if !ch.is_ascii())
             }) {
@@ -2363,8 +2439,22 @@ on another keyboard layout. Choose an ASCII key for consent actions."
                 ));
             }
         }
+        for action in runtime_action_bindings(self).filter(|action| action.id.is_chat_scroll()) {
+            if self.action_strokes(action).any(|binding| {
+                let (code, modifiers) = binding.parts();
+                START_TRANSCRIPT_SELECTION.is_press(KeyEvent::new(code, modifiers))
+            }) {
+                let path = action.id.config_path();
+                let key = START_TRANSCRIPT_SELECTION.display_label();
+                return Err(format!(
+                    "{path}: {key} is reserved for transcript selection"
+                ));
+            }
+        }
         for (action, bindings) in [
             ("global.change_host", &self.app.change_host),
+            ("chat.scroll_up", &self.chat.scroll_up),
+            ("chat.scroll_down", &self.chat.scroll_down),
             (
                 "global.choose_cloud_environment",
                 &self.app.choose_cloud_environment,
@@ -2403,6 +2493,8 @@ on another keyboard layout. Choose an ASCII key for consent actions."
                 &self.app.choose_cloud_environment,
             ),
             ("global.open_agents", &self.app.open_agents),
+            ("chat.scroll_up", &self.chat.scroll_up),
+            ("chat.scroll_down", &self.chat.scroll_down),
             ("global.focus_main_composer", &self.app.focus_main_composer),
             (
                 "global.focus_sidebar_content",
@@ -2453,6 +2545,8 @@ on another keyboard layout. Choose an ASCII key for consent actions."
 
         let divider_left = self.app.move_divider_left.as_slice();
         let divider_right = self.app.move_divider_right.as_slice();
+        let scroll_up = ("chat.scroll_up", self.chat.scroll_up.as_slice());
+        let scroll_down = ("chat.scroll_down", self.chat.scroll_down.as_slice());
         let main_bindings = [
             ("change_host", self.app.change_host.as_slice()),
             (
@@ -2498,6 +2592,8 @@ on another keyboard layout. Choose an ASCII key for consent actions."
             ("toggle_raw_output", self.app.toggle_raw_output.as_slice()),
             ("toggle_side_conversation", side_toggle_bindings.as_slice()),
             ("chat.open_presets", self.chat.open_presets.as_slice()),
+            scroll_up,
+            scroll_down,
             ("chat.toggle_voice", self.chat.toggle_voice.as_slice()),
             (
                 "chat.toggle_voice_mute",
@@ -2686,6 +2782,8 @@ on another keyboard layout. Choose an ASCII key for consent actions."
                 ("copy", self.app.copy.as_slice()),
                 ("clear_terminal", self.app.clear_terminal.as_slice()),
                 ("chat.open_presets", self.chat.open_presets.as_slice()),
+                scroll_up,
+                scroll_down,
                 ("chat.toggle_voice", self.chat.toggle_voice.as_slice()),
                 (
                     "chat.toggle_voice_mute",
@@ -2790,9 +2888,13 @@ on another keyboard layout. Choose an ASCII key for consent actions."
             KeymapContext::Editor,
             KeymapContext::VimNormal,
             KeymapContext::VimOperator,
+            KeymapContext::VimSearch,
             KeymapContext::VimTextObject,
         ] {
-            validate_unique(context.config_name(), context_bindings(context))?;
+            validate_unique(
+                context.config_name(),
+                context_bindings(context).chain([scroll_up, scroll_down]),
+            )?;
         }
 
         validate_unique("pager", context_bindings(KeymapContext::Pager))?;
@@ -3071,6 +3173,8 @@ See the Codex keymap documentation for supported actions and examples."
     }
     Ok(())
 }
+
+pub(crate) const START_TRANSCRIPT_SELECTION: KeyBinding = key_hint::ctrl(KeyCode::Char(' '));
 
 const MAIN_RESERVED_BINDINGS: &[(&str, KeyBinding)] = &[
     (
@@ -3907,6 +4011,54 @@ mod tests {
     }
 
     #[test]
+    fn vim_count_digits_reject_bindings_and_chord_prefixes() {
+        for digit in '0'..='9' {
+            for spec in [digit.to_string(), format!("{digit} g")] {
+                if spec == "0" {
+                    continue;
+                }
+                for context in [0, 1, 2] {
+                    let mut config = TuiKeymap::default();
+                    let path = if context == 2 {
+                        config.vim_search.forward = Some(one(&spec));
+                        "tui.keymap.vim_search.forward"
+                    } else if context == 1 {
+                        config.vim_operator.motion_left = Some(one(&spec));
+                        "tui.keymap.vim_operator.motion_left"
+                    } else {
+                        config.vim_normal.move_left = Some(one(&spec));
+                        "tui.keymap.vim_normal.move_left"
+                    };
+                    let error = RuntimeKeymap::from_config(&config).unwrap_err();
+                    assert!(
+                        error.contains(path) && error.contains("reserved for Vim counts"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+        for spec in ["0", "ctrl-1", "ctrl-0 z", "g 1", "g 0"] {
+            let mut config = TuiKeymap::default();
+            config.vim_normal.move_line_start = Some(one(spec));
+            config.vim_operator.motion_line_start = Some(one(spec));
+            RuntimeKeymap::from_config(&config)
+                .expect("zero, modified digits and chord completions remain available");
+        }
+        let mut config = TuiKeymap::default();
+        config.vim_text_object.word = Some(one("0 z"));
+        assert!(
+            RuntimeKeymap::from_config(&config)
+                .unwrap_err()
+                .contains("reserved for Vim counts")
+        );
+        config.vim_text_object.word = Some(one("0"));
+        RuntimeKeymap::from_config(&config).expect("standalone object zero remains available");
+        config.vim_text_object.word = Some(one("1"));
+        config.list.move_up = Some(one("2"));
+        RuntimeKeymap::from_config(&config).expect("other contexts do not reserve count digits");
+    }
+
+    #[test]
     fn vim_search_preserves_custom_motion_bindings() {
         for operator in [false, true] {
             let mut config = TuiKeymap::default();
@@ -3947,6 +4099,9 @@ mod tests {
             ("u", "undo"),
             ("ctrl-r", "redo"),
             ("shift-r", "enter_replace_mode"),
+            ("shift-p", "paste_before"),
+            ("shift-x", "delete_char_backward"),
+            ("shift-s", "substitute_line"),
         ] {
             for (context, action, suffix) in [
                 ("vim_normal", "move_left", ""),
@@ -3975,6 +4130,27 @@ mod tests {
                     "{context}.{action} = {key}{suffix}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn configured_vim_uppercase_actions_resolve_chords_and_unbindings() {
+        let config: TuiKeymap = toml::from_str(
+            r#"
+            [vim_normal]
+            paste_before = "z p"
+            delete_char_backward = "z x"
+            substitute_line = []
+        "#,
+        )
+        .expect("valid keymap");
+        let runtime = RuntimeKeymap::from_config(&config).expect("valid bindings");
+        assert!(runtime.vim_normal.substitute_line.is_empty());
+        for action in ["paste_before", "delete_char_backward"] {
+            assert!(runtime.chords.bindings.iter().any(|binding| {
+                binding.action.context == KeymapContext::VimNormal
+                    && binding.action.action == action
+            }));
         }
     }
 

@@ -10,6 +10,7 @@ use bytes::Bytes;
 use codex_config::ScopedSkillsConfig;
 use futures::future::BoxFuture;
 use pretty_assertions::assert_eq;
+use test_case::test_case;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
@@ -767,7 +768,7 @@ async fn superseded_refresh_lookup_does_not_retire_a_newer_session() -> Result<(
     tokio::pin!(refreshing);
     assert!(futures::poll!(refreshing.as_mut()).is_pending());
     *registry.target.lock().unwrap() = new.target.clone();
-    original.inner.retire().await;
+    original.inner.retire(EXECUTOR_REPLACED).await;
     let replacement = client.get().await?;
     release.send(()).unwrap();
     refreshing.await?;
@@ -831,6 +832,92 @@ async fn provisioned_environment_waits_for_offline_executor_on_the_same_handle()
         environment.cached_executor_registration_id(),
         Some(executor.target.registration.clone())
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retirement_closes_only_the_selected_environment_connection() -> Result<()> {
+    let _clock = freeze_clock();
+    let executor = Executor::start(Validator::default()).await?;
+    let (_, registry) = executor.client()?;
+    let (other, _) = executor.client()?;
+    let other = other.get().await?;
+    let manager = crate::EnvironmentManager::from_snapshot(
+        crate::environment_provider::EnvironmentProviderSnapshot {
+            environments: Vec::new(),
+            default: crate::environment_provider::EnvironmentDefault::Disabled,
+            include_local: false,
+        },
+        /*local_runtime_paths*/ None,
+        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+    )?;
+    let environment = manager
+        .materialize_pending_noise_environment("environment".to_owned(), registry.clone())?;
+    manager.report_environment_provisioning_status(
+        "environment".to_owned(),
+        Ok(crate::EnvironmentReadyInfo::default()),
+        registry.clone(),
+    )?;
+    environment.info().await?;
+    let calls_before = registry.calls.load(Ordering::Relaxed);
+
+    tokio::try_join!(
+        environment.retire_connection(),
+        environment.retire_connection()
+    )?;
+    executor.detached.notified().await;
+
+    let state = environment.subscribe_connection_state().unwrap();
+    assert_eq!(*state.borrow(), EnvironmentConnectionState::Disconnected);
+    assert!(matches!(
+        environment.info().await,
+        Err(ExecServerError::Disconnected(_))
+    ));
+    assert!(matches!(
+        environment.refresh_connection().await,
+        Err(ExecServerError::Disconnected(_))
+    ));
+    assert_eq!(registry.calls.load(Ordering::Relaxed), calls_before);
+    other.environment_status().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retirement_cancels_startup_and_explicit_refresh() -> Result<()> {
+    let _clock = freeze_clock();
+    let executor = Executor::start(Validator::default()).await?;
+    let (client, registry) = executor.client()?;
+    let startup_lookup = registry.block_next_lookup();
+    let startup = tokio::spawn({
+        let client = client.clone();
+        async move { client.wait_until_ready().await }
+    });
+    registry.lookup_started.notified().await;
+
+    let refresh_lookup = registry.block_next_lookup();
+    let refresh = tokio::spawn({
+        let client = client.clone();
+        async move { client.refresh_connection().await }
+    });
+    registry.lookup_started.notified().await;
+    client.retire_connection().await?;
+
+    assert!(matches!(
+        startup.await?,
+        Err(ExecServerError::Disconnected(_))
+    ));
+    assert!(matches!(
+        refresh.await?,
+        Err(ExecServerError::Disconnected(_))
+    ));
+    assert!(startup_lookup.send(()).is_err());
+    assert!(refresh_lookup.send(()).is_err());
+    assert!(client.startup_finished());
+    assert!(matches!(
+        client.get().await,
+        Err(ExecServerError::Disconnected(_))
+    ));
+    assert_eq!(registry.calls.load(Ordering::Relaxed), 2);
     Ok(())
 }
 
@@ -910,13 +997,14 @@ struct ControlledRpc {
     responses: tokio::sync::mpsc::Sender<crate::connection::JsonRpcConnectionEvent>,
 }
 
-async fn controlled_rpc() -> Result<ControlledRpc> {
+fn controlled_connection() -> (
+    crate::connection::JsonRpcConnection,
+    tokio::sync::mpsc::Receiver<codex_exec_server_protocol::JSONRPCMessage>,
+    tokio::sync::mpsc::Sender<crate::connection::JsonRpcConnectionEvent>,
+) {
     use crate::connection::JsonRpcConnection;
-    use crate::connection::JsonRpcConnectionEvent;
     use crate::connection::JsonRpcTransport;
-    use codex_exec_server_protocol::JSONRPCMessage;
-    use codex_exec_server_protocol::JSONRPCResponse;
-    let (outgoing_tx, mut requests) = tokio::sync::mpsc::channel(/*buffer*/ 8);
+    let (outgoing_tx, requests) = tokio::sync::mpsc::channel(/*buffer*/ 8);
     let (responses, incoming_rx) = tokio::sync::mpsc::channel(/*buffer*/ 8);
     let connection = JsonRpcConnection {
         outgoing_tx,
@@ -925,6 +1013,14 @@ async fn controlled_rpc() -> Result<ControlledRpc> {
         task_handles: Vec::new(),
         transport: JsonRpcTransport::Plain,
     };
+    (connection, requests, responses)
+}
+
+async fn controlled_rpc() -> Result<ControlledRpc> {
+    use crate::connection::JsonRpcConnectionEvent;
+    use codex_exec_server_protocol::JSONRPCMessage;
+    use codex_exec_server_protocol::JSONRPCResponse;
+    let (connection, mut requests, responses) = controlled_connection();
     let connecting = ExecServerClient::connect(connection, /*options*/ Default::default());
     tokio::pin!(connecting);
     assert!(futures::poll!(connecting.as_mut()).is_pending());
@@ -949,6 +1045,133 @@ async fn controlled_rpc() -> Result<ControlledRpc> {
         requests,
         responses,
     })
+}
+
+#[derive(Clone, Copy)]
+enum BusyResume {
+    Detach,
+    StayAttached,
+    DisconnectDuringBackoff,
+}
+
+#[test_case(Some(1), Duration::from_secs(10), BusyResume::Detach; "reuses one transport across busy responses")]
+#[test_case(Some(1), Duration::from_millis(100), BusyResume::StayAttached; "hands back to recovery if backoff exceeds budget")]
+#[test_case(None, Duration::from_secs(10), BusyResume::StayAttached; "explicit resume does not wait on a live owner")]
+#[test_case(Some(1), Duration::from_secs(10), BusyResume::DisconnectDuringBackoff; "reconnects after one delay if the socket closes during backoff")]
+#[tokio::test(start_paused = true)]
+async fn busy_noise_resume(
+    mut retries: Option<u32>,
+    initialize_timeout: Duration,
+    scenario: BusyResume,
+) -> Result<()> {
+    use crate::client::NoiseInitializeContext;
+    use crate::client::recovery::reconnect_immediately;
+    use crate::connection::JsonRpcConnectionEvent;
+    use crate::rpc::RpcClient;
+    use codex_exec_server_protocol::JSONRPCError;
+    use codex_exec_server_protocol::JSONRPCMessage;
+    use codex_exec_server_protocol::JSONRPCResponse;
+    let original = controlled_rpc().await?;
+    let (connection, mut requests, responses) = controlled_connection();
+    let (rpc, _events) = RpcClient::new(connection);
+    let server = tokio::spawn(async move {
+        let mut ids = Vec::new();
+        let expected_requests = match scenario {
+            BusyResume::Detach => 3,
+            BusyResume::StayAttached | BusyResume::DisconnectDuringBackoff => 1,
+        };
+        for attempt in 0..expected_requests {
+            let Some(JSONRPCMessage::Request(request)) = requests.recv().await else {
+                anyhow::bail!("expected resume request on the same connection");
+            };
+            assert_eq!(request.method, "initialize");
+            assert_eq!(
+                request.params.unwrap()["resumeSessionId"],
+                "controlled-session"
+            );
+            assert!(!ids.contains(&request.id));
+            ids.push(request.id.clone());
+            let reply = if attempt < 2 {
+                JSONRPCMessage::Error(JSONRPCError {
+                    id: request.id,
+                    error: crate::rpc::session_already_attached("busy".to_owned()),
+                })
+            } else {
+                JSONRPCMessage::Response(JSONRPCResponse {
+                    id: request.id,
+                    result: serde_json::json!({"sessionId": "controlled-session"}),
+                })
+            };
+            responses
+                .send(JsonRpcConnectionEvent::message(reply))
+                .await?;
+        }
+        if matches!(scenario, BusyResume::DisconnectDuringBackoff) {
+            // Let the client receive the refusal and enter its backoff first.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            responses
+                .send(JsonRpcConnectionEvent::Disconnected { reason: None })
+                .await?;
+        }
+        anyhow::Ok((requests, responses))
+    });
+    let started = Instant::now();
+    let before = retries;
+    let result = original
+        .client
+        .initialize_rpc(
+            &rpc,
+            crate::client_api::ExecServerClientConnectOptions {
+                initialize_timeout,
+                resume_session_id: Some("controlled-session".to_owned()),
+                ..Default::default()
+            },
+            Some(NoiseInitializeContext {
+                executor_registration_id: "registration".to_owned(),
+                span: tracing::Span::none(),
+                timeout_for_error: initialize_timeout,
+            }),
+            retries.as_mut(),
+        )
+        .await;
+    // A missing retry should close the request stream instead of hanging the server.
+    drop(rpc);
+    let (mut requests, _responses) = server.await??;
+    match scenario {
+        BusyResume::DisconnectDuringBackoff => {
+            let error = result.expect_err("socket closed during the busy delay");
+            let before = before.expect("automatic resume has a retry counter");
+            let after = retries.expect("automatic resume has a retry counter");
+            assert_eq!(after, before + 1);
+            assert_eq!(
+                started.elapsed(),
+                registry_recovery_retry_delay("controlled-session", before)
+            );
+            assert!(reconnect_immediately(&error, before, after));
+            assert!(!reconnect_immediately(&error, before, before));
+        }
+        BusyResume::StayAttached => {
+            assert!(matches!(
+                result,
+                Err(ExecServerError::Server {
+                    code: crate::rpc::SESSION_ALREADY_ATTACHED_ERROR_CODE,
+                    ..
+                })
+            ));
+            assert_eq!(retries, before);
+        }
+        BusyResume::Detach => {
+            result?;
+            assert_eq!(retries, Some(3));
+            assert!(started.elapsed() >= Duration::from_secs(3));
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(JSONRPCMessage::Notification(n)) if n.method == "initialized"
+            ));
+        }
+    }
+    assert!(requests.is_empty());
+    Ok(())
 }
 
 #[tokio::test]
@@ -993,7 +1216,7 @@ async fn retirement_rejects_pending_mutation_before_stream_cleanup() -> Result<(
         // Hold stream cleanup. Cover both a late response and one already queued
         // for the caller when retirement begins; closing the socket alone misses the latter.
         let streams = rpc.client.inner.http_body_streams_write_lock.lock().await;
-        let retirement = rpc.client.inner.retire();
+        let retirement = rpc.client.inner.retire(EXECUTOR_REPLACED);
         tokio::pin!(retirement);
         assert!(futures::poll!(retirement.as_mut()).is_pending());
         if !response_queued {
@@ -1066,7 +1289,7 @@ async fn retirement_rejects_pending_process_start_before_stream_cleanup() -> Res
             .await?;
         }
         let streams = rpc.client.inner.http_body_streams_write_lock.lock().await;
-        let retirement = rpc.client.inner.retire();
+        let retirement = rpc.client.inner.retire(EXECUTOR_REPLACED);
         tokio::pin!(retirement);
         assert!(futures::poll!(retirement.as_mut()).is_pending());
         if !response_queued {
@@ -1204,7 +1427,7 @@ async fn late_recovery_callback_cannot_overwrite_retirement() -> Result<()> {
     original
         .inner
         .request_recovery(rpc, "late old transport callback".to_owned());
-    original.inner.retire().await;
+    original.inner.retire(EXECUTOR_REPLACED).await;
     // A failed replacement adds no further wakeup in the base implementation.
     assert_eq!(
         *state.borrow_and_update(),

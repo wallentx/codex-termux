@@ -104,7 +104,7 @@ impl App {
             }
         }
         if self.current_displayed_thread_id() != Some(review.thread_id)
-            || self.active_thread_rx().is_some_and(|rx| !rx.is_empty())
+            || self.has_queued_thread_events()
             || !self.chat_widget.is_current_misalignment_review(&review)
         {
             return;
@@ -112,16 +112,9 @@ impl App {
         let Some(message) = review.continuation_message() else {
             return;
         };
-        let enabled = self.chat_widget.daybreak_enabled
-            && !self.chat_widget.side_conversation_active()
-            && !self.threads.side_threads.contains_key(&review.thread_id);
-        let eligible_account = self.chat_widget.daybreak_account_eligible();
-        let cyber_access_program = match crate::daybreak::program_for_turn(
-            self.chat_widget.model_catalog().models(),
-            self.chat_widget.current_model(),
-            eligible_account,
-            enabled,
-        ) {
+        let cyber_access_program = match self
+            .daybreak_program_for_turn(review.thread_id, self.chat_widget.current_model())
+        {
             Ok(program) => program,
             Err(message) => {
                 self.chat_widget.add_error_message(message);

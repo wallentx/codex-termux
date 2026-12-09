@@ -21,7 +21,7 @@ async fn fork_current_session_preserves_conversation_ultra() -> Result<()> {
         )
         .expect("create source rollout"),
     )?;
-    app.chat_widget.handle_thread_session(ThreadSessionState {
+    app.configure_test_session(ThreadSessionState {
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
         model: "gpt-5.4".to_string(),

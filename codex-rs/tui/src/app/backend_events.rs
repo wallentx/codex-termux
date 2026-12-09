@@ -7,13 +7,71 @@ use super::app_server_event_targets::server_notification_thread_target;
 use crate::app_server_session::AppServerSession;
 use crate::app_server_session::AppServerSessionEvent;
 use crate::backend_id::BackendId;
+use crate::backend_id::ThreadKey;
 use crate::chatwidget::ThreadInputState;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_protocol::ThreadId;
 use std::collections::HashMap;
 
 impl App {
+    pub(super) fn disconnect_backend(&mut self, owner: BackendId) {
+        self.backend_registry.disconnect(owner);
+        self.invalidate_side_subscriptions(owner);
+        let selected = self.thread_views.current_key();
+        for (key, view) in self.thread_views.iter_mut() {
+            if key != selected && key.is_some_and(|key| key.backend_id == owner) {
+                view.retire_subscription();
+            }
+        }
+    }
+
+    fn invalidate_side_subscriptions(&mut self, owner: BackendId) {
+        // Owned side channels survive navigation, even if the editor was dropped.
+        for (id, channel) in &mut self.threads.thread_event_channels {
+            if channel.backend_id == Some(owner) && self.threads.side_threads.contains_key(id) {
+                channel.history_may_be_incomplete = true;
+                self.thread_views
+                    .retire_passive_subscription(owner.thread(*id));
+            }
+        }
+    }
+
+    async fn observe_background_side_notification(
+        &mut self,
+        key: ThreadKey,
+        notification: &ServerNotification,
+    ) {
+        // Resolutions already reached their originating request ledger.
+        if matches!(notification, ServerNotification::ServerRequestResolved(_)) {
+            return;
+        }
+        let Some(channel) = self.threads.side_channel(key) else {
+            return;
+        };
+        channel
+            .store
+            .lock()
+            .await
+            .push_notification_ref(notification);
+        if matches!(
+            notification,
+            ServerNotification::ThreadClosed(_)
+                | ServerNotification::ThreadReverted(_)
+                | ServerNotification::ThreadSettingsUpdated(_)
+        ) {
+            self.note_thread_stream_gap(key);
+        }
+        if let Some(view) = self.thread_views.get_mut(key) {
+            if self.threads.retains_side_view(key, view) {
+                self.handle_background_notification(key, notification.clone());
+            } else {
+                view.retire_subscription();
+            }
+        }
+    }
+
     pub(super) async fn handle_polled_backend_event(
         &mut self,
         app_server: &AppServerSession,
@@ -21,10 +79,31 @@ impl App {
         parked_inputs: &mut HashMap<ThreadId, ThreadInputState>,
         event: AppServerSessionEvent,
     ) {
+        if event.backend_id == app_server.backend_id()
+            && let AppServerEvent::ServerNotification(notification) = &event.event
+        {
+            let notification = notification.as_ref();
+            if let ServerNotification::ExternalAgentConfigImportCompleted(_) = notification {
+                self.refresh_parked_plugin_inventory(event.backend_id);
+            } else if let ServerNotification::SkillsChanged(_) = notification {
+                let selected = self.thread_views.current_key();
+                for (key, view) in self.thread_views.iter_mut() {
+                    if key != selected && key.is_some_and(|key| key.backend_id == event.backend_id)
+                    {
+                        view.chat_widget.handle_server_notification(
+                            notification.clone(),
+                            /*replay_kind*/ None,
+                        );
+                    }
+                }
+            }
+        }
         if displayed_owner != event.backend_id {
             if event.backend_id != app_server.backend_id() {
                 return;
             }
+            self.observe_parked_root_event(event.backend_id, &event.event)
+                .await;
             if let AppServerEvent::CloudInventoryChanged(lifecycle) = &event.event {
                 self.invalidate_cloud_inventory(app_server, lifecycle.as_deref());
                 return;
@@ -53,6 +132,12 @@ impl App {
             let inventory_invalidated =
                 matches!(notification, Some(ServerNotification::AccountUpdated(_)))
                     || matches!(&event.event, AppServerEvent::Lagged { .. });
+            if let Some(ServerNotification::AppListUpdated(update)) = notification {
+                self.refresh_connector_directories(event.backend_id, update);
+            }
+            if inventory_invalidated {
+                self.invalidate_side_subscriptions(event.backend_id);
+            }
             if lifecycle_changed
                 || inventory_invalidated
                 || matches!(&event.event, AppServerEvent::Disconnected { .. })
@@ -60,6 +145,7 @@ impl App {
                 self.cancel_agents_overview_refresh(event.backend_id);
                 self.reset_agents_overview_discovery(event.backend_id);
             }
+            let mut startup_restored = false;
             if let Some(notification) = notification
                 && let ServerNotificationThreadTarget::Thread(thread_id) =
                     server_notification_thread_target(notification)
@@ -106,11 +192,35 @@ impl App {
                 ) {
                     parked_inputs.remove(&thread_id);
                 }
-                if lifecycle_changed
-                    && self.backend_registry.owner(thread_id) == Some(event.backend_id)
-                {
-                    self.track_agents_overview_notification(notification);
-                    self.repaint_agents_overview();
+                self.observe_background_side_notification(
+                    event.backend_id.thread(thread_id),
+                    notification,
+                )
+                .await;
+                if self.backend_registry.owner(thread_id) == Some(event.backend_id) {
+                    if let ServerNotification::ItemCompleted(item) = notification
+                        && let ThreadItemPayload::UserMessage {
+                            client_id: Some(client_id),
+                            ..
+                        } = &item.item.payload
+                        && let Some(input) = parked_inputs.get_mut(&thread_id)
+                    {
+                        input.reconcile_confirmed_messages(std::slice::from_ref(client_id));
+                    }
+                    if lifecycle_changed
+                        || self.threads.overview.is_unused_startup(thread_id)
+                        || matches!(
+                            notification,
+                            ServerNotification::ThreadStatusChanged(_)
+                                | ServerNotification::ThreadReadStateChanged(_)
+                        )
+                    {
+                        startup_restored = self.track_agents_overview_notification(notification);
+                        self.repaint_agents_overview();
+                    }
+                    if let ServerNotification::ThreadStatusChanged(status) = notification {
+                        let _ = self.dynamic_tool_status_updates.send(status.clone());
+                    }
                 }
                 if let ServerNotification::ThreadSettingsUpdated(settings) = notification
                     && self.backend_registry.owner(thread_id) == Some(event.backend_id)
@@ -125,7 +235,7 @@ impl App {
                     self.deliver_background_voice_notification(thread_id, notification);
                 }
             }
-            if lifecycle_changed {
+            if lifecycle_changed || startup_restored {
                 self.refresh_changed_agents_overview_threads(app_server);
             } else if inventory_invalidated
                 && self.overview_selected_index().is_some()
@@ -143,7 +253,10 @@ impl App {
         app_server: &AppServerSession,
         lifecycle: Option<&ServerNotification>,
     ) {
-        if app_server.thread_params_mode() != crate::app_server_session::ThreadParamsMode::Cloud {
+        // Native release hints are consumed by observe_parked_root_event.
+        if app_server.thread_params_mode() != crate::app_server_session::ThreadParamsMode::Cloud
+            || matches!(lifecycle, Some(ServerNotification::ThreadClosed(_)))
+        {
             return;
         }
         let owner = app_server.backend_id();

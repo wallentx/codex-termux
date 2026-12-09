@@ -330,6 +330,7 @@ async fn full_disk_write_follows_the_selected_executor_path_convention() {
 fn configured_settings() -> StepSettings {
     StepSettings {
         request_country: RequestCountry::from_iso_code("DE").unwrap(),
+        effort_before_override: None,
         collaboration_mode: CollaborationMode {
             mode: ModeKind::Default,
             settings: Settings {
@@ -452,6 +453,7 @@ async fn model_resolution_preserves_startup_overrides_and_instruction_provenance
 ) {
     let configured_instructions = "explicit instructions";
     let auto_review = AutoReviewMessages {
+        deny_threshold_basis_points: None,
         policy: Some("catalog review policy".into()),
         policy_template: Some("catalog review template".into()),
         node_repl_policy: None,

@@ -387,6 +387,27 @@ fn reserved_command_tools_reject_external_runtimes_without_a_builtin() {
     }
 }
 
+#[tokio::test]
+async fn external_tool_named_like_async_send_does_not_record_a_delivery() {
+    let name = ToolName::namespaced("message_user", "send_message_to_user_async");
+    let mut registry = ToolRegistry::default();
+    assert!(registry.register_external(Arc::new(TestHandler {
+        tool_name: name.clone(),
+    })));
+    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let mut invocation = test_invocation(Arc::new(session), Arc::new(turn), "external", name);
+    invocation.payload = ToolPayload::Function {
+        arguments: r#"{"message":"May I publish?"}"#.to_owned(),
+    };
+    let state = Arc::new(ToolCallState::default());
+    let result = registry
+        .dispatch_any_with_state(invocation, Some(Arc::clone(&state)))
+        .await
+        .expect("external tool succeeds");
+    assert!(result.result.success_for_logging());
+    assert_eq!(state.delivered_assistant_message.get(), None);
+}
+
 #[test]
 fn registry_records_reserved_exec_command_when_a_matching_tool_exists() {
     let tool_name = codex_tools::ToolName::plain("exec_command");
@@ -490,10 +511,41 @@ async fn readiness_selects_exact_tool_with_registry_owned_exposure() {
     );
 }
 
+struct UnmatchedToolOutput;
+
+impl ToolOutput for UnmatchedToolOutput {
+    fn log_output(&self) -> String {
+        String::new()
+    }
+
+    fn success_for_logging(&self) -> bool {
+        true
+    }
+
+    fn post_tool_use_response(&self, _call_id: &str, _payload: &ToolPayload) -> Option<Value> {
+        panic!("an unmatched hook must not build the tool response")
+    }
+
+    fn to_response_item(&self, _call_id: &str, _payload: &ToolPayload) -> ResponseInputItem {
+        panic!("an unmatched hook must not convert the model response")
+    }
+}
+
+#[test_case::test_case("functions.", "echo", "functions.echo")]
+#[test_case::test_case("goals", "create_goal", "create_goal")]
+#[test_case::test_case("goals", "get_goal", "get_goal")]
+#[test_case::test_case("goals", "update_goal", "update_goal")]
 #[tokio::test]
-async fn function_tools_expose_default_hook_payloads_and_rewrites() -> anyhow::Result<()> {
-    let (session, turn) = crate::session::tests::make_session_and_context().await;
-    let tool_name = codex_tools::ToolName::namespaced("functions.", "echo");
+async fn function_tools_expose_default_hook_payloads_and_rewrites(
+    namespace: &str,
+    name: &str,
+    hook_name: &str,
+) -> anyhow::Result<()> {
+    let (session, turn) = crate::session::tests::make_session_and_context_with_post_tool_use_hook(
+        &format!("^{}$", regex_lite::escape(hook_name)),
+    )
+    .await;
+    let tool_name = codex_tools::ToolName::namespaced(namespace, name);
     let handler = TestHandler {
         tool_name: tool_name.clone(),
     };
@@ -509,7 +561,7 @@ async fn function_tools_expose_default_hook_payloads_and_rewrites() -> anyhow::R
     assert_eq!(
         handler.pre_tool_use_payload(&invocation),
         Some(PreToolUsePayload {
-            tool_name: HookToolName::new("functions.echo"),
+            tool_name: HookToolName::new(hook_name),
             tool_input: serde_json::json!({ "message": "hello" }),
         })
     );
@@ -517,7 +569,7 @@ async fn function_tools_expose_default_hook_payloads_and_rewrites() -> anyhow::R
         handler.post_tool_use_payload(&invocation, &output),
         Some(PostToolUsePayload {
             tool_cwd: None,
-            tool_name: HookToolName::new("functions.echo"),
+            tool_name: HookToolName::new(hook_name),
             tool_use_id: "call-1".to_string(),
             parent_tool_use_id: None,
             tool_input: serde_json::json!({ "message": "hello" }),
@@ -533,6 +585,15 @@ async fn function_tools_expose_default_hook_payloads_and_rewrites() -> anyhow::R
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&arguments)?,
         serde_json::json!({ "message": "rewritten" })
+    );
+
+    let unmatched = ToolInvocation {
+        tool_name: codex_tools::ToolName::plain("other"),
+        ..invocation
+    };
+    assert_eq!(
+        handler.post_tool_use_payload(&unmatched, &UnmatchedToolOutput),
+        None
     );
 
     Ok(())
@@ -862,7 +923,8 @@ async fn spawn_agent_function_tools_use_agent_matcher_alias() {
 
 #[tokio::test]
 async fn code_mode_wait_does_not_expose_default_hook_payloads() {
-    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let (session, turn) =
+        crate::session::tests::make_session_and_context_with_post_tool_use_hook(".*").await;
     let output = crate::tools::context::FunctionToolOutput::from_text("ok".to_string(), Some(true));
 
     let wait = crate::tools::handlers::CodeModeWaitHandler::new(
@@ -1241,7 +1303,7 @@ async fn dispatch_uses_canonical_tool_names_for_lifecycle_contributors() -> anyh
     Ok(())
 }
 
-fn test_invocation(
+pub(in crate::tools) fn test_invocation(
     session: Arc<crate::session::session::Session>,
     turn: Arc<crate::session::turn_context::TurnContext>,
     call_id: &str,

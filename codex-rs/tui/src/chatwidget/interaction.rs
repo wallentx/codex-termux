@@ -12,6 +12,7 @@ use crate::clipboard_paste::PasteImageError;
 #[derive(Debug)]
 pub(crate) enum KeyEventAction {
     None,
+    DotSubmitted,
     CopyLastResponse(Arc<str>),
     PasteImage {
         text_fallback: Option<KeyCode>,
@@ -81,6 +82,10 @@ impl ChatWidget {
 
     pub(crate) fn agents_navigation_key_available(&self) -> bool {
         self.bottom_pane.agents_navigation_key_available()
+    }
+
+    pub(crate) fn cancel_vim_count(&mut self) {
+        self.bottom_pane.cancel_vim_count();
     }
 
     pub(crate) fn keymap_contexts(&self) -> crate::keymap::KeymapContextSet {
@@ -384,7 +389,10 @@ impl ChatWidget {
         }
 
         if self.chat_keymap.interrupt_turn.is_pressed(key_event)
-            && !self.input_queue.pending_steers.is_empty()
+            && (!self.input_queue.pending_steers.is_empty()
+                || self
+                    .cloud_steer_turns()
+                    .any(|turn| Some(turn) == self.last_turn_id()))
             && self.bottom_pane.is_task_running()
             && self.bottom_pane.no_modal_or_popup_active()
             && !self.should_handle_vim_insert_escape(key_event)
@@ -438,13 +446,22 @@ impl ChatWidget {
                 if should_pause_active_goal {
                     self.pause_active_goal_for_interrupt();
                 }
+                // The room owns the result of submission, including commands and errors.
+                let dot_submitted =
+                    self.dot_room.is_some() && !matches!(input_result, InputResult::None);
                 self.handle_composer_input_result(input_result, had_modal_or_popup);
+                if dot_submitted {
+                    return KeyEventAction::DotSubmitted;
+                }
             }
         }
         KeyEventAction::None
     }
 
     pub(super) fn can_attach_clipboard_image(&mut self, context: ClipboardPasteContext) -> bool {
+        if self.dot_room.is_some() {
+            return true;
+        }
         if context == ClipboardPasteContext::DraftHandoff || self.current_model_supports_images() {
             return true;
         }
@@ -455,35 +472,43 @@ impl ChatWidget {
         false
     }
 
-    /// Attach a local image, deferring model validation while the draft awaits its destination.
+    /// Attach a clipboard paste, deferring model validation while the draft awaits its destination.
     ///
-    /// Ordinary paste still checks the active model. Handoff only retains the attachment locally;
+    /// Ordinary paste still checks the active model. Handoff retains the attachments locally and
     /// submission validates the destination model and backend before admission.
-    pub(super) fn attach_clipboard_image(
+    pub(super) fn attach_clipboard_images(
         &mut self,
-        png: &[u8],
+        images: impl IntoIterator<Item = image::DynamicImage>,
         context: ClipboardPasteContext,
     ) -> Result<(), PasteImageError> {
         if !self.can_attach_clipboard_image(context) {
             return Ok(());
         }
-        let path = self
-            .app_event_tx
-            .pasted_images
-            .copy(png, ".png")
-            .map_err(|err| PasteImageError::IoError(err.to_string()))?;
-        self.attach_image(path, context);
+        let mut files = Vec::new();
+        crate::clipboard_paste::stage_images(images, |path| {
+            files.push(path);
+            Ok(())
+        })?;
+        let paths = self.app_event_tx.pasted_images.register_clipboard(files);
+        self.attach_images(paths, context);
         Ok(())
     }
 
-    pub(crate) fn attach_image(&mut self, path: PathBuf, context: ClipboardPasteContext) {
-        tracing::info!("attach_image path={path:?}");
+    pub(crate) fn attach_images(
+        &mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+        context: ClipboardPasteContext,
+    ) {
         if context == ClipboardPasteContext::DraftHandoff && !self.has_active_view() {
             self.bottom_pane.settle_before_handoff_image();
         }
-        self.bottom_pane.attach_image(path);
+        self.bottom_pane.attach_images(paths);
         self.refresh_startup_recovery();
         self.request_redraw();
+    }
+
+    pub(crate) fn composer_text_revision(&self) -> u64 {
+        self.bottom_pane.composer_text_revision()
     }
 
     pub(crate) fn composer_text_with_pending(&self) -> String {
@@ -708,10 +733,19 @@ impl ChatWidget {
         self.bottom_pane.flush_pending_composer_input();
     }
 
-    // Returns true if caller should skip rendering this frame (a future frame is scheduled).
+    // True defers the regular draw and schedules another tick. A preview may still paint.
     pub(crate) fn handle_paste_burst_tick(&mut self, frame_requester: FrameRequester) -> bool {
         let flushed = self.bottom_pane.flush_paste_burst_if_due();
         self.finish_paste_burst_tick(frame_requester, flushed)
+    }
+
+    pub(crate) fn prepare_typing_preview(&mut self) -> bool {
+        self.external_editor_state == ExternalEditorState::Closed
+            && self.bottom_pane.prepare_typing_preview()
+    }
+
+    pub(crate) fn finish_typing_preview(&mut self) {
+        self.bottom_pane.finish_typing_preview();
     }
 
     pub(crate) fn handle_handoff_paste_tick(&mut self, frame_requester: FrameRequester) -> bool {
@@ -723,7 +757,7 @@ impl ChatWidget {
         if flushed {
             self.refresh_startup_recovery();
         }
-        // Paint the flushed input on this frame unless an editor is still buffering.
+        // Keep the classification timer running even when this draw can preview a single key.
         if self.is_in_paste_burst() {
             frame_requester.schedule_frame_in(
                 crate::bottom_pane::ChatComposer::recommended_paste_flush_delay(),

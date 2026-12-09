@@ -52,7 +52,7 @@ impl Renderable for LifecycleHeader {
 }
 
 /// Keep browsing responsive without queuing actions against a locked server.
-async fn run_lifecycle_modal<T>(
+pub(super) async fn run_lifecycle_modal<T>(
     tui: &mut tui::Tui,
     app: &mut App,
     operation: impl Future<Output = T>,
@@ -84,13 +84,13 @@ async fn run_lifecycle_modal<T>(
                                 if let Some(view) = &mut app.agents_overview.workspace.view {
                                     super::conversation_workspace::dispatch_docked_key(
                                         view,
-                                        &mut app.chat_widget,
+                                        &mut app.thread_views.current_mut().chat_widget,
                                         key,
                                         app.routed_key_activation,
                                     );
                                 }
                             } else {
-                                app.chat_widget.handle_key_event_with_activation_key(key, app.routed_key_activation);
+                                app.thread_views.current_mut().chat_widget.handle_key_event_with_activation_key(key, app.routed_key_activation);
                             }
                         }
                         tui.frame_requester().schedule_frame();
@@ -413,7 +413,12 @@ impl App {
             }
             self.prepare_agents_overview_removal(&removed);
             for removed_id in removed {
-                self.remove_agents_overview_thread(removed_id);
+                self.threads.overview.clear_unused_startup(removed_id);
+                if action == AgentsOverviewAction::Archive {
+                    self.archive_agents_overview_thread(removed_id);
+                } else {
+                    self.remove_agents_overview_thread(removed_id);
+                }
                 self.threads.overview.activity.remove(&removed_id);
                 self.threads.overview.last_messages.remove(&removed_id);
                 self.threads.overview.usage.remove(&removed_id);

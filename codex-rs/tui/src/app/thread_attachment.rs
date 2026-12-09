@@ -146,7 +146,7 @@ impl Incoming {
                     .backend_id
                     .is_none_or(|owner| owner == target.backend_id)
                     && (!self.uses_channel(channel)
-                        || app.active_thread_id == Some(child)
+                        || app.active_thread_id() == Some(child)
                         || (app.threads.side_threads.contains_key(&child)
                             && channel.attachment() == ThreadEventAttachment::Live))
             });
@@ -278,16 +278,7 @@ pub(super) async fn prepare(
             Ok(PreparedAttachment::ReplayOnly {
                 thread: Box::new(thread),
                 cwd,
-                read_only: if crate::session_start::is_archived_session_error(
-                    &resume_err,
-                    thread_id,
-                ) {
-                    Some(ReadOnlyThread::Archived)
-                } else if crate::app_server_session::is_active_writer_error(&resume_err) {
-                    Some(ReadOnlyThread::ExternalWriter)
-                } else {
-                    None
-                },
+                read_only: super::archived_thread::read_only_reason(&resume_err, thread_id),
             })
         }
     }

@@ -77,6 +77,7 @@ impl Workspace {
     }
 
     pub(super) fn replace_view(&mut self, mut view: AgentsOverviewView) {
+        view.hosted_in_dock = true;
         if self.focus == Some(Pane::Conversation)
             && let Some(previous) = &self.view
         {
@@ -174,7 +175,7 @@ impl App {
         }
         self.cancel_transcript_browsing(tui);
         self.transcript_view.end_select_mode();
-        self.transcript_view.end_selection(&self.transcript_cells);
+        self.end_transcript_selection();
         self.transcript_view.cancel_search();
         self.transcript_view.clear_activity_focus();
         self.cancel_pending_key_chord();
@@ -186,6 +187,10 @@ impl App {
         app_server: &mut AppServerSession,
         mut key: KeyEvent,
     ) {
+        if self.cancel_dot_open(tui, app_server, &key).await {
+            tui.frame_requester().schedule_frame();
+            return;
+        }
         if self.should_recover_vim_insert_escape(tui, key)
             && let Some(view) = &mut self.agents_overview.workspace.view
         {
@@ -244,8 +249,7 @@ impl App {
         };
         if !view.owns_nested_input() && self.keymap.app.select_transcript.is_pressed(key) {
             self.focus_workspace_composer(tui);
-            self.transcript_view
-                .begin_select_mode(&self.transcript_cells);
+            self.begin_transcript_selection();
         } else {
             if crate::key_hint::ctrl(KeyCode::Char('c')).is_press(key) {
                 if view.on_ctrl_c() == CancellationEvent::NotHandled {
@@ -255,18 +259,21 @@ impl App {
             } else {
                 let activation = self.routed_key_activation;
                 // The destination widget inherits this guard, including during a slow resume.
+                let thread_view = self.thread_views.current_mut();
                 if self.keymap.list.action_for(key) == Some(crate::keymap::ListAction::Accept) {
                     let activation = self
                         .routed_key_activation
                         .take()
                         .unwrap_or_else(|| crate::key_hint::KeyBinding::from_event(key));
-                    self.chat_widget.suppress_current_view_key_until_release(
-                        activation,
-                        std::time::Instant::now(),
-                        crate::activation_key_guard::ActivationKeySuppression::ReportedRepeats,
-                    );
+                    thread_view
+                        .chat_widget
+                        .suppress_current_view_key_until_release(
+                            activation,
+                            std::time::Instant::now(),
+                            crate::activation_key_guard::ActivationKeySuppression::ReportedRepeats,
+                        );
                 }
-                dispatch_docked_key(view, &mut self.chat_widget, key, activation);
+                dispatch_docked_key(view, &mut thread_view.chat_widget, key, activation);
             }
             if view.is_complete() {
                 self.agents_overview.workspace.focus = None;

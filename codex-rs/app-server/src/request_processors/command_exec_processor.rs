@@ -239,11 +239,29 @@ impl CommandExecRequestProcessor {
                 config.managed_network_requirements_enabled(),
                 config.effective_workspace_roots(),
             )
-        } else if let Some(policy) = sandbox_policy
-            .map(|policy| policy.try_to_core())
-            .transpose()
-            .map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))?
-        {
+        } else if let Some(policy) = sandbox_policy {
+            let requirements = self
+                .config_manager
+                .load_managed_requirements()
+                .await
+                .map_err(|err| config_load_error(&err))?;
+            let managed = ConfigManager::legacy_profile_id(&requirements, &policy)?.is_some();
+            let policy = policy
+                .try_to_core()
+                .map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))?;
+            if managed
+                && let codex_protocol::protocol::SandboxPolicy::WorkspaceWrite {
+                    writable_roots,
+                    ..
+                } = &policy
+                && writable_roots
+                    .iter()
+                    .any(|root| !self.config.workspace_roots.contains(root))
+            {
+                return Err(invalid_request(
+                    "sandboxPolicy.writableRoots exceeds the selected workspace roots",
+                ));
+            }
             let mut permissions = self.config.permissions.clone();
             permissions
                 .set_legacy_sandbox_policy(policy, &sandbox_cwd)
@@ -267,6 +285,7 @@ impl CommandExecRequestProcessor {
         let started_network_proxy = match network_proxy_spec.as_ref() {
             Some(spec) => match spec
                 .start_proxy(
+                    codex_core::NetworkProxyHosting::Local,
                     &network_proxy_permission_profile,
                     managed_proxy_routing_for_windows_sandbox(
                         self.config.effective_local_windows_sandbox_type(),

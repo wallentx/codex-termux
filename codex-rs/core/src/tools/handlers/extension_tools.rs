@@ -22,6 +22,7 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
+use crate::tools::is_goal_tool;
 use crate::tools::lifecycle::extension_tool_call_source;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
@@ -116,12 +117,6 @@ impl CoreToolRuntime for ExtensionToolAdapter {
 
     fn is_builtin_control_tool(&self) -> bool {
         let tool_name = self.0.tool_name();
-        if tool_name.is_default_namespace() {
-            return matches!(
-                tool_name.name.as_str(),
-                "get_goal" | "create_goal" | "update_goal"
-            );
-        }
         matches!(
             (tool_name.namespace.as_deref(), tool_name.name.as_str()),
             (
@@ -135,7 +130,7 @@ impl CoreToolRuntime for ExtensionToolAdapter {
                 Some("history"),
                 "list_windows" | "list_items" | "read_item" | "search_contents"
             )
-        )
+        ) || is_goal_tool(&tool_name)
     }
 
     fn with_updated_hook_input(
@@ -422,7 +417,11 @@ mod tests {
     #[tokio::test]
     async fn exposes_generic_hook_payloads() {
         let handler = ExtensionToolAdapter::new(Arc::new(StubExtensionExecutor));
-        let (session, turn) = crate::session::tests::make_session_and_context().await;
+        let (session, turn) =
+            crate::session::tests::make_session_and_context_with_post_tool_use_hook(
+                "^extension_echo$",
+            )
+            .await;
         let turn = Arc::new(turn);
         let invocation = ToolInvocation {
             session: session.into(),

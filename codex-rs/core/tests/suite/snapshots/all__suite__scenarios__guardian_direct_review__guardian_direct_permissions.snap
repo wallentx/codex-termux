@@ -1,6 +1,5 @@
 ---
 source: core/tests/suite/scenarios_guardian_direct_review.rs
-assertion_line: 528
 expression: snapshot
 ---
 Scenario: Live and direct Guardian review receive the same permission request.
@@ -13,7 +12,9 @@ Scenario: Live and direct Guardian review receive the same permission request.
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - permissions: Request additional filesystem or network permissions.
         </tools>
 02:message/user:
     <ENVIRONMENT_CONTEXT>
@@ -96,7 +97,9 @@ Scenario: Live and direct Guardian review receive the same permission request.
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - permissions: Request additional filesystem or network permissions.
         </tools>
 02:message/user:
     <ENVIRONMENT_CONTEXT>
