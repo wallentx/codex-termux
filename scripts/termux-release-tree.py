@@ -1046,7 +1046,26 @@ CLIPBOARD_EDITS = (
 def adapt_android_clipboard_cleanup(baseline, source, upstream):
     """Retire Android-only clipboard dead code while keeping upstream's image helpers."""
     persist = "pub(crate) fn persist_pasted_image("
-    if persist not in upstream or persist in baseline or source == baseline:
+    if source == baseline:
+        return source
+    if (
+        persist in baseline
+        and persist not in upstream
+        and "pub(crate) struct PastedImages" in upstream
+        and "pub(crate) struct PastedImages" not in baseline
+    ):
+        # Upstream replaced persist_pasted_image with PastedImages and still
+        # calls the Android paste_image_as_png stub, so only the enum guard ports.
+        expected = baseline
+        for before, after in CLIPBOARD_EDITS:
+            if expected.count(before) != 1:
+                raise ValueError("unrecognized clipboard code; refusing adaptation")
+            expected = expected.replace(before, after)
+        before, after = CLIPBOARD_EDITS[0]
+        if source != expected or upstream.count(before) != 1:
+            raise ValueError("unrecognized Termux clipboard delta; refusing adaptation")
+        return upstream.replace(before, after)
+    if persist not in upstream or persist in baseline:
         return source
     # Upstream now uses tempfile's Builder on every platform, so only the
     # baseline-only cfg on that import is dropped from the port.

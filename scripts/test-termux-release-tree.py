@@ -704,6 +704,52 @@ class ExactReleaseRefTests(unittest.TestCase):
         self.assertEqual(module.merge_updater_additions(changed, path=path), changed)
 
 
+class PastedImagesRedesignRefTests(unittest.TestCase):
+    UPSTREAM = "rust-v0.175.0"
+    SOURCE = "ef693b67455b95c232cdd5c2c18bbf504c578fda"
+    BASELINE = "rust-v0.173.0-alpha.4"
+    PATH = "codex-rs/tui/src/clipboard_paste.rs"
+
+    def show(self, ref):
+        return subprocess.check_output(
+            ["git", "show", f"{ref}:{self.PATH}"], cwd=ROOT, stderr=subprocess.DEVNULL
+        ).decode()
+
+    def setUp(self):
+        try:
+            for ref in (self.UPSTREAM, self.SOURCE, self.BASELINE):
+                subprocess.check_output(
+                    ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+                    cwd=ROOT,
+                    stderr=subprocess.DEVNULL,
+                )
+        except subprocess.CalledProcessError:
+            self.skipTest("exact release refs are not available")
+
+    def test_clipboard_cleanup_follows_pasted_images_redesign(self):
+        baseline, source, upstream = (
+            self.show(ref) for ref in (self.BASELINE, self.SOURCE, self.UPSTREAM)
+        )
+        adapted = module.adapt_android_clipboard_cleanup(baseline, source, upstream)
+        self.assertIn("pub(crate) struct PastedImages", adapted)
+        self.assertIn('#[cfg_attr(target_os = "android", allow(dead_code))]', adapted)
+        # Upstream still calls the Android paste_image_as_png stub.
+        self.assertIn(
+            '#[cfg(target_os = "android")]\npub fn paste_image_as_png', adapted
+        )
+        with self.assertRaises(ValueError):
+            module.adapt_android_clipboard_cleanup(
+                baseline, source + "// edit\n", upstream
+            )
+        self.assertEqual(
+            module.adapt_android_clipboard_cleanup(baseline, source, source), source
+        )
+        self.assertEqual(
+            module.adapt_android_clipboard_cleanup(baseline, baseline, upstream),
+            baseline,
+        )
+
+
 class RetiredClipboardGuardTests(unittest.TestCase):
     def setUp(self):
         self.baseline = (
