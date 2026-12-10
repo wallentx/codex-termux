@@ -4516,6 +4516,9 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                 }
             };
             let Some(frame) = frame else { break };
+            if matches!(frame, Ok(Message::Close(_))) {
+                break;
+            }
             // The client can close with requests or notifications pending during shutdown.
             if frame.as_ref().is_err_and(is_recording_client_disconnect) {
                 break;
@@ -7274,6 +7277,7 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
             request_id,
             params: ThreadItemsListParams {
                 thread_id: thread_id.to_string(),
+                defer_images: false,
                 turn_id: None,
                 cursor: Some(ThreadItemsListCursor::Opaque(cursor.clone())),
                 limit: Some(crate::app_server_session::HISTORY_ITEM_PAGE_LIMIT),

@@ -2237,6 +2237,7 @@ dependencies = [
  "codex-utils-audio",
  "codex-utils-cargo-bin",
  "codex-utils-cli",
+ "codex-utils-image",
  "codex-utils-json-to-toml",
  "codex-utils-path-uri",
  "codex-utils-process",
@@ -2249,6 +2250,7 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "http 1.4.0",
+ "image",
  "insta",
  "keyring",
  "libc",
@@ -2389,6 +2391,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "ts-rs",
+ "url",
  "uuid",
  "zstd 0.13.3",
 ]
