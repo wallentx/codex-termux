@@ -36,6 +36,8 @@ mod background_task_defaults_tests;
 mod browsing_pagination_tests;
 #[path = "tests/buffered_replay.rs"]
 mod buffered_replay;
+#[path = "tests/command_auth_daybreak_tests.rs"]
+mod command_auth_daybreak;
 #[path = "tests/connector_policy.rs"]
 mod connector_policy;
 #[path = "tests/disconnect_tests.rs"]
@@ -11996,9 +11998,7 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place_scenario
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let stable_cwd = "/tmp/project";
-    let cwd = test_path_buf(stable_cwd).display().to_string();
-    let transcript = transcript.replace(&cwd, &format!("{stable_cwd:<width$}", width = cwd.len()));
+    let transcript = normalize_snapshot_paths(transcript);
     insta::assert_snapshot!("owned_prompt_revert_retained_history", transcript);
     assert!(Arc::ptr_eq(
         &child,
