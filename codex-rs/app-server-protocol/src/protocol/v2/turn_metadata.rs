@@ -5,6 +5,7 @@ use crate::TS;
 use codex_utils_path_uri::LegacyAppPathString;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_with::rust::unwrap_or_skip;
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +39,57 @@ pub struct ThreadTurnMetadataWebSearch {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadTurnMetadataMcpToolCall {
+    pub server: String,
+    pub tool: String,
+    pub plugin_id: Option<String>,
+    pub app_context: Option<super::McpToolCallAppContext>,
+    /// When absent, use the URI from appContext.
+    pub resource_uri: Option<String>,
+    /// Widgets and errors need the original item for display. Sources remain available.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub requires_full_item: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub card: Option<Box<ThreadTurnToolCard>>,
+    /// Null uses the tool's default attribution. An empty list explicitly suppresses it.
+    pub providers: Option<Vec<ThreadTurnProviderCredit>>,
+    /// Use only declared resources when true, even if the declaration is empty.
+    pub has_explicit_resource_activities: bool,
+    /// Occurrences in source order, including repeated references to the same resource.
+    pub resources: Vec<ThreadTurnMetadataExternalResource>,
+}
+
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize, TS,
+)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase", export_to = "v2/")]
+pub enum ThreadTurnMetadataResourceActivity {
+    Read,
+    Created,
+    Updated,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/", optional_fields)]
+pub struct ThreadTurnMetadataExternalResource {
+    /// Scoped to the call's provider.
+    pub id: String,
+    pub url: String,
+    #[serde(default, deserialize_with = "unwrap_or_skip::deserialize")]
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "unwrap_or_skip::deserialize")]
+    pub mime_type: Option<String>,
+    pub activities: Vec<ThreadTurnMetadataResourceActivity>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 #[ts(tag = "type", rename_all = "camelCase", export_to = "v2/")]
 pub enum ThreadTurnMetadataRecord {
@@ -46,6 +98,10 @@ pub enum ThreadTurnMetadataRecord {
         cwd: Option<LegacyAppPathString>,
         files: Vec<ThreadTurnMetadataFileEdit>,
     },
+    ToolCard {
+        card: ThreadTurnToolCard,
+    },
+    McpToolCall(ThreadTurnMetadataMcpToolCall),
     Agent(ThreadTurnMetadataAgent),
     Command,
     Reasoning,
@@ -136,6 +192,194 @@ pub enum ThreadTurnAgentActivity {
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(
+    tag = "type",
+    rename_all_fields = "camelCase",
+    rename_all = "camelCase"
+)]
+#[ts(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    export_to = "v2/"
+)]
+pub enum ThreadTurnToolCard {
+    #[schemars(rename_all = "camelCase")]
+    Page {
+        page_id: String,
+        title: Option<String>,
+        activity: ThreadTurnMetadataResourceActivity,
+    },
+    #[schemars(rename_all = "camelCase")]
+    Drive {
+        urls: Vec<String>,
+        title: Option<String>,
+        mime_type: Option<String>,
+    },
+    #[schemars(rename_all = "camelCase")]
+    SiteSchedule { automation: SiteAutomation },
+    #[schemars(rename_all = "camelCase")]
+    Site {
+        /// Project and deployment fields in the originating tool's schema.
+        receipt: Box<SiteReceipt>,
+        /// Argument fallback only. A result project ID belongs to the receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
+    },
+    #[schemars(rename_all = "camelCase")]
+    BrowserTool {
+        /// Display fields from codex/toolSurface, with ordered WebMCP calls for this item.
+        surface: Option<ToolSurface>,
+        page_url: Option<String>,
+        title: Option<String>,
+        computer_use_chrome: bool,
+    },
+    /// Successful review before environment setup. Details remain on the source item.
+    EnvironmentReview,
+    #[schemars(rename_all = "camelCase")]
+    CreatedTask {
+        kind: String,
+        thread_id: Option<String>,
+        client_thread_id: Option<String>,
+        host_id: Option<String>,
+        target: Option<String>,
+    },
+    #[schemars(rename_all = "camelCase")]
+    AutomationView { automation_id: String },
+    #[schemars(rename_all = "camelCase")]
+    AutomationDelete {
+        automation_id: String,
+        status: AutomationDeleteStatus,
+        snapshot: Option<AutomationSnapshot>,
+    },
+    #[schemars(rename_all = "camelCase")]
+    EnvironmentSetup {
+        name: String,
+        access: String,
+        network_enabled: bool,
+        success: bool,
+        repositories: Vec<String>,
+        secret_names: Vec<String>,
+        /// A missing domain list is distinct from an explicitly empty list.
+        network_domains: Option<Vec<String>>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(rename_all = "snake_case", export_to = "v2/")]
+pub enum AutomationDeleteStatus {
+    Deleted,
+    NotFound,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct AutomationSnapshot {
+    pub kind: AutomationKind,
+    pub name: String,
+    pub rrule: String,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase", export_to = "v2/")]
+pub enum AutomationKind {
+    Cron,
+    Heartbeat,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(tag = "kind", rename_all = "camelCase", export_to = "v2/")]
+pub enum ToolSurface {
+    #[schemars(title = "BrowserUseToolSurface")]
+    BrowserUse(Box<BrowserUseSurface>),
+    #[schemars(title = "ComputerUseToolSurface")]
+    ComputerUse { app: Option<ComputerUseApp> },
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[ts(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    export_to = "v2/"
+)]
+pub enum ComputerUseApp {
+    #[schemars(rename_all = "camelCase")]
+    AppId { app_id: String },
+    #[schemars(rename_all = "camelCase")]
+    DisplayName { display_name: String },
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/", optional_fields)]
+pub struct BrowserUseSurface {
+    pub backend: Option<String>,
+    pub browser_family: Option<String>,
+    pub extension_instance_id: Option<String>,
+    pub browser_id: Option<String>,
+    pub history: Option<BrowserHistory>,
+    pub session_ended: Option<bool>,
+    pub open_tabs: Option<Vec<BrowserTab>>,
+    pub web_mcp_calls: Option<Vec<WebMcpCall>>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[ts(export_to = "v2/")]
+pub struct BrowserHistory {
+    pub provider: String,
+    pub browser_id: String,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/", optional_fields)]
+pub struct BrowserTab {
+    #[ts(type = "number")]
+    pub id: u64,
+    #[serde(default, deserialize_with = "unwrap_or_skip::deserialize")]
+    pub title: Option<String>,
+    #[serde(default, deserialize_with = "unwrap_or_skip::deserialize")]
+    pub url: Option<String>,
+    #[serde(default, deserialize_with = "unwrap_or_skip::deserialize")]
+    pub favicon_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase", export_to = "v2/")]
+pub enum WebMcpCallKind {
+    ListTools,
+    InvokeTool,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/", optional_fields)]
+pub struct WebMcpCall {
+    pub kind: WebMcpCallKind,
+    pub name: String,
+    pub title: Option<String>,
+    pub source_hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub has_details: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadTurnMetadataGeneratedImage {
@@ -145,6 +389,34 @@ pub struct ThreadTurnMetadataGeneratedImage {
     pub has_panorama_prompt: Option<bool>,
     pub failure: Option<super::ImageGenerationFailure>,
     pub transparent_background: Option<bool>,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/", optional_fields)]
+pub struct ThreadTurnProviderCredit {
+    pub id: String,
+    pub title: String,
+    #[serde(
+        default,
+        deserialize_with = "serde_with::As::<serde_with::DefaultOnError>::deserialize"
+    )]
+    pub icons: Option<Vec<ThreadTurnProviderIcon>>,
+    #[serde(default, deserialize_with = "unwrap_or_skip::deserialize")]
+    pub access_mode: Option<String>,
+    #[serde(default, deserialize_with = "unwrap_or_skip::deserialize")]
+    pub delay_minutes: Option<u32>,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/", optional_fields)]
+pub struct ThreadTurnProviderIcon {
+    pub src: String,
+    #[serde(default, deserialize_with = "unwrap_or_skip::deserialize")]
+    pub theme: Option<String>,
 }
 
 /// List metadata records for a thread or a single visible turn.
@@ -198,4 +470,75 @@ pub struct ThreadMetadataListResponse {
     pub next_cursor: Option<String>,
     /// Visible turns scanned on this page whose metadata is pending or unavailable.
     pub unavailable_turn_ids: Vec<String>,
+}
+
+/// Sparse project and deployment fields retain the originating tool's snake_case names.
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[ts(export_to = "v2/", optional_fields)]
+pub struct SiteReceipt {
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub publication: SitePublication,
+    pub deployment: Option<SitePublication>,
+    /// Omission keeps the previous suggestion. Null clears it.
+    #[serde(
+        default,
+        deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option"
+    )]
+    pub schedule_suggestion: Option<Option<SiteScheduleSuggestion>>,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[ts(export_to = "v2/", optional_fields)]
+pub struct SitePublication {
+    pub project_id: Option<String>,
+    pub id: Option<String>,
+    pub version_id: Option<String>,
+    pub r#type: Option<String>,
+    pub updated_at: Option<String>,
+    pub kind: Option<String>,
+    pub status: Option<String>,
+    pub slug: Option<String>,
+    pub title: Option<String>,
+    pub is_current: Option<bool>,
+    pub is_async_publication: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::protocol::serde_helpers::deserialize_double_option"
+    )]
+    pub has_mcp: Option<Option<bool>>,
+    pub current_live_url: Option<String>,
+    pub current_preview_url: Option<String>,
+    pub deployment_url: Option<String>,
+    pub url: Option<String>,
+    pub error: Option<bool>,
+    pub mcp_connection: Option<SiteMcpConnection>,
+}
+
+/// Presence alone matters. Connection details stay on the source item.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[ts(export_to = "v2/")]
+pub struct SiteMcpConnection {}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[ts(export_to = "v2/")]
+pub struct SiteScheduleSuggestion {
+    pub title: String,
+    pub schedule: Option<String>,
+}
+
+/// Display fields from a successfully created Sites schedule, in the original tool schema.
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize, TS)]
+#[ts(export_to = "v2/", optional_fields)]
+pub struct SiteAutomation {
+    pub id: String,
+    pub title: String,
+    pub is_enabled: bool,
+    pub schedule: String,
+    pub display_schedule: Option<String>,
+    /// Only the first upcoming run is displayed.
+    pub next_run_times: Option<Vec<String>>,
 }

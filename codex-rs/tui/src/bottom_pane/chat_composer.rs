@@ -12,7 +12,8 @@
 //! and input classification share a clock, including in paused-time tests. Copy shortcuts and right
 //! clicks preserve selected draft text.
 //! Local recall retains full draft metadata for composer submissions and accepted command-line
-//! initial prompts; transcript replay seeds earlier prompts separately.
+//! initial prompts; transcript replay seeds earlier prompts separately. Recalled Cloud plugin and
+//! connector mentions retain their targets, including for plugin labels with spaces.
 //! When enabled, fullscreen right-click paste requires an editable composer without a selection,
 //! search, or blocking view. The app reads clipboard text asynchronously and delivers a normal
 //! paste only while the same thread, draft, and cursor remain eligible. Intervening input or focus
@@ -41,6 +42,7 @@
 //!
 //! By default, `@` lists plugins, filesystem entries, and skills. Skills are hidden when their
 //! owning plugin is listed. `$` lists individual skills and apps, but not plugins.
+//! Cloud threads use the same `$` picker for uploaded and plugin skills with hosted skill URIs.
 //! Disabling `mentions_v2` restores file-only `@` search and adds plugins back to `$`.
 //! Confirmed `$` selections and dispatched slash commands rank future matches within each
 //! tier using separate rolling usage windows.
@@ -154,7 +156,7 @@
 //! protected startup gates finish, `prepare_startup_submission` applies normal submission parsing
 //! once, including expansion of paste placeholders. [`ComposerDraftSnapshot`] transfers its
 //! text, cursor, pending paste placeholders, local history, and recent activity to the fully
-//! initialized composer.
+//! initialized composer. Queued Cloud drafts freeze until sent or canceled.
 //! `ChatWidget` merges the draft with any existing initial prompt and attachments, rebasing cursor
 //! and placeholder positions while preserving both composers' contents. The draft remains deferred
 //! until protected views close, input is enabled, and required sandbox setup completes.
@@ -423,6 +425,7 @@ use crate::keymap::KeymapContext;
 use crate::keymap::KeymapContextSet;
 use crate::keymap::RuntimeKeymap;
 use crate::keymap::user_bindings;
+use crate::mention_codec::is_mention_name_char;
 use crate::render::Insets;
 use crate::render::RectExt;
 use crate::render::renderable::Renderable;
@@ -465,6 +468,7 @@ use self::attachment_state::AttachmentState;
 pub(crate) use self::draft_state::CommandPrefixHandling;
 use self::draft_state::ComposerMentionBinding;
 use self::draft_state::DraftState;
+pub(crate) use self::draft_state::find_next_mention_token_range;
 use self::edit_history::EditHistory;
 pub(crate) use self::footer_state::CommandPopupPlacement;
 use self::footer_state::ComposerLayout;
@@ -701,6 +705,7 @@ pub(crate) struct ChatComposer {
     /// prepare their argument text without also double-recording the full command invocation.
     pending_slash_command_history: Option<HistoryEntry>,
     skills: Option<Vec<SkillMetadata>>,
+    cloud_account_skills: Vec<codex_core_plugins::remote::AccountSkill>,
     plugins: Option<Vec<PluginCapabilitySummary>>,
     task_mentions: Option<Vec<crate::task_mentions::TaskMention>>,
     connectors_snapshot: Option<ConnectorsSnapshot>,
@@ -871,6 +876,7 @@ impl ChatComposer {
             queue_submissions: false,
             pending_slash_command_history: None,
             skills: None,
+            cloud_account_skills: Vec::new(),
             plugins: None,
             task_mentions: None,
             connectors_snapshot: None,
@@ -950,6 +956,35 @@ impl ChatComposer {
         self.effort_observed = true;
         self.effort_ignition = None;
         self.effort_status_line_transition = None;
+    }
+
+    pub(super) fn set_cloud_account_skills(
+        &mut self,
+        mut skills: Vec<codex_core_plugins::remote::AccountSkill>,
+    ) {
+        skills.retain(|skill| {
+            !skill.name.trim().is_empty()
+                && (skill.name.bytes().all(is_mention_name_char)
+                    || skill.plugin_name.is_some()
+                        && skill.name.chars().count() <= 64
+                        && !skill.name.contains(['<', '>'])
+                        && !skill.name.chars().any(char::is_control))
+        });
+        let mut counts = HashMap::new();
+        for skill in &skills {
+            *counts.entry(skill.name.clone()).or_insert(0usize) += 1;
+        }
+        for skill in &mut skills {
+            if counts[&skill.name] > 1 {
+                let id = skill.uri.trim_start_matches("skill://user/");
+                skill.description = Some(match &skill.description {
+                    Some(description) => format!("{id} · {description}"),
+                    None => id.to_string(),
+                });
+            }
+        }
+        self.cloud_account_skills = skills;
+        self.sync_popups();
     }
 
     pub fn set_skill_mentions(&mut self, skills: Option<Vec<SkillMetadata>>) {
@@ -2797,7 +2832,7 @@ impl ChatComposer {
                 .connectors_snapshot
                 .as_ref()
                 .is_some_and(|snapshot| !snapshot.connectors.is_empty());
-        skills_ready || plugins_ready || connectors_ready
+        skills_ready || plugins_ready || connectors_ready || !self.cloud_account_skills.is_empty()
     }
 
     fn current_prefixed_token(
@@ -2992,9 +3027,11 @@ impl ChatComposer {
 
         let inserted_space = self.advance_past_completion_separator();
         let is_skill = path.is_some_and(|path| {
-            self.skills
-                .as_deref()
-                .is_some_and(|skills| skills.iter().any(|skill| skill.path.as_str() == path))
+            codex_core_plugins::remote::is_cloud_skill_uri(path)
+                || self
+                    .skills
+                    .as_deref()
+                    .is_some_and(|skills| skills.iter().any(|skill| skill.path.as_str() == path))
         });
         self.draft.skill_completion_space = inserted_space.filter(|_| is_skill);
         if let Some(sigil) = insert_text.chars().next()
@@ -3053,7 +3090,8 @@ impl ChatComposer {
             .into_iter()
             .filter_map(|snapshot| {
                 if let Some(binding) = self.draft.mention_bindings.get(&snapshot.id)
-                    && crate::task_mentions::valid_thread_path(&binding.path).is_some()
+                    && (crate::task_mentions::valid_thread_path(&binding.path).is_some()
+                        || crate::mention_codec::is_cloud_plugin_mention_path(&binding.path))
                     && snapshot.text == format!("{}{}", binding.sigil, binding.mention)
                 {
                     return Some((snapshot.id, binding.sigil, binding.mention.clone()));
@@ -3077,6 +3115,7 @@ impl ChatComposer {
                 let binding = self.draft.mention_bindings.get(&element.id)?;
                 if element.text != format!("{}{}", binding.sigil, binding.mention)
                     || (crate::task_mentions::valid_thread_path(&binding.path).is_none()
+                        && !crate::mention_codec::is_cloud_plugin_mention_path(&binding.path)
                         && Self::mention_token_from_insert_text(&element.text).is_none())
                 {
                     return None;
@@ -3261,13 +3300,13 @@ impl ChatComposer {
         result
     }
 
-    /// Prepare a startup-confirmed draft through the normal queue parser, independent of keymaps.
-    pub(super) fn prepare_startup_submission(&mut self) -> InputResult {
+    /// Parse a confirmed draft.
+    pub(super) fn prepare_startup_submission(&mut self, should_queue: bool) -> InputResult {
         // Startup's plain-text editor cannot show shell mode; require confirmation here.
         if self.is_bang_shell_command() {
             return InputResult::None;
         }
-        self.handle_submission(/*should_queue*/ true).0
+        self.handle_submission(should_queue).0
     }
 
     fn reset_vim_mode_after_successful_dispatch(&mut self, result: &InputResult) {
@@ -4060,6 +4099,9 @@ impl ChatComposer {
             && self.popups.active_plugin_query.is_some()
             && previous != self.popups.active_plugin_query
         {
+            if self.popups.active_plugin_query == Some('$') {
+                self.app_event_tx.send(AppEvent::RefreshCloudSkillPicker);
+            }
             self.app_event_tx.send(AppEvent::RefreshCloudPluginPicker);
         }
     }
@@ -4378,7 +4420,12 @@ impl ChatComposer {
     }
 
     fn mention_items(&self) -> Vec<MentionItem> {
-        let mut mentions = Vec::new();
+        let mut mentions: Vec<_> = self
+            .cloud_account_skills
+            .iter()
+            .filter(|skill| skill.plugin_name.is_none() || self.plugins_command_enabled)
+            .map(MentionItem::from)
+            .collect();
         if let Some(skills) = self.skills.as_ref() {
             for skill in skills {
                 let display_name = skill_display_name(skill);
@@ -4591,96 +4638,10 @@ fn skill_description(skill: &SkillMetadata) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn is_mention_name_char(byte: u8) -> bool {
-    matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-')
-}
-
-fn ends_plaintext_at_mention(bytes: &[u8], index: usize) -> bool {
-    bytes.get(index).is_none_or(|byte| {
-        byte.is_ascii_whitespace()
-            || *byte == b'.'
-                && bytes.get(index + 1).is_none_or(|next| {
-                    next.is_ascii_whitespace()
-                        || !next.is_ascii_alphanumeric() && *next != b'_' && *next != b'-'
-                })
-            || !matches!(*byte, b'.' | b'/' | b'\\')
-                && !byte.is_ascii_alphanumeric()
-                && *byte != b'_'
-                && *byte != b'-'
-    })
-}
-
 fn ends_plaintext_at_dollar_mention(bytes: &[u8], index: usize) -> bool {
     bytes
         .get(index)
         .is_none_or(|byte| !is_mention_name_char(*byte))
-}
-
-fn starts_plaintext_at_mention(text: &str, index: usize) -> bool {
-    if index == 0 {
-        return true;
-    }
-
-    text.get(..index)
-        .and_then(|prefix| prefix.chars().next_back())
-        .is_some_and(|ch| ch.is_whitespace() || !is_mention_name_char_char(ch))
-}
-
-fn is_mention_name_char_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
-}
-
-pub(crate) fn find_next_mention_token_range(
-    text: &str,
-    token: &str,
-    from: usize,
-) -> Option<Range<usize>> {
-    if token.is_empty() || from >= text.len() {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    let token_bytes = token.as_bytes();
-    let sigil = *token_bytes.first()?;
-    let mut index = from;
-
-    while index < bytes.len() {
-        if bytes[index] != sigil {
-            index += 1;
-            continue;
-        }
-
-        let end = index.saturating_add(token_bytes.len());
-        if end > bytes.len() {
-            return None;
-        }
-        if &bytes[index..end] != token_bytes {
-            index += 1;
-            continue;
-        }
-
-        // Fix for restored `@` mentions: rebinding must not attach to embedded substrings such
-        // as email addresses, while preserving the existing `$` mention matching behavior.
-        let starts_plaintext_mention = if sigil == b'@' {
-            starts_plaintext_at_mention(text, index)
-        } else {
-            true
-        };
-        // Fix for restored `@` mentions: mirror history encoding's trailing boundary so path-like
-        // text such as `@sample/pkg` is not rebound as the plain `@sample` mention.
-        let ends_plaintext_mention = if sigil == b'@' {
-            ends_plaintext_at_mention(bytes, end)
-        } else {
-            ends_plaintext_at_dollar_mention(bytes, end)
-        };
-
-        if starts_plaintext_mention && ends_plaintext_mention {
-            return Some(index..end);
-        }
-
-        index = end;
-    }
-
-    None
 }
 
 impl Renderable for ChatComposer {
@@ -8439,6 +8400,21 @@ mod tests {
         );
 
         assert_eq!(composer.mention_bindings(), mention_bindings);
+
+        let history = HistoryEntry::new(
+            "[@Sites](plugin://sites@local) and [@Sites](plugin://plugins~Plugin_sites)"
+                .to_string(),
+        );
+        composer.set_text_content_with_mention_bindings(
+            history.text,
+            history.text_elements,
+            Vec::new(),
+            history.mention_bindings.clone(),
+        );
+        assert_eq!(
+            composer.snapshot_mention_bindings_with_ranges(),
+            (history.mention_bindings, vec![0..6, 11..17])
+        );
     }
 
     #[test]

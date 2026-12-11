@@ -9,6 +9,7 @@ use app_test_support::test_absolute_path;
 use app_test_support::to_response;
 use codex_app_server::in_process;
 use codex_app_server::in_process::InProcessStartArgs;
+use codex_app_server_protocol::AccountRateLimitsUpdatedNotification;
 use codex_app_server_protocol::ClientInfo;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::CodexErrorInfo;
@@ -50,6 +51,7 @@ use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadTurnsListParams;
+use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnItemsView;
@@ -462,9 +464,10 @@ async fn paginated_stored_thread_routes_projected_turns() -> Result<()> {
     )
     .await??;
     assert_eq!(
-        to_response::<TurnsPage>(turns_list_resp)?,
-        TurnsPage {
+        to_response::<ThreadTurnsListResponse>(turns_list_resp)?,
+        ThreadTurnsListResponse {
             data: Vec::new(),
+            items_revision: None,
             next_cursor: None,
             backwards_cursor: None,
         }
@@ -1414,7 +1417,7 @@ async fn cold_resume_pages_inherited_history_when_active_ancestor_is_short() -> 
         SortDirection::Desc,
     )
     .await?;
-    assert_eq!(turns.data[0].id, "turn-1");
+    assert_eq!(turns.data[0].turn.id, "turn-1");
     assert_eq!(items.data[0].turn_id, "turn-1");
     assert_eq!(items.data[0].item.id(), "user-1");
     Ok(())
@@ -2387,6 +2390,17 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
     };
     let expected_full_turns = vec![expected_turn_1_full.clone(), expected_turn_2_full.clone()];
 
+    let preview = read_turns_page(
+        &mut mcp,
+        thread_id,
+        /*cursor*/ None,
+        Some(2),
+        SortDirection::Desc,
+        Some(TurnItemsView::NotLoaded),
+    )
+    .await?;
+    assert!(preview.items_revision.is_some());
+
     let read_id = mcp
         .send_thread_read_request(ThreadReadParams {
             thread_id: thread_id.to_string(),
@@ -2407,9 +2421,11 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         .await?;
     let ThreadResumeResponse {
         thread: legacy_thread,
+        items_revision,
         ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(legacy_resume_id)).await??;
     assert_eq!(legacy_thread.turns, expected_full_turns);
+    assert_eq!(items_revision, preview.items_revision);
 
     let initial_page_resume_id = mcp
         .send_thread_resume_request(ThreadResumeParams {
@@ -2449,9 +2465,11 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         thread,
         turns_backwards_cursor,
         items_backwards_cursor,
+        items_revision,
         ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
     assert!(thread.turns.is_empty());
+    assert_eq!(items_revision, preview.items_revision);
     let turns_backwards_cursor =
         turns_backwards_cursor.expect("resume should return a turn head cursor");
     let items_backwards_cursor =
@@ -2478,7 +2496,11 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         Some(items_backwards_cursor.as_str())
     );
 
-    let TurnsPage { data, .. } = read_turns_page(
+    let ThreadTurnsListResponse {
+        data,
+        items_revision,
+        ..
+    } = read_turns_page(
         &mut mcp,
         thread_id,
         Some(turns_backwards_cursor),
@@ -2487,8 +2509,11 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         Some(TurnItemsView::NotLoaded),
     )
     .await?;
+    assert_eq!(items_revision, preview.items_revision);
     assert_eq!(
-        data.into_iter().map(|turn| turn.id).collect::<Vec<_>>(),
+        data.into_iter()
+            .map(|entry| entry.turn.id)
+            .collect::<Vec<_>>(),
         vec!["turn-2", "turn-1"]
     );
 
@@ -2533,6 +2558,8 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         Some(TurnItemsView::Summary),
     )
     .await?;
+    assert_eq!(first_page.items_revision, None);
+    let first_page = TurnsPage::from(first_page);
     assert_eq!(
         first_page.data,
         vec![Turn {
@@ -2599,7 +2626,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
     )
     .await?;
     assert_eq!(
-        second_page.data,
+        TurnsPage::from(second_page).data,
         vec![Turn {
             id: "turn-2".to_string(),
             client_turn_id: None,
@@ -2623,7 +2650,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         Some(TurnItemsView::Full),
     )
     .await?;
-    assert_eq!(full_page.data, vec![expected_turn_1_full]);
+    assert_eq!(TurnsPage::from(full_page).data, vec![expected_turn_1_full]);
 
     let first_items_page = read_items_page(
         &mut mcp,
@@ -2925,6 +2952,7 @@ async fn thread_items_read_validates_ids_before_history_access() -> Result<()> {
     Ok(())
 }
 
+#[test_case::test_case("spend_limit_reached", CodexErrorInfo::GatewaySpendLimitExceeded, "Ask in #ai-access.", "Ask in #ai-access."; "gateway_spend_limit_reached")]
 #[test_case::test_case("api_key_spend_limit_exceeded", CodexErrorInfo::ApiKeySpendLimitExceeded, "Request denied", "Your API key has reached its spend limit."; "api_key_spend_limit_exceeded")]
 #[test_case::test_case("project_spend_limit_exceeded", CodexErrorInfo::ProjectSpendLimitExceeded, "Request denied", "Your API project has reached its spend limit."; "project_spend_limit_exceeded")]
 #[test_case::test_case("organization_spend_limit_exceeded", CodexErrorInfo::OrganizationSpendLimitExceeded, "Request denied", "Your API organization has reached its spend limit."; "organization_spend_limit_exceeded")]
@@ -2938,11 +2966,18 @@ async fn thread_read_preserves_provider_error_after_failed_turn(
     expected_message: &str,
 ) -> Result<()> {
     let server = responses::start_mock_server().await;
-    let response_mock = responses::mount_sse_once(
-        &server,
-        responses::sse_failed("resp-1", code, provider_message),
-    )
-    .await;
+    let response = if code == "spend_limit_reached" {
+        wiremock::ResponseTemplate::new(429)
+            .insert_header("x-codex-primary-used-percent", "100")
+            .set_body_json(json!({"error": {
+                "type": "usage_limit_reached",
+                "code": code,
+                "message": provider_message,
+            }}))
+    } else {
+        responses::sse_response(responses::sse_failed("resp-1", code, provider_message))
+    };
+    let response_mock = responses::mount_response_once(&server, response).await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
 
@@ -2971,6 +3006,17 @@ async fn thread_read_preserves_provider_error_after_failed_turn(
         .await?;
     let _: TurnStartResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(turn_start_id)).await??;
+    if code == "spend_limit_reached" {
+        let update: AccountRateLimitsUpdatedNotification = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_notification("account/rateLimits/updated"),
+        )
+        .await??;
+        assert_eq!(
+            update.rate_limits.primary.map(|window| window.used_percent),
+            Some(100)
+        );
+    }
     let live: ErrorNotification =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_notification("error")).await??;
     assert!(!live.will_retry);
@@ -3111,7 +3157,7 @@ async fn read_turns_page(
     limit: Option<u32>,
     sort_direction: SortDirection,
     items_view: Option<TurnItemsView>,
-) -> Result<TurnsPage> {
+) -> Result<ThreadTurnsListResponse> {
     let request_id = mcp
         .send_thread_turns_list_request(ThreadTurnsListParams {
             thread_id: thread_id.to_string(),

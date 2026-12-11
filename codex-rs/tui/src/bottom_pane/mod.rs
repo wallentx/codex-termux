@@ -460,6 +460,14 @@ impl BottomPane {
         }
     }
 
+    pub(crate) fn set_cloud_account_skills(
+        &mut self,
+        skills: Vec<codex_core_plugins::remote::AccountSkill>,
+    ) {
+        self.composer.set_cloud_account_skills(skills);
+        self.request_redraw();
+    }
+
     pub fn set_skills(&mut self, skills: Option<Vec<SkillMetadata>>) {
         self.composer.set_skill_mentions(skills);
         self.request_redraw();
@@ -944,13 +952,9 @@ impl BottomPane {
         key: KeyEvent,
         mode: RestrictedInputMode,
     ) -> InputResult {
-        if mode == RestrictedInputMode::DraftHandoff {
-            let result = self.composer.handle_restricted_key(key, mode);
-            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                self.record_composer_activity_at(Instant::now());
-            }
-            self.request_redraw();
-            return result;
+        if mode.is_handoff() {
+            self.handle_draft_handoff_key(key, /*allow_submit*/ false);
+            return InputResult::None;
         }
         self.view_stack.clear();
         self.warnings_view = None;

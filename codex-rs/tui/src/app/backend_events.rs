@@ -97,6 +97,9 @@ impl App {
             if event.backend_id != app_server.backend_id() {
                 return;
             }
+            if self.observe_rename(event.backend_id, &event.event).await {
+                return;
+            }
             self.observe_parked_root_event(event.backend_id, &event.event)
                 .await;
             if let AppServerEvent::CloudInventoryChanged(lifecycle) = &event.event {
@@ -221,6 +224,7 @@ impl App {
                 if let ServerNotification::ThreadSettingsUpdated(settings) = notification
                     && self.backend_registry.owner(thread_id) == Some(event.backend_id)
                 {
+                    self.invalidate_search_starts(Some(event.backend_id));
                     self.update_retained_blank_settings(key, settings).await;
                 }
                 if self.voice_owner_thread_id() == Some(thread_id) {
@@ -252,6 +256,9 @@ impl App {
             return;
         }
         let owner = app_server.backend_id();
+        if lifecycle.is_none() {
+            self.invalidate_search_starts(Some(owner));
+        }
         let status_changed = matches!(lifecycle, Some(ServerNotification::ThreadStatusChanged(_)));
         if let Some(
             notification @ (ServerNotification::ThreadArchived(_)

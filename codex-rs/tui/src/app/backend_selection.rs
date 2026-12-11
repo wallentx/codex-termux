@@ -3,6 +3,7 @@
 use super::backend_sessions::BackendSessions;
 use super::backend_sessions::SessionSlot;
 use super::cloud_switch_wait::ClipboardHandoff;
+use super::cloud_switch_wait::finish_cloud_handoff;
 use super::cloud_switch_wait::finish_failed_cloud_switch;
 use super::cloud_switch_wait::wait_for_cloud_switch;
 use super::resume_preparation::ResumeSource;
@@ -143,6 +144,11 @@ impl App {
             &mut fresh_draft,
         ))
         .await;
+        // A config reload can fail between waits. Keep late Enter off the source too.
+        if self.chat_widget.take_cloud_handoff_confirmation().is_some() && result.is_err() {
+            let events = tui.event_stream();
+            let _ = finish_failed_cloud_switch(self, tui, events).await;
+        }
         if let Some(draft) = fresh_draft {
             let opened_new_session = self.current_displayed_thread_id() != previous_thread;
             draft
@@ -215,6 +221,7 @@ impl App {
                     tui,
                     &settings.local_settings,
                     settings.config.cwd.as_path(),
+                    self.draft_command_center(tui, name.as_deref()),
                 ));
                 (name, None, None)
             }
@@ -361,7 +368,7 @@ impl App {
                 cloud_start,
             )
             .map_err(|error| format!("Failed to start the new conversation: {error}"));
-        let Some(started) = if responsive_cloud_switch {
+        let Some((started, thread)) = if responsive_cloud_switch {
             let events = tui.event_stream();
             wait_for_cloud_switch(
                 self,
@@ -382,7 +389,9 @@ impl App {
         if responsive_cloud_switch {
             draft = Some(self.chat_widget.composer_draft_snapshot());
         }
+        let confirmation = self.chat_widget.take_cloud_handoff_confirmation();
         let destination_thread = started.session.thread_id;
+        let target = owner.thread(destination_thread);
         let prepare = async {
             self.claim_started_thread(destination, destination_thread)
                 .await?;
@@ -420,11 +429,12 @@ impl App {
             .await;
         }
         let destination = backends.session_at_mut(slot);
-        self.adopt_fresh_session(
+        let adopted = crate::boxed_future!(self.adopt_fresh_session(
             tui,
             destination,
             PreparedFreshSession {
                 started,
+                thread,
                 config,
                 local_settings,
                 saved_cloud_environment: saved_environment.clone(),
@@ -436,7 +446,7 @@ impl App {
             },
             /*initial_user_message*/ None,
             name,
-        )
+        ))
         .await;
         if let Some(source) = cloud_draft
             && source.backend_id == destination.backend_id()
@@ -460,6 +470,14 @@ impl App {
         if let Some(draft) = draft {
             if responsive_cloud_switch {
                 self.chat_widget.restore_cloud_switch_draft(draft);
+                if !adopted || self.thread_views.current_key() != Some(target) {
+                    let events = tui.event_stream();
+                    let _ = finish_failed_cloud_switch(self, tui, events).await;
+                    return Ok(());
+                }
+                if let Some(confirmed) = confirmation {
+                    self.chat_widget.confirm_cloud_draft(confirmed);
+                }
             } else {
                 self.chat_widget.restore_startup_draft(draft);
             }
@@ -578,6 +596,9 @@ impl App {
                     "Switched, but could not save the default for this project: {error}"
                 )),
             }
+        }
+        if responsive_cloud_switch && switching_backend {
+            finish_cloud_handoff(self, tui, target).await;
         }
         tui.frame_requester().schedule_frame();
         Ok(())
@@ -734,12 +755,43 @@ impl App {
         target: SessionTarget,
     ) -> futures::future::LocalBoxFuture<'a, Result<AppRunControl>> {
         Box::pin(async move {
+            if self.overview_selected_index().is_some()
+                && matches!(
+                    self.backend_registry.request_handle(target.backend_id),
+                    Some(AppServerRequestHandle::Cloud(_))
+                )
+                && let Some(thread) = self
+                    .threads
+                    .overview
+                    .threads
+                    .get(&target.thread_id)
+                    .and_then(Option::as_ref)
+                    .or_else(|| self.threads.overview.search_matches.get(&target.thread_id))
+            {
+                let title = super::agents_overview_view::display_title(thread).to_owned();
+                self.begin_cloud_open(tui, target.clone(), title)?;
+            }
+            let result = self
+                .resume_backend_session_inner(tui, backends, target)
+                .await;
+            self.finish_cloud_open(tui);
+            result
+        })
+    }
+
+    fn resume_backend_session_inner<'a>(
+        &'a mut self,
+        tui: &'a mut tui::Tui,
+        backends: &'a mut BackendSessions,
+        target: SessionTarget,
+    ) -> futures::future::LocalBoxFuture<'a, Result<AppRunControl>> {
+        Box::pin(async move {
             // Release the serial worker before navigation, retaining matches for a failed open.
             if let Ok(mut state) = self.agents_overview.view_state.lock()
                 && let Some(search) = &mut state.history
-                && search.loading
             {
                 search.task = None;
+                search.starts.clear();
                 search.scan_id = uuid::Uuid::new_v4();
                 search.loading = false;
             }
@@ -819,6 +871,9 @@ impl App {
             };
             let bootstrap = match self.wait_for_opening_task(tui, prepare).await {
                 Ok(bootstrap) => bootstrap,
+                Err(error) if error.is::<super::cloud_open::Canceled>() => {
+                    return Ok(AppRunControl::Continue);
+                }
                 Err(error) => {
                     let message = format!("Failed to prepare the conversation: {error}");
                     self.add_session_picker_error(message);

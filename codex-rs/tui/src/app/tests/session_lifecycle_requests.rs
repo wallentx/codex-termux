@@ -132,7 +132,7 @@ async fn late_startup_skills_do_not_overwrite_a_notification_refresh() -> Result
 }
 
 #[tokio::test]
-async fn cloud_skips_skills_refresh_and_ignores_stale_local_result() -> Result<()> {
+async fn cloud_refreshes_account_skills_without_a_skills_list_rpc() -> Result<()> {
     use futures::FutureExt;
 
     let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
@@ -164,7 +164,47 @@ async fn cloud_skips_skills_refresh_and_ignores_stale_local_result() -> Result<(
             .now_or_never()
             .expect("Cloud should not wait for a skills response")?;
     }
-    assert!(events.is_empty());
+    let result = events
+        .recv()
+        .await
+        .expect("background account skill result");
+    let AppEvent::CloudAccountSkillsLoaded {
+        backend,
+        request_id,
+        ..
+    } = &result
+    else {
+        panic!("expected a Cloud account skill result");
+    };
+    let backend = *backend;
+    let request_id = *request_id;
+    assert_eq!(backend, server.backend_id());
+    app.handle_event(&mut tui, &mut server, AppEvent::RefreshCloudSkillPicker)
+        .await?;
+    assert_eq!(
+        app.chat_widget.pending_cloud_skills_refresh,
+        Some(request_id)
+    );
+    app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::CloudAccountSkillsLoaded {
+            backend,
+            request_id: uuid::Uuid::new_v4(),
+            result: Ok(None),
+        },
+    )
+    .await?;
+    assert_eq!(
+        app.chat_widget.pending_cloud_skills_refresh,
+        Some(request_id)
+    );
+
+    app.handle_event(&mut tui, &mut server, result).await?;
+    assert_eq!(app.chat_widget.pending_cloud_skills_refresh, None);
+    app.handle_event(&mut tui, &mut server, AppEvent::RefreshCloudSkillPicker)
+        .await?;
+    assert!(app.chat_widget.pending_cloud_skills_refresh.is_some());
     assert!(commands.try_recv().is_err());
     Ok(())
 }
@@ -6121,6 +6161,7 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
     .await?;
     Box::pin(app_server.start_dynamic_tool_mcp(
         app.config.clone(),
+        /*source_config*/ Default::default(),
         /*workspace_enabled*/ false,
         app.app_event_tx.clone(),
         app.dynamic_tool_status_updates.clone(),
@@ -6445,6 +6486,7 @@ async fn local_mcp_respects_configured_servers_and_managed_requirements() -> Res
         let result = app_server
             .start_dynamic_tool_mcp(
                 app.config.clone(),
+                /*source_config*/ Default::default(),
                 /*workspace_enabled*/ false,
                 app.app_event_tx.clone(),
                 app.dynamic_tool_status_updates.clone(),
@@ -8804,6 +8846,12 @@ terminal_visualization_instructions = true
         cwd: stale_cwd,
         owner: crate::worktree_browser::Owner::None,
     });
+    // Only the dirty source names this profile. The checkout uses its committed settings.
+    app.harness_overrides.permission_profile = None;
+    fs::write(
+        source.join(".codex/config.toml"),
+        "default_permissions = 'server-only'\n",
+    )?;
     for mode in [ManagedWorktreeMode::New, ManagedWorktreeMode::Fork] {
         requests.lock().expect("request recorder lock").clear();
         let previous = app.chat_widget.thread_id();

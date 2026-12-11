@@ -183,6 +183,7 @@ impl App {
                     | AppEvent::ManagedWorktreeCreated(_)
                     | AppEvent::AgentsOverviewWorktreeCreated(_)
                     | AppEvent::AgentsOverviewPinToggled { .. }
+                    | AppEvent::ThreadNameSaved { .. }
                     | AppEvent::ArchiveFinished { .. }
                     | AppEvent::OpenAgentsOverview
                     | AppEvent::ShowMoreAgentsOverview
@@ -1052,6 +1053,7 @@ impl App {
                         color_eyre::eyre::bail!("thread history changed; reload the session before editing this prompt");
                     }
                     let before_turn_id = crate::app_backtrack::backtrack_revert_before_turn_id(
+                        self.chat_widget.mention_projection(),
                         &mut thread.turns,
                         &loaded,
                         nth_user_message,
@@ -1411,11 +1413,12 @@ impl App {
             AppEvent::ImagesPrepared(id) => {
                 self.chat_widget.on_images_prepared(id);
             }
-            // Starting or resuming a coding thread reloads its skills.
-            // Cloud has no skills catalog.
+            AppEvent::CodexOp(AppCommand::ListSkills { .. }) if self.active_thread_id().is_none() => {}
             AppEvent::CodexOp(AppCommand::ListSkills { .. })
-                if self.active_thread_id().is_none()
-                    || app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud => {}
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud =>
+            {
+                self.refresh_cloud_account_skills(app_server);
+            }
             AppEvent::CodexOp(AppCommand::ListSkills { cwd, force_reload: true })
                 if self.awaiting_side_replay(tui)
                     && let Some(thread_id) = self.active_thread_id()
@@ -2107,6 +2110,22 @@ impl App {
                             result.map_err(|err| color_eyre::eyre::eyre!(err)),
                             "failed to refresh skills",
                         );
+                    }
+                }
+            }
+            AppEvent::CloudAccountSkillsLoaded { backend, request_id, result } => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                    && backend == app_server.backend_id()
+                    && self.chat_widget.pending_cloud_skills_refresh == Some(request_id)
+                {
+                    self.chat_widget.pending_cloud_skills_refresh = None;
+                    match result {
+                        Ok(Some(skills)) => self.chat_widget.set_cloud_account_skills(skills),
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.chat_widget.set_cloud_account_skills(Vec::new());
+                            tracing::warn!("{error}");
+                        }
                     }
                 }
             }
@@ -3146,8 +3165,14 @@ impl App {
                     self.fetch_plugins_list(app_server, cwd);
                 }
             }
+            AppEvent::RefreshCloudSkillPicker => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud {
+                    self.refresh_cloud_account_skills(app_server);
+                }
+            }
             AppEvent::RefreshCloudPluginPicker => {
                 if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                    && self.config.features.enabled(Feature::Plugins)
                     && self.chat_widget.pending_plugin_mentions_refresh.is_none()
                 {
                     self.refresh_plugin_mentions(app_server);
@@ -3503,7 +3528,7 @@ impl App {
             AppEvent::Dot(_) => unreachable!("Dot events have a separate dispatch path"),
             AppEvent::OpenAgentsOverview => self.open_agents_overview(app_server),
             AppEvent::SearchAgentsOverview(id, limit) => {
-                self.search_agents_overview(app_server, id, limit);
+                self.search_agents_overview(tui.frame_requester(), app_server, id, limit);
             }
             AppEvent::AgentsOverviewSearchPage { id, backend_id, rows, cursor, ok } => {
                 self.apply_agents_overview_search_page(id, backend_id, rows, cursor, ok);
@@ -3612,20 +3637,11 @@ impl App {
                 }
             }
             AppEvent::RenameAgentsOverviewThread { thread_id, name } => {
-                match app_server.thread_set_name(thread_id, name.clone()).await {
-                    Ok(()) => {
-                        self.chat_widget.display_thread_name(thread_id, name);
-                        self.cancel_thread_title_generation(thread_id);
-                    }
-                    Err(error) => {
-                        if let Ok(mut state) = self.agents_overview.view_state.lock() {
-                            state.set_rename_input(&name, &self.keymap);
-                            state.rename_target = Some(thread_id);
-                        }
-                        self.repaint_agents_overview();
-                        self.add_agents_overview_error(format!("Failed to rename task: {error}"));
-                    }
-                }
+                let selection = self.overview_selected_thread_id();
+                self.rename_thread(app_server, thread_id, name, RenameOrigin::Overview { selection });
+            }
+            AppEvent::ThreadNameSaved { key, saved } => {
+                self.finish_thread_rename(app_server, key, saved).await;
             }
             AppEvent::ToggleAgentsOverviewPin { thread_id, pinned } => {
                 self.toggle_agents_overview_pin(app_server, thread_id, pinned);

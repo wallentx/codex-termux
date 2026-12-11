@@ -7,6 +7,7 @@ use crate::app_server_session::AppServerSessionEvent;
 use codex_app_server_protocol::SkillMetadata;
 use codex_app_server_protocol::SkillScope;
 use codex_app_server_protocol::SkillsListEntry;
+use codex_app_server_protocol::ThreadStatus;
 use codex_config::types::HistoryPersistence;
 use codex_utils_path_uri::PathUri;
 use core_test_support::context_snapshot;
@@ -427,6 +428,12 @@ async fn cloud_fresh_session_refreshes_account_without_project_config() -> Resul
         let mut session = test_thread_session(id, app.config.cwd.to_path_buf());
         session.model_provider_id = provider.into();
         let prepared = PreparedFreshSession {
+            thread: Box::new(crate::app::agents_overview::tests::overview_thread(
+                id,
+                /*parent_thread_id*/ None,
+                "",
+                ThreadStatus::Idle,
+            )),
             started: AppServerStartedThread {
                 session,
                 turns: Vec::new(),
@@ -457,7 +464,7 @@ async fn cloud_fresh_session_refreshes_account_without_project_config() -> Resul
             ));
             loop {
                 tokio::select! {
-                    () = &mut adopt => break,
+                    _ = &mut adopt => break,
                     command = commands.recv() => {
                         let command = command.expect("account request");
                         let CloudOperation::Request(request) = command.operation else {
@@ -2825,6 +2832,12 @@ async fn fresh_session_saves_input_restored_by_a_queued_interrupt() -> Result<()
     let mut session = test_thread_session(ThreadId::new(), cwd);
     session.model_provider_id = app.chat_widget.quota_provider_id().to_owned();
     let prepared = PreparedFreshSession {
+        thread: Box::new(crate::app::agents_overview::tests::overview_thread(
+            session.thread_id,
+            /*parent_thread_id*/ None,
+            "",
+            ThreadStatus::Idle,
+        )),
         started: AppServerStartedThread {
             session,
             turns: Vec::new(),
@@ -3227,6 +3240,7 @@ async fn cloud_switch_wait_keeps_draft_editable_without_submitting_to_local() ->
     let late_input_at = std::cell::Cell::new(None);
     let input = [
         TuiEvent::Key(KeyCode::Enter.into()),
+        TuiEvent::Key(KeyCode::Esc.into()),
         TuiEvent::Key(KeyCode::Char('q').into()),
         TuiEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
         TuiEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
@@ -3437,11 +3451,14 @@ async fn cloud_switch_wait_preserves_legacy_vim_escape_and_search_acceptance() -
             TuiEvent::Key(KeyCode::Char('?').into()),
             TuiEvent::Key(KeyCode::Char('l').into()),
             TuiEvent::Key(KeyCode::Enter.into()),
+            TuiEvent::Key(KeyCode::Char('d').into()),
+            TuiEvent::Key(KeyCode::Enter.into()),
             TuiEvent::Key(KeyCode::Char('x').into()),
         ]),
         ClipboardHandoff::SettleBeforeNextView,
     )
     .await?;
+    assert!(!app.chat_widget.cloud_submission_pending());
     assert_eq!(app.chat_widget.composer_draft_snapshot().text, "apha beta");
     let draft_mode = crate::bottom_pane::RestrictedInputMode::DraftHandoff;
     for (key, expected) in [
@@ -3472,6 +3489,7 @@ async fn cloud_switch_wait_preserves_legacy_vim_escape_and_search_acceptance() -
 #[tokio::test]
 async fn cloud_switch_wait_displays_pending_submission_hint() -> Result<()> {
     use crate::app::cloud_switch_wait::ClipboardHandoff;
+    use crate::app::cloud_switch_wait::finish_failed_cloud_switch;
     use crate::app::cloud_switch_wait::wait_for_cloud_switch;
 
     let (mut app, _app_events, _operations) = make_test_app_with_channels().await;
@@ -3505,5 +3523,30 @@ async fn cloud_switch_wait_displays_pending_submission_hint() -> Result<()> {
             .trim(),
         @"Connecting to Cloud…"
     );
+    app.chat_widget.apply_external_edit("/plxan it".into());
+    app.chat_widget.set_composer_cursor(/*cursor*/ 4);
+    wait_for_cloud_switch(
+        &mut app,
+        &mut tui,
+        std::future::ready(Ok::<_, std::convert::Infallible>(())),
+        tokio_stream::iter([
+            TuiEvent::Key(KeyCode::Backspace.into()),
+            TuiEvent::Key(KeyCode::Enter.into()),
+            TuiEvent::Key(KeyCode::Enter.into()),
+            TuiEvent::Paste("ignored while queued".into()),
+        ]),
+        ClipboardHandoff::ContinueEditing,
+    )
+    .await?;
+    let draft = app.chat_widget.composer_draft_snapshot();
+    assert_eq!(draft.text_elements.len(), 1);
+    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+    insta::assert_snapshot!(
+        rendered.lines().find(|line| line.contains("Queued for Cloud")).unwrap().trim(),
+        @"Queued for Cloud  · esc edit/cancel"
+    );
+    let _ = finish_failed_cloud_switch(&mut app, &mut tui, tokio_stream::empty()).await;
+    assert!(!app.chat_widget.cloud_submission_pending());
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "/plan it");
     Ok(())
 }
