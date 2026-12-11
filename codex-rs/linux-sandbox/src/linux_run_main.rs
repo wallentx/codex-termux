@@ -48,6 +48,7 @@ const FORWARDED_SIGNALS: &[libc::c_int] =
     &[libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
 const SYNTHETIC_MOUNT_MARKER_SYNTHETIC: &[u8] = b"synthetic\n";
 const SYNTHETIC_MOUNT_MARKER_EXISTING: &[u8] = b"existing\n";
+const FIRST_NON_STDIO_FD: i64 = (libc::STDERR_FILENO + 1) as i64;
 
 #[derive(Debug)]
 struct SyntheticMountTargetRegistration {
@@ -85,7 +86,11 @@ pub struct LinuxSandboxCommand {
         hide = true,
         value_parser = parse_permission_profile
     )]
-    permission_profile: Option<LinuxLaunchPermissions>,
+    pub(crate) permission_profile: Option<LinuxLaunchPermissions>,
+
+    /// Verify the resolved helper mounts after constructing the real launch plan.
+    #[arg(long, hide = true, conflicts_with_all = ["use_legacy_landlock", "apply_seccomp_then_exec"])]
+    expected_helper_mounts: Option<String>,
 
     /// Request legacy Landlock mode. Bubblewrap is the default.
     #[arg(long = "use-legacy-landlock", hide = true, default_value_t = false)]
@@ -108,7 +113,7 @@ pub struct LinuxSandboxCommand {
     )]
     pin_inner_helper_with_fallback: Option<PathBuf>,
 
-    #[arg(long, hide = true, requires = "pin_inner_helper_with_fallback", value_parser = clap::value_parser!(i32).range(3..))]
+    #[arg(long, hide = true, requires = "pin_inner_helper_with_fallback", value_parser = clap::value_parser!(i32).range(FIRST_NON_STDIO_FD..))]
     bundled_bwrap_fd: Option<i32>,
 
     /// Sealing was unsupported, so the installed bundle may be used.
@@ -129,8 +134,12 @@ pub struct LinuxSandboxCommand {
     )]
     bundled_bwrap_rejected: bool,
 
-    #[arg(long, hide = true, requires = "apply_seccomp_then_exec", value_parser = clap::value_parser!(i32).range(3..))]
+    #[arg(long, hide = true, requires = "apply_seccomp_then_exec", value_parser = clap::value_parser!(i32).range(FIRST_NON_STDIO_FD..))]
     inner_exe_fd: Option<i32>,
+
+    /// Unread /proc/self/statm for Bubblewrap and each of its supervisors.
+    #[arg(long = "launcher-statm-fd", hide = true, requires = "apply_seccomp_then_exec", value_parser = clap::value_parser!(i32).range(FIRST_NON_STDIO_FD..))]
+    launcher_statm_fds: Vec<i32>,
 
     /// Effective managed-network policy prepared for this command launch.
     #[arg(
@@ -187,8 +196,10 @@ pub fn run_main() -> ! {
         command_cwd,
         expected_cwd_identity,
         permission_profile,
+        expected_helper_mounts,
         use_legacy_landlock,
         apply_seccomp_then_exec,
+        launcher_statm_fds,
         managed_network,
         proxy_route_spec,
         transparent_tcp,
@@ -259,6 +270,30 @@ pub fn run_main() -> ! {
     // Inner stage: apply seccomp/no_new_privs after bubblewrap has already
     // established the filesystem view.
     if apply_seccomp_then_exec {
+        if !launcher_statm_fds.is_empty() {
+            // An AppArmor profile change on exec can clear bwrap's parent-death signal.
+            // Restore it on PID 1 before starting any workers or the command.
+            kill_on_parent_death(caller_pid);
+        }
+        // PID 1 sees PPID zero even after reparenting. Linux drops the launcher's
+        // address space before reparenting, so statm starts with 0 or fails to read.
+        for fd in launcher_statm_fds {
+            let mut statm = crate::fd_mount::take_attachment(fd)
+                .unwrap_or_else(|err| exit_with_bwrap_build_error(err.into()));
+            let mut size = [0];
+            let err = match statm.read_exact(&mut size).map(|()| size[0]) {
+                Ok(b'1'..=b'9') => continue,
+                // A stopped launcher is either a zombie or has already been reaped.
+                Ok(b'0') => std::process::exit(128 + libc::SIGKILL),
+                Err(err) if err.raw_os_error() == Some(libc::ESRCH) => {
+                    std::process::exit(128 + libc::SIGKILL);
+                }
+                Ok(_) => std::io::Error::other("invalid statm size"),
+                Err(err) => err,
+            };
+            eprintln!("failed to read launcher statm: {err}");
+            std::process::exit(1);
+        }
         if let Err(err) = crate::fd_mount::verify_fd_mounts(&verify_fd_mounts) {
             panic!("failed to verify descriptor-backed bubblewrap mount: {err}");
         }
@@ -420,6 +455,7 @@ pub fn run_main() -> ! {
             (None, Vec::new())
         };
         let options = BwrapOptions {
+            expected_helper_mounts: expected_helper_mounts.as_deref(),
             require_command_cwd: expected_cwd_identity.is_some(),
             implicit_tmpdir_root: implicit_tmpdir_root.as_deref(),
             mount_proc: !no_proc && !inherit_pid_namespace,
@@ -523,11 +559,11 @@ impl fmt::Display for ResolvePermissionProfileError {
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
-struct LinuxLaunchPermissions {
+pub(crate) struct LinuxLaunchPermissions {
     #[serde(default, rename = "ambient_tmpdir")]
-    implicit_tmpdir_root: Option<codex_utils_absolute_path::AbsolutePathBuf>,
+    pub(crate) implicit_tmpdir_root: Option<codex_utils_absolute_path::AbsolutePathBuf>,
     #[serde(flatten)]
-    profile: PermissionProfile,
+    pub(crate) profile: PermissionProfile,
 }
 
 fn parse_permission_profile(value: &str) -> std::result::Result<LinuxLaunchPermissions, String> {
@@ -646,13 +682,20 @@ fn run_bwrap_with_proc_fallback(
         let mask = ForwardedSignalMask::block();
         match register_synthetic_mount_targets(&bwrap_args.synthetic_mount_targets) {
             Ok(registrations) => {
-                break start_bwrap_supervisors(bwrap_args, proxy_bridges, registrations, mask);
+                break start_bwrap_supervisors(
+                    bwrap_args,
+                    proxy_bridges,
+                    registrations,
+                    mask,
+                    options,
+                );
             }
             Err(err) if replanned => exit_with_bwrap_build_error(err),
             Err(_) => mask.restore(),
         }
         replanned = true;
     };
+    track_launcher(&mut bwrap_args, options);
     if transparent_tcp {
         crate::tcp_net_setup::mount_resolver(
             &mut bwrap_args,
@@ -719,15 +762,18 @@ fn apply_inner_command_argv0(argv: &mut Vec<String>) {
     );
 }
 
+fn bwrap_command_separator(argv: &[String]) -> usize {
+    argv.iter()
+        .position(|arg| arg == "--")
+        .unwrap_or_else(|| panic!("bubblewrap argv is missing command separator '--'"))
+}
+
 fn apply_inner_command_argv0_for_launcher(
     argv: &mut Vec<String>,
     supports_argv0: bool,
     argv0_fallback_command: String,
 ) {
-    let command_separator_index = argv
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or_else(|| panic!("bubblewrap argv is missing command separator '--'"));
+    let command_separator_index = bwrap_command_separator(argv);
 
     if supports_argv0 {
         argv.splice(
@@ -776,6 +822,7 @@ fn build_preflight_bwrap_argv(options: BwrapOptions<'_>) -> CodexResult<crate::b
             implicit_tmpdir_root: None,
             mount_proc: true,
             require_command_cwd: false,
+            expected_helper_mounts: None,
             // The alias check must see the same WSL masks as the main sandbox.
             ..options
         },
@@ -791,6 +838,26 @@ fn resolve_true_command() -> String {
     "true".to_string()
 }
 
+// AppArmor can clear the parent-death signal on either exec. Pin each supervisor
+// before it forks and Bubblewrap before exec so PID 1 can detect a missed Stop.
+fn track_launcher(launch: &mut crate::bwrap::BwrapArgs, options: BwrapOptions<'_>) {
+    if options.inherit_pid_namespace {
+        return;
+    }
+    let statm = File::open("/proc/self/statm")
+        .and_then(|file| crate::proxy_lifecycle::move_fd_above_stdio(file.into()))
+        .unwrap_or_else(|err| {
+            eprintln!("failed to open launcher statm: {err}");
+            std::process::exit(1);
+        });
+    let command_index = bwrap_command_separator(&launch.args) + 1;
+    launch.args.insert(
+        command_index + 1,
+        format!("--launcher-statm-fd={}", statm.as_raw_fd()),
+    );
+    launch.preserved_files.push(statm.into());
+}
+
 /// With both supervisors, the launcher runs `proxy supervisor -> mount cleanup supervisor -> bubblewrap`.
 /// Each optional supervisor waits for its child. Separate descriptor tables
 /// let mount cleanup proceed even when proxy connections exhaust theirs.
@@ -800,8 +867,10 @@ fn start_bwrap_supervisors(
     proxy_bridges: Vec<HostProxyBridge>,
     registrations: Vec<SyntheticMountTargetRegistration>,
     setup_signal_mask: ForwardedSignalMask,
+    options: BwrapOptions<'_>,
 ) -> crate::bwrap::BwrapArgs {
     if !proxy_bridges.is_empty() {
+        track_launcher(&mut bwrap_args, options);
         let child_pid = fork_supervised_child();
         if child_pid > 0 {
             drop(bwrap_args.preserved_files);
@@ -818,6 +887,7 @@ fn start_bwrap_supervisors(
     }
 
     if !registrations.is_empty() {
+        track_launcher(&mut bwrap_args, options);
         let child_pid = fork_supervised_child();
         if child_pid > 0 {
             drop(bwrap_args.preserved_files);

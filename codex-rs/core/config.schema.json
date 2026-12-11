@@ -1168,6 +1168,9 @@
             "hooks": {
               "type": "boolean"
             },
+            "host_skills_read": {
+              "type": "boolean"
+            },
             "image_detail_original": {
               "type": "boolean"
             },
@@ -1312,6 +1315,9 @@
             "output_token_replay": {
               "type": "boolean"
             },
+            "pathless_host_skills": {
+              "type": "boolean"
+            },
             "per_environment_context": {
               "type": "boolean"
             },
@@ -1343,6 +1349,9 @@
               "type": "boolean"
             },
             "prefer_mxc": {
+              "type": "boolean"
+            },
+            "prefer_search_mcp": {
               "type": "boolean"
             },
             "prevent_idle_sleep": {
@@ -2192,6 +2201,14 @@
                 "name": "Authorization",
                 "scheme": "Bearer"
               }
+            },
+            "openai_delivery": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/OpenAiDelivery"
+                }
+              ],
+              "description": "Custom header for the model provider's selected credential when the gateway uses Authorization."
             }
           },
           "required": [
@@ -2280,6 +2297,14 @@
         "device_authorization_url": {
           "description": "Optional device endpoint used when the terminal cannot open a browser for gateway sign-in.",
           "type": "string"
+        },
+        "openai_delivery": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/OpenAiDelivery"
+            }
+          ],
+          "description": "Custom header for the model provider's selected credential when the gateway uses Authorization."
         },
         "redirect_port": {
           "format": "uint16",
@@ -4232,6 +4257,30 @@
             "disabled"
           ],
           "type": "string"
+        }
+      ]
+    },
+    "OpenAiDelivery": {
+      "description": "How to forward the model provider's selected credential to the gateway.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "header"
+              ],
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -8781,6 +8830,9 @@
         "hooks": {
           "type": "boolean"
         },
+        "host_skills_read": {
+          "type": "boolean"
+        },
         "image_detail_original": {
           "type": "boolean"
         },
@@ -8925,6 +8977,9 @@
         "output_token_replay": {
           "type": "boolean"
         },
+        "pathless_host_skills": {
+          "type": "boolean"
+        },
         "per_environment_context": {
           "type": "boolean"
         },
@@ -8956,6 +9011,9 @@
           "type": "boolean"
         },
         "prefer_mxc": {
+          "type": "boolean"
+        },
+        "prefer_search_mcp": {
           "type": "boolean"
         },
         "prevent_idle_sleep": {
