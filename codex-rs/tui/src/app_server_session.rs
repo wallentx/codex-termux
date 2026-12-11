@@ -22,6 +22,7 @@ mod read_state;
 mod realtime;
 mod rollout_history;
 pub(crate) use read_state::unread_revision;
+pub(crate) use rollout_history::PreparedNavigation;
 mod side_chat_history;
 use side_chat_history::side_context_checkpoint;
 mod launch_overrides;
@@ -442,8 +443,6 @@ pub(crate) struct AppServerSession {
     managed_new_thread_defaults: Option<NewThreadModelDefaults>,
     external_agent_config_import_id: Mutex<Option<String>>,
     dynamic_tool_mcp: Option<Arc<DynamicToolMcpServer>>,
-    pub(crate) worktree_source_config_builder:
-        Option<Box<crate::legacy_core::config::ConfigBuilder>>,
 }
 
 /// An automatic save holds the gate only while writing, so a manual rename can skip a slow read.
@@ -739,7 +738,6 @@ impl AppServerSession {
             managed_new_thread_defaults: None,
             external_agent_config_import_id: Mutex::default(),
             dynamic_tool_mcp: None,
-            worktree_source_config_builder: None,
         }
     }
 
@@ -822,6 +820,7 @@ impl AppServerSession {
     pub(crate) async fn start_dynamic_tool_mcp(
         &mut self,
         config: Config,
+        source_config: crate::worktree_startup::WorktreeSourceConfig,
         workspace_enabled: bool,
         app_event_tx: AppEventSender,
         status_updates: tokio::sync::broadcast::Sender<ThreadStatusChangedNotification>,
@@ -851,11 +850,13 @@ impl AppServerSession {
                     None
                 }
                 Ok(_) => {
-                    match crate::managed_worktree_tools::ManagedWorktreeTools::new(&config).await {
-                        Ok(service) => Some(match self.worktree_source_config_builder.as_deref() {
-                            Some(builder) => service.with_source_config_builder(builder.clone()),
-                            None => service,
-                        }),
+                    match crate::managed_worktree_tools::ManagedWorktreeTools::new(
+                        &config,
+                        source_config,
+                    )
+                    .await
+                    {
+                        Ok(service) => Some(service),
                         Err(error) => {
                             tracing::warn!(%error, "managed worktree tools unavailable");
                             None
@@ -1311,8 +1312,10 @@ impl AppServerSession {
             CloudThreadStart::Project(None),
         )
         .await
+        .map(|(started, _)| started)
     }
 
+    /// Keep the server's task metadata available before the thread/started notification arrives.
     pub(crate) async fn start_thread_with_environment(
         &mut self,
         settings: crate::session_start::SessionStartConfig<'_>,
@@ -1321,7 +1324,7 @@ impl AppServerSession {
         remote_cwd_override: Option<&std::path::Path>,
         selected_profile: Option<&PermissionProfileSelection>,
         cloud_start: CloudThreadStart<'_>,
-    ) -> Result<AppServerStartedThread> {
+    ) -> Result<(AppServerStartedThread, Box<Thread>)> {
         if self.thread_params_mode.settings_owner() == ThreadSettingsOwner::Server
             && selected_profile.is_some()
         {
@@ -1451,7 +1454,7 @@ impl AppServerSession {
         let selected_permissions = selected_profile
             .map(|_| response.sandbox.permission_profile_for_cwd(&cwd))
             .transpose()?;
-        let mut started = started_thread_from_start_response(
+        let (mut started, thread) = started_thread_from_start_response(
             response,
             local_settings,
             config,
@@ -1470,7 +1473,7 @@ impl AppServerSession {
         if task_tools_available {
             self.remember_task_tool_thread(started.session.thread_id);
         }
-        Ok(started)
+        Ok((started, thread))
     }
 
     #[cfg(test)]
@@ -2703,7 +2706,7 @@ pub(crate) async fn start_thread_with_request_handle(
             })?;
     let convention = Platform::from_platform_os(request_handle.platform_os()).path_convention();
     let cwd = decode_thread_cwd(&response.cwd, convention)?;
-    let mut started = started_thread_from_start_response(
+    let (mut started, _) = started_thread_from_start_response(
         response,
         local_settings,
         &config,
@@ -3267,12 +3270,12 @@ fn thread_cwd_from_config(
 }
 
 async fn started_thread_from_start_response(
-    response: ThreadStartResponse,
+    mut response: ThreadStartResponse,
     local_settings: &LocalSettings,
     config: &Config,
     thread_params_mode: ThreadParamsMode,
     cwd: PathUri,
-) -> Result<AppServerStartedThread> {
+) -> Result<(AppServerStartedThread, Box<Thread>)> {
     let blocks_direct_input = thread_blocks_direct_input(&response.thread);
     let session = thread_session_state_from_thread_start_response(
         &response,
@@ -3283,12 +3286,13 @@ async fn started_thread_from_start_response(
     )
     .await
     .map_err(color_eyre::eyre::Report::msg)?;
-    Ok(AppServerStartedThread {
+    let started = AppServerStartedThread {
         session,
-        turns: response.thread.turns,
+        turns: std::mem::take(&mut response.thread.turns),
         blocks_direct_input,
         task_tools_available: false,
-    })
+    };
+    Ok((started, Box::new(response.thread)))
 }
 
 async fn started_thread_from_resume_response(

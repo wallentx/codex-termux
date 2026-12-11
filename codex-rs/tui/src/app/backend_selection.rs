@@ -221,6 +221,7 @@ impl App {
                     tui,
                     &settings.local_settings,
                     settings.config.cwd.as_path(),
+                    self.draft_command_center(tui, name.as_deref()),
                 ));
                 (name, None, None)
             }
@@ -367,7 +368,7 @@ impl App {
                 cloud_start,
             )
             .map_err(|error| format!("Failed to start the new conversation: {error}"));
-        let Some(started) = if responsive_cloud_switch {
+        let Some((started, thread)) = if responsive_cloud_switch {
             let events = tui.event_stream();
             wait_for_cloud_switch(
                 self,
@@ -433,6 +434,7 @@ impl App {
             destination,
             PreparedFreshSession {
                 started,
+                thread,
                 config,
                 local_settings,
                 saved_cloud_environment: saved_environment.clone(),
@@ -753,6 +755,37 @@ impl App {
         target: SessionTarget,
     ) -> futures::future::LocalBoxFuture<'a, Result<AppRunControl>> {
         Box::pin(async move {
+            if self.overview_selected_index().is_some()
+                && matches!(
+                    self.backend_registry.request_handle(target.backend_id),
+                    Some(AppServerRequestHandle::Cloud(_))
+                )
+                && let Some(thread) = self
+                    .threads
+                    .overview
+                    .threads
+                    .get(&target.thread_id)
+                    .and_then(Option::as_ref)
+                    .or_else(|| self.threads.overview.search_matches.get(&target.thread_id))
+            {
+                let title = super::agents_overview_view::display_title(thread).to_owned();
+                self.begin_cloud_open(tui, target.clone(), title)?;
+            }
+            let result = self
+                .resume_backend_session_inner(tui, backends, target)
+                .await;
+            self.finish_cloud_open(tui);
+            result
+        })
+    }
+
+    fn resume_backend_session_inner<'a>(
+        &'a mut self,
+        tui: &'a mut tui::Tui,
+        backends: &'a mut BackendSessions,
+        target: SessionTarget,
+    ) -> futures::future::LocalBoxFuture<'a, Result<AppRunControl>> {
+        Box::pin(async move {
             // Release the serial worker before navigation, retaining matches for a failed open.
             if let Ok(mut state) = self.agents_overview.view_state.lock()
                 && let Some(search) = &mut state.history
@@ -838,6 +871,9 @@ impl App {
             };
             let bootstrap = match self.wait_for_opening_task(tui, prepare).await {
                 Ok(bootstrap) => bootstrap,
+                Err(error) if error.is::<super::cloud_open::Canceled>() => {
+                    return Ok(AppRunControl::Continue);
+                }
                 Err(error) => {
                     let message = format!("Failed to prepare the conversation: {error}");
                     self.add_session_picker_error(message);

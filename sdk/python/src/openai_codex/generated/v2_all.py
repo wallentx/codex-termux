@@ -471,6 +471,25 @@ class AutoReviewRequirements(BaseModel):
     required_on_models: Annotated[list[str] | None, Field(alias="requiredOnModels")] = None
 
 
+class AutomationDeleteStatus(Enum):
+    deleted = "deleted"
+    not_found = "not_found"
+
+
+class AutomationKind(Enum):
+    cron = "cron"
+    heartbeat = "heartbeat"
+
+
+class AutomationSnapshot(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    kind: AutomationKind
+    name: str
+    rrule: str
+
+
 class BedrockProviderId(Enum):
     amazon_bedrock = "amazon-bedrock"
     amazon_bedrock_runtime = "amazon-bedrock-runtime"
@@ -500,6 +519,24 @@ class KindBlockReason(BaseModel):
 
 class BlockReason(RootModel[BlockReason1 | KindBlockReason]):
     root: BlockReason1 | KindBlockReason
+
+
+class BrowserHistory(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    browser_id: str
+    provider: str
+
+
+class BrowserTab(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    favicon_url: Annotated[str | None, Field(alias="faviconUrl")] = None
+    id: Annotated[int, Field(ge=0)]
+    title: str | None = None
+    url: str | None = None
 
 
 class BrowserUseAccessApprovalLifetime(Enum):
@@ -593,6 +630,7 @@ class CodexErrorInfoValue(str, Enum):
     api_key_spend_limit_exceeded = "apiKeySpendLimitExceeded"
     project_spend_limit_exceeded = "projectSpendLimitExceeded"
     organization_spend_limit_exceeded = "organizationSpendLimitExceeded"
+    gateway_spend_limit_exceeded = "gatewaySpendLimitExceeded"
     rate_limit_exceeded = "rateLimitExceeded"
     flex_unavailable = "flexUnavailable"
     server_overloaded = "serverOverloaded"
@@ -862,6 +900,26 @@ class CommandMigration(BaseModel):
         populate_by_name=True,
     )
     name: str
+
+
+class ComputerUseApp1(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    app_id: Annotated[str, Field(alias="appId")]
+    kind: Literal["appId"]
+
+
+class ComputerUseApp2(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    display_name: Annotated[str, Field(alias="displayName")]
+    kind: Literal["displayName"]
+
+
+class ComputerUseApp(RootModel[ComputerUseApp1 | ComputerUseApp2]):
+    root: ComputerUseApp1 | ComputerUseApp2
 
 
 class ComputerUseMacosConfig(BaseModel):
@@ -5330,6 +5388,58 @@ class Settings(BaseModel):
     reasoning_effort: ReasoningEffort | None = None
 
 
+class SiteAutomation(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    display_schedule: str | None = None
+    id: str
+    is_enabled: bool
+    next_run_times: Annotated[
+        list[str] | None, Field(description="Only the first upcoming run is displayed.")
+    ] = None
+    schedule: str
+    title: str
+
+
+class SiteMcpConnection(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+
+
+class SitePublication(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    current_live_url: str | None = None
+    current_preview_url: str | None = None
+    deployment_url: str | None = None
+    error: bool | None = None
+    has_mcp: bool | None = None
+    id: str | None = None
+    is_async_publication: bool | None = None
+    is_current: bool | None = None
+    kind: str | None = None
+    mcp_connection: SiteMcpConnection | None = None
+    project_id: str | None = None
+    slug: str | None = None
+    status: str | None = None
+    title: str | None = None
+    type: str | None = None
+    updated_at: str | None = None
+    url: str | None = None
+    version_id: str | None = None
+
+
+class SiteScheduleSuggestion(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    schedule: str | None = None
+    title: str
+
+
 class SkillErrorInfo(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7176,6 +7286,97 @@ class ThreadTurnSearchLink(BaseModel):
     url: str
 
 
+class PageThreadTurnToolCard(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    activity: ThreadTurnMetadataResourceActivity
+    page_id: Annotated[str, Field(alias="pageId")]
+    title: str | None = None
+    type: Annotated[Literal["page"], Field(title="PageThreadTurnToolCardType")]
+
+
+class DriveThreadTurnToolCard(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    mime_type: Annotated[str | None, Field(alias="mimeType")] = None
+    title: str | None = None
+    type: Annotated[Literal["drive"], Field(title="DriveThreadTurnToolCardType")]
+    urls: list[str]
+
+
+class SiteScheduleThreadTurnToolCard(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    automation: SiteAutomation
+    type: Annotated[Literal["siteSchedule"], Field(title="SiteScheduleThreadTurnToolCardType")]
+
+
+class EnvironmentReviewThreadTurnToolCard(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[
+        Literal["environmentReview"], Field(title="EnvironmentReviewThreadTurnToolCardType")
+    ]
+
+
+class CreatedTaskThreadTurnToolCard(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    client_thread_id: Annotated[str | None, Field(alias="clientThreadId")] = None
+    host_id: Annotated[str | None, Field(alias="hostId")] = None
+    kind: str
+    target: str | None = None
+    thread_id: Annotated[str | None, Field(alias="threadId")] = None
+    type: Annotated[Literal["createdTask"], Field(title="CreatedTaskThreadTurnToolCardType")]
+
+
+class AutomationViewThreadTurnToolCard(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    automation_id: Annotated[str, Field(alias="automationId")]
+    type: Annotated[Literal["automationView"], Field(title="AutomationViewThreadTurnToolCardType")]
+
+
+class AutomationDeleteThreadTurnToolCard(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    automation_id: Annotated[str, Field(alias="automationId")]
+    snapshot: AutomationSnapshot | None = None
+    status: AutomationDeleteStatus
+    type: Annotated[
+        Literal["automationDelete"], Field(title="AutomationDeleteThreadTurnToolCardType")
+    ]
+
+
+class EnvironmentSetupThreadTurnToolCard(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    access: str
+    name: str
+    network_domains: Annotated[
+        list[str] | None,
+        Field(
+            alias="networkDomains",
+            description="A missing domain list is distinct from an explicitly empty list.",
+        ),
+    ] = None
+    network_enabled: Annotated[bool, Field(alias="networkEnabled")]
+    repositories: list[str]
+    secret_names: Annotated[list[str], Field(alias="secretNames")]
+    success: bool
+    type: Annotated[
+        Literal["environmentSetup"], Field(title="EnvironmentSetupThreadTurnToolCardType")
+    ]
+
+
 class ThreadUnarchiveParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7267,6 +7468,14 @@ class ToolExposureSurface(Enum):
     code_mode = "code_mode"
     deferred = "deferred"
     direct = "direct"
+
+
+class ComputerUseToolSurface(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    app: ComputerUseApp | None = None
+    kind: Literal["computerUse"]
 
 
 class TrustedContacts(Enum):
@@ -7475,6 +7684,11 @@ class WarningNotification(BaseModel):
             description="Optional thread target when the warning applies to a specific thread.",
         ),
     ] = None
+
+
+class WebMcpCallKind(Enum):
+    list_tools = "listTools"
+    invoke_tool = "invokeTool"
 
 
 class SearchWebSearchAction(BaseModel):
@@ -11055,6 +11269,35 @@ class AccountLoginCompletedServerNotification(BaseModel):
     params: AccountLoginCompletedNotification
 
 
+class SiteReceipt(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    current_live_url: str | None = None
+    current_preview_url: str | None = None
+    deployment: SitePublication | None = None
+    deployment_url: str | None = None
+    error: bool | None = None
+    has_mcp: bool | None = None
+    id: str | None = None
+    is_async_publication: bool | None = None
+    is_current: bool | None = None
+    kind: str | None = None
+    mcp_connection: SiteMcpConnection | None = None
+    project_id: str | None = None
+    schedule_suggestion: Annotated[
+        SiteScheduleSuggestion | None,
+        Field(description="Omission keeps the previous suggestion. Null clears it."),
+    ] = None
+    slug: str | None = None
+    status: str | None = None
+    title: str | None = None
+    type: str | None = None
+    updated_at: str | None = None
+    url: str | None = None
+    version_id: str | None = None
+
+
 class SkillDependencies(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -12039,6 +12282,24 @@ class ThreadTurnProviderCredit(BaseModel):
     title: str
 
 
+class SiteThreadTurnToolCard(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    project_id: Annotated[
+        str | None,
+        Field(
+            alias="projectId",
+            description="Argument fallback only. A result project ID belongs to the receipt.",
+        ),
+    ] = None
+    receipt: Annotated[
+        SiteReceipt,
+        Field(description="Project and deployment fields in the originating tool's schema."),
+    ]
+    type: Annotated[Literal["site"], Field(title="SiteThreadTurnToolCardType")]
+
+
 class ThreadTurnsListParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -12145,6 +12406,17 @@ class TurnSteerParams(BaseModel):
     ]
     input: list[UserInput]
     thread_id: Annotated[str, Field(alias="threadId")]
+
+
+class WebMcpCall(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    has_details: Annotated[bool | None, Field(alias="hasDetails")] = None
+    kind: WebMcpCallKind
+    name: str
+    source_hostname: Annotated[str | None, Field(alias="sourceHostname")] = None
+    title: str | None = None
 
 
 class WindowsSandboxSetupCompletedNotification(BaseModel):
@@ -13402,77 +13674,6 @@ class ThreadTimelineEntry(
     ]
 
 
-class McpToolCallThreadTurnMetadataRecord(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    app_context: Annotated[McpToolCallAppContext | None, Field(alias="appContext")] = None
-    has_explicit_resource_activities: Annotated[
-        bool,
-        Field(
-            alias="hasExplicitResourceActivities",
-            description="Use only declared resources when true, even if the declaration is empty.",
-        ),
-    ]
-    plugin_id: Annotated[str | None, Field(alias="pluginId")] = None
-    providers: Annotated[
-        list[ThreadTurnProviderCredit] | None,
-        Field(
-            description="Null uses the tool's default attribution. An empty list explicitly suppresses it."
-        ),
-    ] = None
-    requires_full_item: Annotated[
-        bool | None,
-        Field(
-            alias="requiresFullItem",
-            description="Widgets and errors need the original item for display. Sources remain available.",
-        ),
-    ] = None
-    resource_uri: Annotated[
-        str | None,
-        Field(alias="resourceUri", description="When absent, use the URI from appContext."),
-    ] = None
-    resources: Annotated[
-        list[ThreadTurnMetadataExternalResource],
-        Field(
-            description="Occurrences in source order, including repeated references to the same resource."
-        ),
-    ]
-    server: str
-    tool: str
-    type: Annotated[Literal["mcpToolCall"], Field(title="McpToolCallThreadTurnMetadataRecordType")]
-
-
-class ThreadTurnMetadataRecord(
-    RootModel[
-        FileEditsThreadTurnMetadataRecord
-        | McpToolCallThreadTurnMetadataRecord
-        | AgentThreadTurnMetadataRecord
-        | CommandThreadTurnMetadataRecord
-        | ReasoningThreadTurnMetadataRecord
-        | CommentaryThreadTurnMetadataRecord
-        | SteerThreadTurnMetadataRecord
-        | SteerInlineImageThreadTurnMetadataRecord
-        | AttachmentThreadTurnMetadataRecord
-        | GeneratedImageThreadTurnMetadataRecord
-        | WebSearchThreadTurnMetadataRecord
-    ]
-):
-    root: (
-        FileEditsThreadTurnMetadataRecord
-        | McpToolCallThreadTurnMetadataRecord
-        | AgentThreadTurnMetadataRecord
-        | CommandThreadTurnMetadataRecord
-        | ReasoningThreadTurnMetadataRecord
-        | CommentaryThreadTurnMetadataRecord
-        | SteerThreadTurnMetadataRecord
-        | SteerInlineImageThreadTurnMetadataRecord
-        | AttachmentThreadTurnMetadataRecord
-        | GeneratedImageThreadTurnMetadataRecord
-        | WebSearchThreadTurnMetadataRecord
-    )
-
-
 class ThreadTurnsListTurn(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -13525,6 +13726,25 @@ class ThreadTurnsListTurn(BaseModel):
         Field(alias="startedAt", description="Unix timestamp (in seconds) when the turn started."),
     ] = None
     status: TurnStatus
+
+
+class BrowserUseToolSurface(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    backend: str | None = None
+    browser_family: Annotated[str | None, Field(alias="browserFamily")] = None
+    browser_id: Annotated[str | None, Field(alias="browserId")] = None
+    extension_instance_id: Annotated[str | None, Field(alias="extensionInstanceId")] = None
+    history: BrowserHistory | None = None
+    kind: Literal["browserUse"]
+    open_tabs: Annotated[list[BrowserTab] | None, Field(alias="openTabs")] = None
+    session_ended: Annotated[bool | None, Field(alias="sessionEnded")] = None
+    web_mcp_calls: Annotated[list[WebMcpCall] | None, Field(alias="webMcpCalls")] = None
+
+
+class ToolSurface(RootModel[BrowserUseToolSurface | ComputerUseToolSurface]):
+    root: BrowserUseToolSurface | ComputerUseToolSurface
 
 
 class Turn(BaseModel):
@@ -14323,28 +14543,6 @@ class ThreadListResponse(BaseModel):
     ] = None
 
 
-class ThreadMetadataEntry(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    first_seen_ordinal: Annotated[
-        int,
-        Field(
-            alias="firstSeenOrdinal",
-            description="Rollout ordinal of the originating item or completion event.",
-        ),
-    ]
-    record: ThreadTurnMetadataRecord
-    source_item_id: Annotated[
-        str | None,
-        Field(
-            alias="sourceItemId",
-            description="Original history item for disclosure. Null for facts captured at turn completion.",
-        ),
-    ] = None
-    turn_id: Annotated[str, Field(alias="turnId")]
-
-
 class ThreadMetadataUpdateResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -14510,18 +14708,48 @@ class ThreadStartedNotification(BaseModel):
     thread: Thread
 
 
-class ThreadTurnMetadataPage(BaseModel):
+class BrowserToolThreadTurnToolCard(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    data: list[ThreadMetadataEntry]
-    next_cursor: Annotated[
-        str | None,
+    computer_use_chrome: Annotated[bool, Field(alias="computerUseChrome")]
+    page_url: Annotated[str | None, Field(alias="pageUrl")] = None
+    surface: Annotated[
+        ToolSurface | None,
         Field(
-            alias="nextCursor",
-            description="Continue with `thread/metadata/list` in the same scope. Null marks the end.",
+            description="Display fields from codex/toolSurface, with ordered WebMCP calls for this item."
         ),
     ] = None
+    title: str | None = None
+    type: Annotated[Literal["browserTool"], Field(title="BrowserToolThreadTurnToolCardType")]
+
+
+class ThreadTurnToolCard(
+    RootModel[
+        PageThreadTurnToolCard
+        | DriveThreadTurnToolCard
+        | SiteScheduleThreadTurnToolCard
+        | SiteThreadTurnToolCard
+        | BrowserToolThreadTurnToolCard
+        | EnvironmentReviewThreadTurnToolCard
+        | CreatedTaskThreadTurnToolCard
+        | AutomationViewThreadTurnToolCard
+        | AutomationDeleteThreadTurnToolCard
+        | EnvironmentSetupThreadTurnToolCard
+    ]
+):
+    root: (
+        PageThreadTurnToolCard
+        | DriveThreadTurnToolCard
+        | SiteScheduleThreadTurnToolCard
+        | SiteThreadTurnToolCard
+        | BrowserToolThreadTurnToolCard
+        | EnvironmentReviewThreadTurnToolCard
+        | CreatedTaskThreadTurnToolCard
+        | AutomationViewThreadTurnToolCard
+        | AutomationDeleteThreadTurnToolCard
+        | EnvironmentSetupThreadTurnToolCard
+    )
 
 
 class ThreadTurnsListResponse(BaseModel):
@@ -15100,6 +15328,88 @@ class ThreadSearchPartialNotification(BaseModel):
     request_id: Annotated[RequestId, Field(alias="requestId")]
 
 
+class ToolCardThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    card: ThreadTurnToolCard
+    type: Annotated[Literal["toolCard"], Field(title="ToolCardThreadTurnMetadataRecordType")]
+
+
+class McpToolCallThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    app_context: Annotated[McpToolCallAppContext | None, Field(alias="appContext")] = None
+    card: ThreadTurnToolCard | None = None
+    has_explicit_resource_activities: Annotated[
+        bool,
+        Field(
+            alias="hasExplicitResourceActivities",
+            description="Use only declared resources when true, even if the declaration is empty.",
+        ),
+    ]
+    plugin_id: Annotated[str | None, Field(alias="pluginId")] = None
+    providers: Annotated[
+        list[ThreadTurnProviderCredit] | None,
+        Field(
+            description="Null uses the tool's default attribution. An empty list explicitly suppresses it."
+        ),
+    ] = None
+    requires_full_item: Annotated[
+        bool | None,
+        Field(
+            alias="requiresFullItem",
+            description="Widgets and errors need the original item for display. Sources remain available.",
+        ),
+    ] = None
+    resource_uri: Annotated[
+        str | None,
+        Field(alias="resourceUri", description="When absent, use the URI from appContext."),
+    ] = None
+    resources: Annotated[
+        list[ThreadTurnMetadataExternalResource],
+        Field(
+            description="Occurrences in source order, including repeated references to the same resource."
+        ),
+    ]
+    server: str
+    tool: str
+    type: Annotated[Literal["mcpToolCall"], Field(title="McpToolCallThreadTurnMetadataRecordType")]
+
+
+class ThreadTurnMetadataRecord(
+    RootModel[
+        FileEditsThreadTurnMetadataRecord
+        | ToolCardThreadTurnMetadataRecord
+        | McpToolCallThreadTurnMetadataRecord
+        | AgentThreadTurnMetadataRecord
+        | CommandThreadTurnMetadataRecord
+        | ReasoningThreadTurnMetadataRecord
+        | CommentaryThreadTurnMetadataRecord
+        | SteerThreadTurnMetadataRecord
+        | SteerInlineImageThreadTurnMetadataRecord
+        | AttachmentThreadTurnMetadataRecord
+        | GeneratedImageThreadTurnMetadataRecord
+        | WebSearchThreadTurnMetadataRecord
+    ]
+):
+    root: (
+        FileEditsThreadTurnMetadataRecord
+        | ToolCardThreadTurnMetadataRecord
+        | McpToolCallThreadTurnMetadataRecord
+        | AgentThreadTurnMetadataRecord
+        | CommandThreadTurnMetadataRecord
+        | ReasoningThreadTurnMetadataRecord
+        | CommentaryThreadTurnMetadataRecord
+        | SteerThreadTurnMetadataRecord
+        | SteerInlineImageThreadTurnMetadataRecord
+        | AttachmentThreadTurnMetadataRecord
+        | GeneratedImageThreadTurnMetadataRecord
+        | WebSearchThreadTurnMetadataRecord
+    )
+
+
 class ThreadSearchPartialServerNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -15303,3 +15613,39 @@ class ServerNotification(
             title="ServerNotification",
         ),
     ]
+
+
+class ThreadMetadataEntry(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    first_seen_ordinal: Annotated[
+        int,
+        Field(
+            alias="firstSeenOrdinal",
+            description="Rollout ordinal of the originating item or completion event.",
+        ),
+    ]
+    record: ThreadTurnMetadataRecord
+    source_item_id: Annotated[
+        str | None,
+        Field(
+            alias="sourceItemId",
+            description="Original history item for disclosure. Null for facts captured at turn completion.",
+        ),
+    ] = None
+    turn_id: Annotated[str, Field(alias="turnId")]
+
+
+class ThreadTurnMetadataPage(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    data: list[ThreadMetadataEntry]
+    next_cursor: Annotated[
+        str | None,
+        Field(
+            alias="nextCursor",
+            description="Continue with `thread/metadata/list` in the same scope. Null marks the end.",
+        ),
+    ] = None

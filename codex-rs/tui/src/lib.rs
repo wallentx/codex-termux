@@ -422,6 +422,21 @@ impl AppServerTarget {
         auth_config
     }
 
+    async fn connect_session(&self, config: &Config) -> color_eyre::Result<AppServerClient> {
+        let mut client = app_server_connection::connect(self).await?;
+        if matches!(self, Self::LocalDaemon { .. })
+            && config.features.enabled(Feature::PreferSearchMcp)
+            && let AppServerClient::Remote(daemon) = &mut client
+            && update_versions::daemon_supports_search_mcp(
+                env!("CARGO_PKG_VERSION"),
+                daemon.server_version(),
+            )
+        {
+            daemon.prefer_search_mcp();
+        }
+        Ok(client)
+    }
+
     fn thread_params_mode(&self) -> ThreadParamsMode {
         match self {
             Self::Embedded | Self::LocalDaemon { .. } => ThreadParamsMode::Embedded,
@@ -536,7 +551,7 @@ async fn start_app_server(
     let connection = if matches!(target, AppServerTarget::Embedded) {
         None
     } else {
-        Some(app_server_connection::connect(target).await)
+        Some(target.connect_session(&config).await)
     };
     if let Some(connection) = connection {
         match connection {
@@ -1235,6 +1250,7 @@ async fn run_ratatui_app(
     overrides: ConfigOverrides,
     cli_kv_overrides: Vec<(String, toml::Value)>,
     mut cloud_config_bundle: CloudConfigBundleLoader,
+    policy_base_url: Option<String>,
     feedback: codex_feedback::CodexFeedback,
     log_db: Option<log_db::LogDbLayer>,
     mut state_db: Option<StateDbHandle>,
@@ -1558,7 +1574,10 @@ async fn run_ratatui_app(
                 // policy due to login status detection edge cases.
                 if show_login_screen && !uses_remote_workspace && !workload_identity_selected {
                     cloud_config_bundle = managed_config_bundle_loader_for_storage(
-                        embedded_network_policy.bind_bootstrap_auth(initial_config.auth_config()),
+                        embedded_network_policy.bind_bootstrap_auth(AuthConfig {
+                            chatgpt_base_url: policy_base_url,
+                            ..initial_config.auth_config()
+                        }),
                         initial_config.config_layer_stack.requirements_toml(),
                         /*enable_codex_api_key_env*/ false,
                         // The server may have started requiring OAuth during onboarding.
@@ -2642,7 +2661,7 @@ async fn load_config_with_worktree_source_policy(
 ) -> std::io::Result<Config> {
     let config = ConfigBuilder::default()
         .cli_overrides(cli_kv_overrides.clone())
-        .harness_overrides(overrides.clone())
+        .harness_overrides(overrides)
         .loader_overrides(loader_overrides.clone())
         .strict_config(strict_config)
         .cloud_config_bundle(cloud_config_bundle.clone())
@@ -2654,7 +2673,7 @@ async fn load_config_with_worktree_source_policy(
         worktree
             .check_source_policy(
                 &cli_kv_overrides,
-                &overrides,
+                &config.codex_home,
                 &loader_overrides,
                 &cloud_config_bundle,
                 strict_config,
