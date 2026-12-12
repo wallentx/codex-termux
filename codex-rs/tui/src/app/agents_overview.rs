@@ -1082,7 +1082,10 @@ impl App {
                 codex_app_server_protocol::ThreadStatus::NotLoaded
             );
             let (prepared, started) = started.unzip();
-            let preserve_explicit_permissions = unloaded || started.is_some();
+            let fresh_start = started
+                .as_ref()
+                .is_some_and(|thread| thread.session.forked_from_id.is_none());
+            let preserve_explicit_permissions = fresh_start;
             let (mut resume_config, mut local_settings) = if let Some(settings) = prepared {
                 settings
             } else if unloaded {
@@ -1156,40 +1159,10 @@ impl App {
             let baseline_reviewer = resume_config.approvals_reviewer;
             let baseline_permissions =
                 RuntimePermissionProfileOverride::from_config(&resume_config);
-            let resume_model_settings = match target_thread.status {
-                codex_app_server_protocol::ThreadStatus::NotLoaded => {
-                    if let Err(error) = self.apply_runtime_policy_overrides(
-                        &mut resume_config,
-                        RuntimePolicyOverrideScope::ExplicitOnly,
-                    ) {
-                        self.add_agents_overview_error(format!("{error:#}"));
-                        return Ok(AppRunControl::Continue);
-                    }
-                    if matches!(self.runtime_approval_policy_override,
-                        Some(RuntimeApprovalPolicyOverride::Explicit(policy))
-                            if policy.to_core() != resume_config.permissions.approval_policy.value())
-                        || self
-                            .runtime_permission_profile_override
-                            .as_ref()
-                            .is_some_and(|profile| {
-                                profile.turn_override
-                                    == RuntimePermissionProfileTurnOverride::LegacySandbox
-                                    && !profile.matches_config(&resume_config)
-                            })
-                    {
-                        self.add_agents_overview_error(
-                            "Cannot resume task without preserving the selected permissions."
-                                .to_string(),
-                        );
-                        return Ok(AppRunControl::Continue);
-                    }
-                    self.resume_model_settings(&resume_config)
-                }
-                codex_app_server_protocol::ThreadStatus::Idle
-                | codex_app_server_protocol::ThreadStatus::Active { .. }
-                | codex_app_server_protocol::ThreadStatus::SystemError => {
-                    crate::app_server_session::ResumeModelSettings::PreserveExistingThread
-                }
+            let resume_model_settings = if unloaded {
+                crate::app_server_session::ResumeModelSettings::Navigate
+            } else {
+                crate::app_server_session::ResumeModelSettings::PreserveExistingThread
             };
             let presentation = if startup_draft.is_some() {
                 ThreadAttachPresentation::FreshWithDraft
@@ -1213,7 +1186,6 @@ impl App {
                     (&resume_config, &local_settings),
                     root_thread_id,
                     resume_model_settings,
-                    self.resume_permission_overrides(&resume_config),
                 ))
                 .await
                 {
@@ -1327,7 +1299,7 @@ impl App {
                     .set_workspace_roots(self.config.permissions.workspace_roots().to_vec());
             }
             self.config = destination_config;
-            if is_new_session {
+            if fresh_start {
                 self.remember_launch_permissions();
             }
             if view.is_interactive() {
