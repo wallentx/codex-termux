@@ -107,7 +107,10 @@ impl McpRuntime {
             {
                 continue;
             }
-            if current.connections.has_reusable_status_catalog(key).await
+            if current
+                .connections
+                .has_reusable_status_catalog(key, expected.mcp_oauth_credentials_store_mode)
+                .await
                 && let Some(server) = effective_mcp_server(config, auth, registration)
             {
                 connected.insert(key.clone(), server);
