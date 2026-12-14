@@ -413,6 +413,11 @@ impl App {
         let (app_event_tx, mut app_event_rx) = unbounded_channel();
         let saved_openings = super::sidebar_loading::Openings::default();
         let app_event_tx = AppEventSender::for_app(app_event_tx);
+        #[cfg(target_os = "linux")]
+        {
+            tui.suspend_context.sleep = app_event_tx.system_sleep.linux.clone();
+        }
+        let _system_sleep_monitor = crate::system_sleep::start(app_event_tx.system_sleep.clone());
         if let Some(message) = project_config_warning(&config) {
             app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
                 history_cell::StartupWarningsCell::new(vec![message]),
@@ -1725,6 +1730,7 @@ See the Codex keymap documentation for supported actions and examples."
                 // widgets before those app events have been applied.
                 let has_deferred_view_events = !app.focus_updates.is_empty();
                 let has_pending_app_events = has_deferred_view_events || !app_event_rx.is_empty();
+                app.flush_cloud_feedback(tui, has_pending_app_events);
                 // An installed stream can emit events before the install result is consumed.
                 // Apply the recovered history before accepting those events.
                 let paused_backend = ((app.reconnect.offline && !app.pending_startup_thread_start)
@@ -1789,11 +1795,20 @@ See the Codex keymap documentation for supported actions and examples."
                     .recheck_statusline_input(backends.session_at(displayed_session))
                     .await;
                 let title_refresh = app.chat_widget.terminal_title_next_refresh;
+                let verify = codex_app_server_client::CloudRequestHandle::preview_login_is_current;
+                if let Some(key) = app.archived_cloud_selection() {
+                    crate::boxed_future!(app.open_archived(tui, &mut backends, key, verify)).await;
+                }
+                app.update_cloud_rows(tui, &backends);
                 let has_queued_thread_events = app.has_queued_thread_events();
                 let can_read_terminal =
                     app.can_read_terminal_after_thread_switch(tui, &app_event_rx);
                 let thread_view = app.thread_views.current_mut();
                 let control = select! {
+                    (key, result) = app.agents_overview.cloud_rows.next() => {
+                        crate::boxed_future!(app.finish_cloud_row(tui, &mut backends, key, result)).await;
+                        AppRunControl::Continue
+                    }
                     // Leave the previous frame visible and let other app work run between batches.
                     Some(transition) = std::future::ready(app.pending_input_drain), if app.pending_input_drain.is_some() => {
                         app.finish_thread_input_drain(tui, transition);
@@ -1882,6 +1897,12 @@ See the Codex keymap documentation for supported actions and examples."
                             }
                             continue;
                         }
+                        if let AppEvent::FocusCloudTask(target) = event {
+                            let result = crate::boxed_future!(app.focus_cloud(tui, &mut backends, &target, verify)).await;
+                            app.chat_widget.resume_task_input();
+                            let Err(AppRunControl::Exit(reason)) = result else { continue };
+                            break Ok(reason);
+                        }
                         if let AppEvent::ResumeBackendSession(target) = event {
                             let thread_id = target.thread_id;
                             let result = app.resume_backend_session(tui, &mut backends, target).await;
@@ -1924,7 +1945,17 @@ See the Codex keymap documentation for supported actions and examples."
                                 let Some(slot) = backends.slot(*backend_id) else { continue };
                                 slot
                             }
-                            _ => displayed_session,
+                            _ => match app.voice_backend_for_event(&event) {
+                                Some(owner) => {
+                                    // A parked call's backend may have disconnected. Never send
+                                    // its SDP, speech, or hangup through the displayed backend.
+                                    let Some(session) = backends.slot(owner) else {
+                                        continue;
+                                    };
+                                    session
+                                }
+                                None => displayed_session,
+                            },
                         };
                         // A modal deferred behind a snapshot reset still needs its first frame
                         // and protected-input drain when replay completes.

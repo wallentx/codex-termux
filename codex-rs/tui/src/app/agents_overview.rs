@@ -26,6 +26,7 @@ use super::app_server_requests::BufferedServerRequest;
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
 use crate::app_event::AgentsOverviewThreadRefresh;
+use crate::app_event::CloudTaskFocus;
 use crate::backend_id::BackendId;
 use crate::bottom_pane::BottomPaneView;
 use crate::chatwidget::ThreadInputStateRestoreMode;
@@ -202,6 +203,26 @@ impl App {
     pub(super) fn agents_overview_has_focus(&self) -> bool {
         self.workspace_center_owns_input()
             || self.chat_widget.active_view_is(AGENTS_OVERVIEW_VIEW_ID)
+    }
+
+    pub(super) fn open_agents_overview_from_key(
+        &mut self,
+        app_server: &AppServerSession,
+        key: crate::key_hint::KeyBinding,
+    ) {
+        // Preserve existing arrow and offline Escape behavior. A Vim motion can
+        // also be a task action, including Stop, on the newly focused list.
+        if key != crate::key_hint::plain(crossterm::event::KeyCode::Left)
+            && key != crate::key_hint::plain(crossterm::event::KeyCode::Esc)
+        {
+            self.chat_widget.set_view_transition_key_guard(
+                crate::activation_key_guard::ActivationKeyGuard::for_task_action(
+                    key,
+                    std::time::Instant::now(),
+                ),
+            );
+        }
+        self.open_agents_overview(app_server);
     }
 
     pub(super) fn open_agents_overview(&mut self, app_server: &AppServerSession) {
@@ -931,6 +952,18 @@ impl App {
                 cwd: Some(thread.cwd.to_path_buf()),
                 history_mode: Some(thread.history_mode),
             };
+            // Terminal scrollback needs the full resume history policy.
+            if tui.is_owned_screen()
+                && self.agents_overview.cloud_rows.manages(owner)
+                && self.eligible_cloud_row(owner.thread(thread_id))
+            {
+                self.app_event_tx
+                    .send(AppEvent::FocusCloudTask(CloudTaskFocus {
+                        target,
+                        close_dock_id: self.docked_selection(thread_id).close_dock_id,
+                    }));
+                return Ok(AppRunControl::Continue);
+            }
             self.paint_docked_task_opening(tui, thread_id)?;
             self.app_event_tx
                 .send(AppEvent::ResumeBackendSession(target));

@@ -830,6 +830,154 @@ async fn overview_right_opens_current_or_highlighted_task() {
     assert!(!app.chat_widget.no_modal_or_popup_active());
 }
 
+fn assert_docked_vim_open_guard(app: &mut App, view: &mut AgentsOverviewView) {
+    use crossterm::event::KeyEventKind;
+
+    view.dock_id = Some(Uuid::new_v4());
+    let key = KeyCode::Char('l');
+    crate::app::conversation_workspace::dispatch_docked_key(
+        view,
+        &mut app.chat_widget,
+        key.into(),
+        /*activation*/ None,
+    );
+    let held = KeyEvent::new_with_kind(key, KeyModifiers::NONE, KeyEventKind::Repeat);
+    assert!(app.chat_widget.consume_view_transition_key_event(held));
+    let other = KeyCode::Char('a').into();
+    assert!(!app.chat_widget.consume_view_transition_key_event(other));
+}
+
+fn single_task_overview(app: &App, id: ThreadId) -> AgentsOverviewView {
+    let task = overview_thread(
+        id,
+        /*parent_thread_id*/ None,
+        "Task",
+        ThreadStatus::Idle,
+    );
+    app.agents_overview_view(vec![task], Some(id))
+}
+
+#[tokio::test]
+async fn overview_vim_l_opens_highlighted_task() {
+    for vim in [false, true] {
+        let mut app = make_test_app().await;
+        if vim {
+            app.chat_widget.toggle_vim_mode_and_notify();
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.app_event_tx = AppEventSender::new(tx);
+        let thread_id = ThreadId::new();
+        let view = single_task_overview(&app, thread_id);
+        app.chat_widget.show_bottom_pane_view(Box::new(view));
+        if vim {
+            app.chat_widget.handle_key_event(KeyCode::Char('?').into());
+            let help = render_bottom_popup(&app.chat_widget, /*width*/ 96);
+            let shortcuts = help
+                .lines()
+                .filter(|line| line.contains("Open") || line.contains("Hide"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            insta::assert_snapshot!("overview_vim_open_hint", shortcuts);
+            app.chat_widget.handle_key_event(KeyCode::Char('?').into());
+        }
+        app.chat_widget.handle_key_event(KeyCode::Char('l').into());
+        if vim {
+            assert!(
+                matches!(rx.try_recv(), Ok(AppEvent::GuardAgentsTaskKey(key)) if key == crate::key_hint::plain(KeyCode::Char('l')))
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(AppEvent::SelectAgentsOverviewThread { thread_id: selected }) if selected == thread_id)
+            );
+        } else {
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn overview_hide_preserves_vim_navigation_and_explicit_bindings() {
+    for (vim, hide, rename, pressed, expected) in [
+        (true, None, None, 'h', true),
+        (true, None, None, 'H', false),
+        (false, None, None, 'h', true),
+        (true, Some("h"), None, 'h', true),
+        (true, Some("l"), None, 'l', true),
+        (true, None, Some("shift-h"), 'h', true),
+        (true, None, Some("shift-h r"), 'H', false),
+    ] {
+        let mut app = make_test_app().await;
+        if vim {
+            app.chat_widget.toggle_vim_mode_and_notify();
+        }
+        let config = &mut app.local_settings.tui.keymap;
+        config.agents.hide = hide.map(|key| KeybindingsSpec::One(KeybindingSpec(key.into())));
+        config.agents.rename = rename.map(|key| KeybindingsSpec::One(KeybindingSpec(key.into())));
+        app.keymap = crate::keymap::RuntimeKeymap::from_config(config).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.app_event_tx = AppEventSender::new(tx);
+        let thread_id = ThreadId::new();
+        let mut view = single_task_overview(&app, thread_id);
+        view.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Char(pressed),
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Repeat,
+        ));
+        assert_eq!(
+            matches!(rx.try_recv(), Ok(AppEvent::HideAgentsOverviewThread { thread_id: hidden }) if hidden == thread_id),
+            !vim && expected
+        );
+        for _ in 0..2 {
+            view.handle_key_event(KeyCode::Char(pressed).into());
+            assert_eq!(
+                matches!(rx.try_recv(), Ok(AppEvent::HideAgentsOverviewThread { thread_id: hidden }) if hidden == thread_id),
+                expected
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn overview_vim_l_preserves_rename_and_offline_state() {
+    let mut app = make_test_app().await;
+    app.chat_widget.toggle_vim_mode_and_notify();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.app_event_tx = AppEventSender::new(tx);
+    let mut view = single_task_overview(&app, ThreadId::new());
+    view.handle_key_event(KeyCode::Char('r').into());
+    view.handle_key_event(KeyCode::Char('l').into());
+    assert_eq!(app.agents_overview.view().input.text(), "Taskl");
+    view.handle_key_event(KeyCode::Esc.into());
+    view.handle_key_event(KeyCode::Esc.into());
+    app.agents_overview.view().connection_notice = Some("Offline");
+    view.handle_key_event(KeyCode::Char('l').into());
+    assert!(rx.try_recv().is_err());
+
+    app.agents_overview.view().connection_notice = None;
+    assert_docked_vim_open_guard(&mut app, &mut view);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::SelectAgentsOverviewThread { .. })
+    ));
+}
+
+#[tokio::test]
+async fn overview_vim_l_respects_list_and_vim_remaps() {
+    for remap in [
+        "[list]\nmove_right = 'f6'",
+        "[vim_normal]\nmove_right = 'right'",
+    ] {
+        let mut app = make_test_app().await;
+        app.chat_widget.toggle_vim_mode_and_notify();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.app_event_tx = AppEventSender::new(tx);
+        let config = toml::from_str(remap).unwrap();
+        app.keymap = crate::keymap::RuntimeKeymap::from_config(&config).unwrap();
+        let mut view = single_task_overview(&app, ThreadId::new());
+        view.handle_key_event(KeyCode::Char('l').into());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 #[tokio::test]
 async fn overview_right_preserves_editors_and_offline_state() {
     let mut app = make_test_app().await;
@@ -2485,6 +2633,7 @@ async fn filtered_dashboard_actions_use_configured_shortcuts() {
 #[tokio::test]
 async fn failed_root_switch_keeps_background_requests_on_the_active_session() -> Result<()> {
     let mut app = make_test_app().await;
+    app.local_settings.tui.close_command_center_on_chat_switch = true;
     let mut app_server =
         crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
     app.bind_task_root(ThreadId::new());
@@ -2494,10 +2643,18 @@ async fn failed_root_switch_keeps_background_requests_on_the_active_session() ->
         .await
         .active_turn_id = Some("running-turn".to_string());
     let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    crate::app::test_support::enable_side_retention(&mut app)?;
+    app.open_agents_overview(&app_server);
 
-    app.select_agents_overview_thread(&mut tui, &mut app_server, ThreadId::new())
-        .await?;
+    let select = AppEvent::SelectAgentsOverviewThread {
+        thread_id: ThreadId::new(),
+    };
+    Box::pin(app.handle_event(&mut tui, &mut app_server, select)).await?;
 
+    assert!(app.agents_overview.workspace.is_open());
+    app.chat_widget.handle_key_event(KeyCode::Esc.into());
+    assert!(app.workspace_center_owns_input());
     assert!(app.threads.overview.dispatched_requests.is_empty());
     app_server.shutdown().await?;
     Ok(())
@@ -2538,11 +2695,18 @@ async fn root_switch_preserves_vim_line_yank() -> Result<()> {
     }
     assert_eq!(app.chat_widget.composer_text_with_pending(), "");
     let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    crate::app::test_support::enable_side_retention(&mut app)?;
+    app.open_agents_overview(&app_server);
 
-    Box::pin(app.select_agents_overview_thread(&mut tui, &mut app_server, target_thread_id))
-        .await?;
+    let select = AppEvent::SelectAgentsOverviewThread {
+        thread_id: target_thread_id,
+    };
+    Box::pin(app.handle_event(&mut tui, &mut app_server, select)).await?;
 
     assert_eq!(app.current_displayed_thread_id(), Some(target_thread_id));
+    assert!(app.agents_overview.workspace.is_open());
+    assert!(!app.workspace_center_owns_input());
     app.chat_widget.toggle_vim_mode_and_notify();
     app.chat_widget.insert_str("new line");
     app.chat_widget
@@ -2740,10 +2904,15 @@ async fn new_session_highlights_the_pending_task_until_the_real_row_is_ready() -
 
 #[tokio::test]
 async fn root_switch_loads_local_preferences_from_disk() -> Result<()> {
+    use crate::app::owned_transcript::tests::mouse;
+    use crate::app::test_support::side_frame;
+    use crate::app::tests::drain_app_events;
+
     // Keep the large setup and root-switch futures off the test thread's stack.
-    let mut app = Box::pin(make_test_app()).await;
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     trust_fixture_folders(&mut app);
     app.local_settings.tui.animations = false;
+    app.local_settings.tui.close_command_center_on_chat_switch = true;
     std::fs::write(
         &app.local_settings.user_config_path,
         "thread_unload_delay_secs = 0\n",
@@ -2773,9 +2942,8 @@ async fn root_switch_loads_local_preferences_from_disk() -> Result<()> {
         "[features]\ntui_workspace = true\n[tui]\nanimations = false\ntheme = \"dracula\"\nresume_cwd = \"session\"\n[history]\npersistence = \"none\"\n",
     )?;
     let config = Box::pin(app.rebuild_config_for_cwd(app.config.cwd.to_path_buf())).await?;
-    let mut tui = crate::tui::test_support::make_test_tui_with_size(Size::new(
-        /*width*/ 100, /*height*/ 24,
-    ))?;
+    let wide = Size::new(/*width*/ 100, /*height*/ 24);
+    let mut tui = crate::tui::test_support::make_test_tui_with_size(wide)?;
     tui.set_owned_screen(/*owned*/ true)?;
     let expected = crate::test_support::client_settings(&config).for_tui(&tui);
     app.config.features.enable(Feature::TuiWorkspace)?;
@@ -2785,24 +2953,45 @@ async fn root_switch_loads_local_preferences_from_disk() -> Result<()> {
         app.threads.overview.threads.insert(id, Some(row));
     }
     app.open_agents_overview(&app_server);
-
-    Box::pin(app.handle_event(
+    let dock = side_frame(&mut app, &mut tui, wide)?;
+    let row = command_center::painted_row(&dock, "Target task");
+    let click = mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        /*column*/ 6,
+        row,
+    );
+    Box::pin(app.handle_tui_event(&mut tui, &mut app_server, click)).await?;
+    Box::pin(drain_app_events(
+        &mut app,
         &mut tui,
         &mut app_server,
-        AppEvent::SelectAgentsOverviewThread {
-            thread_id: target_thread_id,
-        },
+        &mut events,
     ))
     .await?;
-    assert!(app.agents_overview.workspace.is_open());
-    assert!(!app.workspace_center_owns_input());
+    assert!(!app.agents_overview.workspace.is_open());
     assert_eq!(app.current_displayed_thread_id(), Some(target_thread_id));
     assert_eq!(app.local_settings, expected);
     assert_eq!(app.chat_widget.local_settings, expected);
+
+    // This draft fits on a single line only after the wide dock has closed.
+    let draft = "Summarize the changes so far and list the questions we still need to answer.";
+    let paste = TuiEvent::Paste(draft.into());
+    Box::pin(app.handle_tui_event(&mut tui, &mut app_server, paste)).await?;
+    let frame = side_frame(&mut app, &mut tui, wide)?;
+    assert!(app.conversation_frame.command_center.is_none());
+    let composer = frame
+        .lines()
+        .find(|line| line.contains("Summarize"))
+        .unwrap();
+    insta::assert_snapshot!(composer, @"› Summarize the changes so far and list the questions we still need to answer.");
+
     app.bind_test_backend(app_server.backend_id());
     let mut backends =
         crate::app::backend_sessions::BackendSessions::from_initial(app_server, Vec::new());
     app.release_abandoned_startup(&mut backends).await;
+    let server = backends.session_at_mut(backends.registered_slot(app.selected_backend_id()));
+    app.open_agents_overview(server);
+    assert_eq!(app.overview_selected_thread_id(), Some(target_thread_id));
     let rows = &app.threads.overview.threads;
     let titles = app
         .agents_overview
@@ -2811,7 +3000,6 @@ async fn root_switch_loads_local_preferences_from_disk() -> Result<()> {
         .map(|id| rows[id].as_ref().unwrap().preview.as_str())
         .collect::<Vec<_>>();
     insta::assert_snapshot!(format!("{titles:?}"), @r#"["Target task"]"#);
-    let server = backends.session_at_mut(backends.registered_slot(app.selected_backend_id()));
     tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
         while let Some(event) = server.next_event().await {
             if matches!(event.event, AppServerEvent::ServerNotification(n)
