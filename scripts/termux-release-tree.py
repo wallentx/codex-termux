@@ -890,9 +890,96 @@ fn lock_or_fallback(outcome: TryFileLockOutcome, path: &Path) -> io::Result<TryW
 )
 
 
+_SPLIT_ACQUIRE_BEFORE = "        let _coordination_lock = file;\n"
+_SPLIT_ACQUIRE_HANDOFF = "        self.acquire_thread_lock(thread_id, file)\n"
+# Upstream later split the thread-lock half of acquire() into acquire_thread_lock()
+# so a non-blocking repair entry point can share it.
+WRITER_LOCK_SPLIT_EDITS = (
+    *(
+        (
+            before.replace(_SPLIT_ACQUIRE_BEFORE, _SPLIT_ACQUIRE_HANDOFF),
+            after.replace(
+                """        let _coordination_lock = CoordinationLockGuard {
+            _file: file,
+            _fallback_lock: coordination_fallback,
+        };
+""",
+                """        self.acquire_thread_lock(
+            thread_id,
+            CoordinationLockGuard {
+                _file: file,
+                _fallback_lock: coordination_fallback,
+            },
+        )
+""",
+            ),
+            count,
+        )
+        for before, after, count in WRITER_LOCK_UPSTREAM_EDITS
+    ),
+    (
+        "        file.try_lock_shared()?;\n        self.acquire_thread_lock(thread_id, file)\n",
+        """        let coordination_path = self.coordination_path();
+        let coordination_fallback =
+            match try_lock_coordination_shared(&file, &coordination_path)? {
+                TryWriterLockOutcome::Acquired(fallback_lock) => fallback_lock,
+                TryWriterLockOutcome::WouldBlock => {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+            };
+        self.acquire_thread_lock(
+            thread_id,
+            CoordinationLockGuard {
+                _file: file,
+                _fallback_lock: coordination_fallback,
+            },
+        )
+""",
+        1,
+    ),
+    (
+        "        _coordination_lock: File,\n",
+        "        _coordination_lock: CoordinationLockGuard,\n",
+        1,
+    ),
+)
+
+
+def adapt_writer_lock_split(baseline, source, upstream):
+    """Port the lock fallbacks onto upstream's acquire_thread_lock split."""
+    split = "    fn acquire_thread_lock(\n"
+    if split not in upstream or split in baseline or source == baseline:
+        return source
+    if "    fn open_coordination(&self) -> io::Result<File> {\n" not in baseline:
+        return source
+    if "try_lock_exclusive_optional" not in source:
+        return source
+    expected = baseline
+    for before, after, count in (
+        *WRITER_LOCK_COMMON_EDITS,
+        *WRITER_LOCK_UPSTREAM_EDITS,
+    ):
+        if expected.count(before) != count:
+            raise ValueError("unrecognized writer-lock baseline; refusing adaptation")
+        expected = expected.replace(before, after)
+    if source != expected:
+        raise ValueError("unrecognized Termux writer-lock delta; refusing adaptation")
+    adapted = upstream
+    for before, after, count in (
+        *WRITER_LOCK_COMMON_EDITS,
+        *WRITER_LOCK_SPLIT_EDITS,
+    ):
+        if adapted.count(before) != count:
+            raise ValueError("unrecognized writer-lock code; refusing adaptation")
+        adapted = adapted.replace(before, after)
+    return adapted
+
+
 def adapt_writer_lock(baseline, source, upstream):
     """Carry lock fallbacks through upstream's bounded-wait coordination redesign."""
     redesign = "    fn open_coordination(&self) -> io::Result<File> {\n"
+    if redesign in baseline and "    fn acquire_thread_lock(\n" in upstream:
+        return adapt_writer_lock_split(baseline, source, upstream)
     if (
         redesign not in upstream
         or redesign in baseline
