@@ -890,31 +890,78 @@ fn lock_or_fallback(outcome: TryFileLockOutcome, path: &Path) -> io::Result<TryW
 )
 
 
+# Upstream split thread-lock acquisition out of `acquire` so repair scans can
+# take shared coordination without waiting.
+WRITER_LOCK_SPLIT_EDITS = (
+    (
+        WRITER_LOCK_UPSTREAM_EDITS[1][0].replace(
+            "        let _coordination_lock = file;\n",
+            "        self.acquire_thread_lock(thread_id, file)\n    }\n",
+        ),
+        WRITER_LOCK_UPSTREAM_EDITS[1][1].replace(
+            "            _fallback_lock: coordination_fallback,\n        };\n",
+            "            _fallback_lock: coordination_fallback,\n        };\n"
+            "        self.acquire_thread_lock(thread_id, _coordination_lock)\n    }\n",
+        ),
+        1,
+    ),
+    (
+        "        file.try_lock_shared()?;\n        self.acquire_thread_lock(thread_id, file)\n",
+        """        let path = self.coordination_path();
+        let fallback_lock = match try_lock_coordination_shared(&file, &path)? {
+            TryWriterLockOutcome::Acquired(fallback_lock) => fallback_lock,
+            TryWriterLockOutcome::WouldBlock => return Err(io::ErrorKind::WouldBlock.into()),
+        };
+        self.acquire_thread_lock(
+            thread_id,
+            CoordinationLockGuard {
+                _file: file,
+                _fallback_lock: fallback_lock,
+            },
+        )
+""",
+        1,
+    ),
+    (
+        "        _coordination_lock: File,\n",
+        "        _coordination_lock: CoordinationLockGuard,\n",
+        1,
+    ),
+)
+
+
 def adapt_writer_lock(baseline, source, upstream):
-    """Carry lock fallbacks through upstream's bounded-wait coordination redesign."""
+    """Carry lock fallbacks through upstream's coordination redesigns."""
     redesign = "    fn open_coordination(&self) -> io::Result<File> {\n"
-    if (
-        redesign not in upstream
-        or redesign in baseline
-        or source == baseline
-        or "try_lock_exclusive_optional" not in source
-    ):
+    split = "    fn acquire_thread_lock(\n"
+    if source == baseline or "try_lock_exclusive_optional" not in source:
+        return source
+    if redesign in baseline:
+        # Once the baseline has the redesign, only the later acquire split needs work.
+        if split not in upstream or split in baseline:
+            return source
+        baseline_edits = (*WRITER_LOCK_COMMON_EDITS, *WRITER_LOCK_UPSTREAM_EDITS)
+        upstream_edits = (
+            *WRITER_LOCK_COMMON_EDITS,
+            WRITER_LOCK_SPLIT_EDITS[0],
+            *WRITER_LOCK_UPSTREAM_EDITS[:1],
+            *WRITER_LOCK_UPSTREAM_EDITS[2:],
+            *WRITER_LOCK_SPLIT_EDITS[1:],
+        )
+    elif redesign in upstream:
+        baseline_edits = (*WRITER_LOCK_COMMON_EDITS, *WRITER_LOCK_BASELINE_EDITS)
+        upstream_edits = (*WRITER_LOCK_COMMON_EDITS, *WRITER_LOCK_UPSTREAM_EDITS)
+    else:
         return source
     expected = baseline
-    for before, after, count in (
-        *WRITER_LOCK_COMMON_EDITS,
-        *WRITER_LOCK_BASELINE_EDITS,
-    ):
+    for before, after, count in baseline_edits:
         if expected.count(before) != count:
             raise ValueError("unrecognized writer-lock baseline; refusing adaptation")
         expected = expected.replace(before, after)
     if source != expected:
         raise ValueError("unrecognized Termux writer-lock delta; refusing adaptation")
     adapted = upstream
-    for before, after, count in (
-        *WRITER_LOCK_COMMON_EDITS,
-        *WRITER_LOCK_UPSTREAM_EDITS,
-    ):
+    for before, after, count in upstream_edits:
         if adapted.count(before) != count:
             raise ValueError("unrecognized writer-lock code; refusing adaptation")
         adapted = adapted.replace(before, after)

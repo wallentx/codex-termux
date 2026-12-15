@@ -967,5 +967,52 @@ class DependencyAdditionTests(unittest.TestCase):
                     )
 
 
+class WriterLockRepairSplitRefTests(unittest.TestCase):
+    UPSTREAM = "rust-v0.179.0-alpha.2"
+    SOURCE = "262dd1769a92130df0f48f4730d237d9ede8a02e"
+    BASELINE = "rust-v0.178.0-alpha.7"
+    PATH = "codex-rs/rollout/src/writer_lock.rs"
+
+    def show(self, ref):
+        return subprocess.check_output(
+            ["git", "show", f"{ref}:{self.PATH}"], cwd=ROOT, stderr=subprocess.DEVNULL
+        ).decode()
+
+    def setUp(self):
+        try:
+            for ref in (self.UPSTREAM, self.SOURCE, self.BASELINE):
+                subprocess.check_output(
+                    ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+                    cwd=ROOT,
+                    stderr=subprocess.DEVNULL,
+                )
+        except subprocess.CalledProcessError:
+            self.skipTest("exact release refs are not available")
+
+    def test_lock_fallback_follows_acquire_thread_lock_split(self):
+        baseline, source, upstream = (
+            self.show(ref) for ref in (self.BASELINE, self.SOURCE, self.UPSTREAM)
+        )
+        adapted = module.adapt_writer_lock(baseline, source, upstream)
+        self.assertNotEqual(adapted, source)
+        for expected in (
+            "fn try_acquire_for_repair(",
+            "try_lock_coordination_shared(&file, &path)?",
+            "_coordination_lock: CoordinationLockGuard,",
+            "self.acquire_thread_lock(thread_id, _coordination_lock)",
+            "drop(self.fallback_lock.take());",
+        ):
+            self.assertIn(expected, adapted)
+        self.assertNotIn("_coordination_lock: File,", adapted)
+        # Already-checkpointed baselines keep their own code.
+        self.assertEqual(module.adapt_writer_lock(upstream, adapted, upstream), adapted)
+        for unsafe in (
+            source + "// edit\n",
+            source.replace("drop(fallback_lock);", ""),
+        ):
+            with self.assertRaises(ValueError):
+                module.adapt_writer_lock(baseline, unsafe, upstream)
+
+
 if __name__ == "__main__":
     unittest.main()
