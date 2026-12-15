@@ -890,21 +890,88 @@ fn lock_or_fallback(outcome: TryFileLockOutcome, path: &Path) -> io::Result<TryW
 )
 
 
+# Upstream later split thread-lock acquisition into `acquire_thread_lock` and added
+# a non-blocking repair entry point that shares the coordination lock.
+_WRITER_LOCK_UNSPLIT_BEFORE = "        let _coordination_lock = file;\n"
+_WRITER_LOCK_UNSPLIT_AFTER = (
+    "        let _coordination_lock = CoordinationLockGuard {\n"
+    "            _file: file,\n"
+    "            _fallback_lock: coordination_fallback,\n"
+    "        };\n"
+)
+_WRITER_LOCK_SPLIT_BEFORE = "        self.acquire_thread_lock(thread_id, file)\n"
+_WRITER_LOCK_SPLIT_AFTER = (
+    "        let coordination_lock = CoordinationLockGuard {\n"
+    "            _file: file,\n"
+    "            _fallback_lock: coordination_fallback,\n"
+    "        };\n"
+    "        self.acquire_thread_lock(thread_id, coordination_lock)\n"
+)
+WRITER_LOCK_SPLIT_EDITS = (
+    (
+        """        let file = self.open_coordination()?;
+        file.try_lock_shared()?;
+        self.acquire_thread_lock(thread_id, file)
+""",
+        """        let file = self.open_coordination()?;
+        let coordination_path = self.coordination_path();
+        let coordination_fallback = match try_lock_coordination_shared(&file, &coordination_path)? {
+            TryWriterLockOutcome::Acquired(fallback_lock) => fallback_lock,
+            TryWriterLockOutcome::WouldBlock => {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+        };
+        let coordination_lock = CoordinationLockGuard {
+            _file: file,
+            _fallback_lock: coordination_fallback,
+        };
+        self.acquire_thread_lock(thread_id, coordination_lock)
+""",
+        1,
+    ),
+    (
+        "        _coordination_lock: File,\n",
+        "        _coordination_lock: CoordinationLockGuard,\n",
+        1,
+    ),
+)
+
+
+def writer_lock_upstream_edits(upstream):
+    """Select the upstream edit table matching the lock acquisition layout."""
+    if "fn acquire_thread_lock(" not in upstream:
+        return WRITER_LOCK_UPSTREAM_EDITS
+    edits = []
+    for before, after, count in WRITER_LOCK_UPSTREAM_EDITS:
+        if _WRITER_LOCK_UNSPLIT_BEFORE in before:
+            before = before.replace(
+                _WRITER_LOCK_UNSPLIT_BEFORE, _WRITER_LOCK_SPLIT_BEFORE
+            )
+            after = after.replace(_WRITER_LOCK_UNSPLIT_AFTER, _WRITER_LOCK_SPLIT_AFTER)
+        edits.append((before, after, count))
+    return (*edits, *WRITER_LOCK_SPLIT_EDITS)
+
+
 def adapt_writer_lock(baseline, source, upstream):
-    """Carry lock fallbacks through upstream's bounded-wait coordination redesign."""
+    """Carry lock fallbacks through upstream's writer-lock redesigns."""
     redesign = "    fn open_coordination(&self) -> io::Result<File> {\n"
+    split = "    fn acquire_thread_lock(\n"
+    bounded_wait = redesign in upstream and redesign not in baseline
+    # The paired baseline may already have the bounded-wait redesign but not the split.
+    split_lock = split in upstream and split not in baseline and redesign in baseline
     if (
-        redesign not in upstream
-        or redesign in baseline
+        not (bounded_wait or split_lock)
         or source == baseline
         or "try_lock_exclusive_optional" not in source
     ):
         return source
     expected = baseline
-    for before, after, count in (
-        *WRITER_LOCK_COMMON_EDITS,
-        *WRITER_LOCK_BASELINE_EDITS,
-    ):
+    baseline_edits = (
+        WRITER_LOCK_BASELINE_EDITS
+        if bounded_wait
+        else writer_lock_upstream_edits(baseline)
+    )
+    for before, after, count in (*WRITER_LOCK_COMMON_EDITS, *baseline_edits):
         if expected.count(before) != count:
             raise ValueError("unrecognized writer-lock baseline; refusing adaptation")
         expected = expected.replace(before, after)
@@ -913,7 +980,7 @@ def adapt_writer_lock(baseline, source, upstream):
     adapted = upstream
     for before, after, count in (
         *WRITER_LOCK_COMMON_EDITS,
-        *WRITER_LOCK_UPSTREAM_EDITS,
+        *writer_lock_upstream_edits(upstream),
     ):
         if adapted.count(before) != count:
             raise ValueError("unrecognized writer-lock code; refusing adaptation")

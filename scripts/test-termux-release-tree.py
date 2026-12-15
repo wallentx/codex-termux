@@ -967,5 +967,61 @@ class DependencyAdditionTests(unittest.TestCase):
                     )
 
 
+class WriterLockSplitRefTests(unittest.TestCase):
+    UPSTREAM = "rust-v0.179.0-alpha.4"
+    SOURCE = "262dd1769a92130df0f48f4730d237d9ede8a02e"
+    BASELINE = "rust-v0.178.0-alpha.7"
+    PATH = "codex-rs/rollout/src/writer_lock.rs"
+
+    def show(self, ref):
+        return subprocess.check_output(
+            ["git", "show", f"{ref}:{self.PATH}"], cwd=ROOT, stderr=subprocess.DEVNULL
+        ).decode()
+
+    def setUp(self):
+        try:
+            for ref in (self.UPSTREAM, self.SOURCE, self.BASELINE):
+                subprocess.check_output(
+                    ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+                    cwd=ROOT,
+                    stderr=subprocess.DEVNULL,
+                )
+        except subprocess.CalledProcessError:
+            self.skipTest("exact release refs are not available")
+
+    def test_lock_fallbacks_follow_split_thread_lock_acquisition(self):
+        baseline, source, upstream = (
+            self.show(ref) for ref in (self.BASELINE, self.SOURCE, self.UPSTREAM)
+        )
+        adapted = module.adapt_writer_lock(baseline, source, upstream)
+        self.assertIn("fn acquire_thread_lock(", adapted)
+        self.assertIn(
+            "_coordination_lock: CoordinationLockGuard,\n",
+            adapted,
+        )
+        repair = adapted[adapted.index("fn try_acquire_for_repair(") :]
+        repair = repair[: repair.index("fn acquire_thread_lock(")]
+        self.assertIn("try_lock_coordination_shared(&file, &coordination_path)", repair)
+        self.assertIn("io::ErrorKind::WouldBlock", repair)
+        self.assertNotIn("file.try_lock", adapted)
+        self.assertNotIn("try_lock_shared()", adapted)
+        # The adapter must refuse edits it does not recognize.
+        with self.assertRaises(ValueError):
+            module.adapt_writer_lock(baseline, source + "// edit\n", upstream)
+        with self.assertRaises(ValueError):
+            module.adapt_writer_lock(
+                baseline,
+                source,
+                upstream.replace(
+                    "file.try_lock_shared()?;", "file.try_lock_shared()?;\n"
+                ),
+            )
+        # Once the redesign is in the paired baseline the adapter stays inactive.
+        self.assertEqual(module.adapt_writer_lock(upstream, source, upstream), source)
+        self.assertEqual(
+            module.adapt_writer_lock(baseline, baseline, upstream), baseline
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
