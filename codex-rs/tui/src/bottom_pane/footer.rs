@@ -639,7 +639,6 @@ pub(crate) fn side_conversation_context_line(label: &str) -> Line<'static> {
             " to cycle",
             " to switch",
             " to close",
-            " to stop & leave",
             " to archive",
             " for side",
         ]

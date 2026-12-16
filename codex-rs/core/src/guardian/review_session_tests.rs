@@ -48,7 +48,6 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .unwrap();
     params.parent_session = Arc::clone(&parent);
@@ -280,7 +279,6 @@ async fn test_review_params() -> GuardianReviewSessionParams {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .expect("guardian config");
 
@@ -290,7 +288,6 @@ async fn test_review_params() -> GuardianReviewSessionParams {
         parent_session: Arc::new(session),
         parent_context: GuardianReviewContext::from(Arc::new(turn)),
         spawn_config,
-        reviewer_header_model: None,
         node_repl_policy: GuardianNodeReplPolicy::from_messages(ResolvedModelMessages::bundled()),
         category: GuardianScope::Shell,
         request: GuardianApprovalRequest::ExecCommand {
@@ -428,7 +425,6 @@ async fn guardian_review_session_config_change_invalidates_cached_session() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .expect("cached guardian config");
     let cached_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -452,7 +448,6 @@ async fn guardian_review_session_config_change_invalidates_cached_session() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .expect("next guardian config");
     let next_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -608,7 +603,6 @@ async fn guardian_review_session_compact_scope_change_invalidates_cached_session
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .expect("cached guardian config");
     let cached_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -632,7 +626,6 @@ async fn guardian_review_session_compact_scope_change_invalidates_cached_session
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .expect("next guardian config");
     let next_reuse_key = GuardianReviewSessionReuseKey::from_spawn_config(
@@ -716,7 +709,6 @@ async fn guardian_review_session_config_resolves_policy_and_template(
         ResolvedModelMessages::from_model(&model),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .expect("guardian config");
 

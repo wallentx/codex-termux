@@ -89,6 +89,9 @@ pub(crate) fn skill_tools(
         analytics,
         step_state,
     };
+    if !context.step_state.tools_enabled {
+        return vec![Arc::new(read::ReadTool { context, metrics })];
+    }
     let mut tools: Vec<Arc<dyn ToolExecutor>> = vec![
         Arc::new(list::ListTool {
             context: context.clone(),
@@ -277,12 +280,13 @@ impl SkillToolContext {
             })
             .collect::<Vec<_>>();
         // Only names can address host packages. Their internal IDs are native paths.
-        if reads.is_some()
+        if let Some(reads) = reads
             && let Some(host) = &self.step_state.host_catalog
         {
             for entry in &host.entries {
                 if entry.authority.kind != SkillSourceKind::Host
-                    || !self.step_state.is_skill_visible(entry)
+                    || !entry.enabled
+                    || (!entry.prompt_visible && reads.settings.get() != Some(&entry.id))
                 {
                     continue;
                 }

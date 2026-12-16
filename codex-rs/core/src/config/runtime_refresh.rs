@@ -4,7 +4,6 @@
 
 use crate::config::Config;
 use crate::config::ManagedFeatures;
-use crate::config::ProjectLayers;
 use crate::config::constrain_mcp_servers;
 use crate::config::resolve_tool_suggest_config_from_layer_stack;
 use codex_config::McpServerAuth;
@@ -50,7 +49,6 @@ impl Config {
             RuntimeConfigRefresh::Mcp => Self::layer_stack_preserving_session(
                 &self.config_layer_stack,
                 &incoming.config_layer_stack,
-                ProjectLayers::Refreshed,
             )?
             .with_user_layer_from(&self.config_layer_stack),
         };

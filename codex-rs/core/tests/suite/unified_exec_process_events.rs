@@ -24,7 +24,6 @@ use codex_protocol::permissions::project_roots_glob_pattern;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ExecCommandStatus;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::ThreadSettingsOverrides;
@@ -66,7 +65,6 @@ use tokio_tungstenite::tungstenite::Message;
 const CALL_ID: &str = "pushed-remote-process-events";
 const POLL_CALL_ID: &str = "poll-remote-process-events";
 const DRAIN_POLL_CALL_ID: &str = "poll-during-remote-drain";
-const DENIED_OUTPUT: &str = "private command output\nread-only file system";
 const COMPLETE_OUTPUT: &str = "pushed remote output\n";
 const RECOVERED_OUTPUT: &str = "recovered missing output\n";
 const RETAINED_OUTPUT: &str = "retained output\n";
@@ -664,20 +662,12 @@ async fn serve_exec_with_pushed_events(
         PushedExecScenario::DirectDenied { output_closed } => {
             send_exec_server_json(
                 &mut websocket,
-                json!({"method": "process/output", "params": {
-                    "processId": &process_id, "seq": 1, "stream": "stderr",
-                    "chunk": BASE64_STANDARD.encode(DENIED_OUTPUT),
-                }}),
-            )
-            .await;
-            send_exec_server_json(
-                &mut websocket,
                 json!({
                     "method": "process/exited",
                     "params": {
                         "processId": &process_id,
-                        "seq": 2,
-                        "exitCode": if output_closed { 0 } else { 1 },
+                        "seq": 1,
+                        "exitCode": 1,
                         "sandboxDenied": true,
                     }
                 }),
@@ -688,7 +678,7 @@ async fn serve_exec_with_pushed_events(
                     &mut websocket,
                     json!({
                         "method": "process/closed",
-                        "params": { "processId": &process_id, "seq": 3 }
+                        "params": { "processId": &process_id, "seq": 2 }
                     }),
                 )
                 .await;
@@ -813,9 +803,9 @@ async fn serve_exec_with_pushed_events(
                     }),
                     PushedExecScenario::DirectDenied { output_closed } => json!({
                         "chunks": [],
-                        "nextSeq": if output_closed { 4 } else { 3 },
+                        "nextSeq": if output_closed { 3 } else { 2 },
                         "exited": true,
-                        "exitCode": if output_closed { 0 } else { 1 },
+                        "exitCode": 1,
                         "closed": output_closed,
                         "failure": null,
                         "sandboxDenied": true,
@@ -1063,7 +1053,6 @@ async fn exec_command_consumes_pushed_remote_process_events(
                     PushedExecScenario::CodexPath
                     | PushedExecScenario::CodexPathDefaultFeature
                     | PushedExecScenario::CodexPathDisabledFeature => "sh -c 'command -v rg'".to_string(),
-                    PushedExecScenario::DirectDenied { .. } => "sh probe.sh --token private-value".to_string(),
                     _ => "pwd".to_string(),
                 },
                 "tty": output_after_yield,
@@ -1558,10 +1547,8 @@ timeout = 900
     }
     if wait_for_end {
         assert_eq!(
-            command_end
-                .as_ref()
-                .map(|end| (end.exit_code, end.aggregated_output.as_str())),
-            Some((0, COMPLETE_OUTPUT))
+            command_end.map(|end| (end.exit_code, end.aggregated_output)),
+            Some((0, COMPLETE_OUTPUT.to_string()))
         );
         assert!(test.codex.list_background_terminals().await.is_empty());
     }
@@ -2064,17 +2051,9 @@ timeout = 900
         PushedExecScenario::RejectedLongWindowsDangerousCommand => {
             unreachable!("dangerous command returned early")
         }
-        PushedExecScenario::DirectDenied { output_closed } => {
-            let code = if output_closed { 0 } else { 1 };
-            let end = command_end.context("denied command was lost")?;
-            assert_eq!(end.command, ["/bin/zsh", "-lc", "[REDACTED_SECRET]"]);
-            assert_eq!(exec_command_begin_command.as_ref(), Some(&end.command));
-            assert_eq!(
-                (end.status, end.exit_code, end.aggregated_output.as_str()),
-                (ExecCommandStatus::Failed, code, "Command denied by sandbox")
-            );
-            assert!(output.contains(DENIED_OUTPUT));
-            assert!(output.contains(&format!("Process exited with code {code}")));
+        PushedExecScenario::DirectDenied { .. } => {
+            assert!(!saw_exec_command_begin);
+            assert!(output.contains("Process exited with code 1"));
             assert_eq!(process_read_requests, 0, "unexpected compatibility read");
         }
         PushedExecScenario::SandboxedInterceptedPatch
@@ -2088,11 +2067,7 @@ timeout = 900
             unreachable!("unsandboxed intercepted patch returned early")
         }
         PushedExecScenario::LegacyExit => {
-            assert!(saw_exec_command_begin);
-            assert_eq!(
-                command_end.map(|end| (end.status, end.exit_code)),
-                Some((ExecCommandStatus::Failed, 1))
-            );
+            assert!(!saw_exec_command_begin);
             assert!(output.contains("Process exited with code 1"));
             assert_eq!(process_read_requests, 1, "expected compatibility read");
         }

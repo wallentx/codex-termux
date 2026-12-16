@@ -48,7 +48,6 @@ impl LocalSettings {
     pub(crate) fn from_bootstrap(
         bootstrap: &ConfigTomlLoadResult,
         codex_home: AbsolutePathBuf,
-        system_motion: crate::motion::MotionMode,
     ) -> Result<Self, toml::de::Error> {
         let config = &bootstrap.config_toml;
         let mut tui = match &config.tui {
@@ -81,7 +80,7 @@ impl LocalSettings {
         };
         settings.apply_host_preferences(
             &bootstrap.config_layer_stack,
-            system_motion,
+            crate::system_motion::mode(),
             crate::screen_reader::animation_default(),
         );
         Ok(settings)
@@ -99,8 +98,7 @@ impl LocalSettings {
             )?,
             config_layer_stack: layers.clone(),
         };
-        Self::from_bootstrap(&bootstrap, codex_home.clone(), crate::system_motion::mode())
-            .map_err(std::io::Error::other)
+        Self::from_bootstrap(&bootstrap, codex_home.clone()).map_err(std::io::Error::other)
     }
 
     fn apply_host_preferences(

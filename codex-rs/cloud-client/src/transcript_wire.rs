@@ -5,7 +5,6 @@ use prost::Message;
 
 type SelectedNotification<'a> = (u32, SelectedMessages<'a>);
 
-#[derive(Clone, Copy)]
 pub(super) struct SelectedMessages<'a> {
     tag: u32,
     input: &'a [u8],
@@ -61,8 +60,7 @@ pub(super) fn merge_messages<T: Message + Default>(
 }
 
 #[derive(Clone, Message)]
-#[prost(skip_debug)]
-pub(super) struct Envelope<T: Message + Default> {
+pub(super) struct Envelope<T: Message + Default + std::fmt::Debug> {
     #[prost(int64, optional, tag = "1")]
     pub emitted_at_ms: Option<i64>,
     #[prost(message, optional, tag = "2")]

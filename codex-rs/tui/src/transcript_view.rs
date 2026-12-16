@@ -126,7 +126,6 @@ pub(crate) struct TranscriptView {
     live_key: Option<(u16, ActiveCellTranscriptKey)>,
     live_continuation: bool,
     area: Rect,
-    content: RenderContent,
     last_rendered_width: u16,
     prompt_header_target: Option<(Rect, EntryKey)>,
     suppressed_prompt_header: Option<prompt_header::SuppressedHeader>,
@@ -179,7 +178,6 @@ impl Default for TranscriptView {
             live_key: None,
             live_continuation: false,
             area: Rect::default(),
-            content: RenderContent::Transcript,
             last_rendered_width: 0,
             prompt_header_target: None,
             suppressed_prompt_header: None,
@@ -300,7 +298,6 @@ impl TranscriptView {
             .is_some_and(|row| row.layout.width != area.width);
         self.prepare_width(area.width);
         self.area = area;
-        self.content = content;
         self.normalize_selection(cells);
         if resized {
             self.reveal_copy_context(cells);
@@ -468,7 +465,7 @@ impl TranscriptView {
         {
             self.extend_selection(pointer.x, pointer.y);
         }
-        self.tail_visible = match self.content {
+        self.tail_visible = match content {
             RenderContent::Transcript => self.current_tail_is_visible(current_cells),
             // Documents have immutable chunks and no hidden reasoning or live tail.
             RenderContent::Document => !self.document_has_rows_below(cells),
@@ -888,11 +885,6 @@ impl TranscriptView {
         if self.history == TranscriptHistoryState::LoadingBeginning {
             // Keep the in-flight page, but let the user's new navigation supersede the jump.
             self.history = TranscriptHistoryState::LoadingOlder;
-        }
-        if let Some(mode) = &mut self.select_mode
-            && mode.yank == Some(select_mode::PendingYank::Beginning)
-        {
-            mode.yank = None;
         }
     }
 

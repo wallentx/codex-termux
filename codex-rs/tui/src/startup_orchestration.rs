@@ -29,7 +29,6 @@ pub(super) async fn run_main_inner(
     arg0_paths: Arg0DispatchPaths,
     loader_overrides: LoaderOverrides,
     mut explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
-    motion_ready: impl std::future::Future<Output = std::io::Result<crate::motion::MotionMode>>,
 ) -> std::io::Result<AppExitInfo> {
     cli.cloud
         .validate(
@@ -374,7 +373,6 @@ pub(super) async fn run_main_inner(
         loader_overrides.clone(),
         cli_kv_overrides.clone(),
         config_cwd,
-        motion_ready,
     )
     .await
     .map_err(|err| {

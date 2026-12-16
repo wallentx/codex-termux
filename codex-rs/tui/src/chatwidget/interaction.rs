@@ -80,8 +80,8 @@ impl ChatWidget {
         self.bottom_pane.prepare_composer_mouse(event)
     }
 
-    pub(crate) fn agents_navigation_key_available(&self, key: KeyEvent) -> bool {
-        self.bottom_pane.agents_navigation_key_available(key)
+    pub(crate) fn agents_navigation_key_available(&self) -> bool {
+        self.bottom_pane.agents_navigation_key_available()
     }
 
     pub(crate) fn cancel_vim_count(&mut self) {
@@ -134,12 +134,6 @@ impl ChatWidget {
         guard: crate::activation_key_guard::ActivationKeyGuard,
     ) {
         self.bottom_pane.view_transition_key_guard = Some(guard);
-    }
-
-    pub(crate) fn resume_task_input(&mut self) {
-        if let Some(guard) = &mut self.bottom_pane.view_transition_key_guard {
-            guard.resume_task_input(Instant::now());
-        }
     }
 
     pub(crate) fn protect_modal_from_held_activation_key(&mut self, now: Instant) {
@@ -343,14 +337,6 @@ impl ChatWidget {
                 kind: KeyEventKind::Press,
                 ..
             } if modifiers.contains(KeyModifiers::CONTROL) && c.eq_ignore_ascii_case(&'c') => {
-                if self.active_view_is(crate::bottom_pane::ARCHIVE_CONFIRMATION_VIEW_ID) {
-                    self.set_view_transition_key_guard(
-                        crate::activation_key_guard::ActivationKeyGuard::for_task_action(
-                            KeyBinding::from_event(key_event),
-                            Instant::now(),
-                        ),
-                    );
-                }
                 self.on_ctrl_c();
                 return KeyEventAction::None;
             }

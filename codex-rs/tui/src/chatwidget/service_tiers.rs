@@ -127,12 +127,7 @@ impl ChatWidget {
                 speeds.insert(Some(model.model.clone()), tiers);
             }
         }
-        let description = (!selected_model.is_empty()).then(|| {
-            let model = self.model_display_name_for(&selected_model);
-            format!("{model} · choose model and reasoning effort")
-        });
-        self.bottom_pane
-            .set_model_commands(description, commands, speeds);
+        self.bottom_pane.set_service_tier_commands(commands, speeds);
     }
 
     pub(crate) fn current_model_service_tier_commands(&self) -> Vec<ServiceTierCommand> {
@@ -204,10 +199,6 @@ impl ChatWidget {
                 },
                 |selection| (selection.model, selection.effort),
             )
-    }
-
-    pub(crate) fn selected_model(&self) -> String {
-        self.selected_model_and_effort().0
     }
 
     pub(super) fn refresh_effective_service_tier(&mut self) {

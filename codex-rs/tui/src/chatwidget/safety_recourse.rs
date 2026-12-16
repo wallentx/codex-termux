@@ -9,7 +9,6 @@ use metadata::Domain;
 use metadata::Recourse;
 
 pub(super) const VIEW_ID: &str = "safety-recourse";
-pub(super) const SWITCH_MODEL_TITLE: &str = "Turn on Daybreak for this chat?";
 
 pub(super) struct PendingRecourse {
     domain: Domain,
@@ -102,19 +101,23 @@ pub(super) fn render_failure(
             ..Default::default()
         });
     }
-    let mut title = "You can choose a rewrite to start a new chat with your earlier context:";
     let mut cell = match pending.domain {
         Domain::Bio => history_cell::new_safety_access_block_event(),
         Domain::Cyber => {
             let notice = chat.cyber_policy_notice();
-            if matches!(notice, crate::daybreak::Notice::SwitchModel(_)) {
-                title = if items.is_empty() {
-                    SWITCH_MODEL_TITLE
-                } else {
-                    "Start a new chat with a rewrite or switch models in this chat."
-                };
+            if notice == crate::daybreak::Notice::Disabled {
+                items.push(SelectionItem {
+                    name: "Enable Daybreak".into(),
+                    actions: vec![Box::new(move |tx| {
+                        tx.send(AppEvent::PersistDaybreakSelection {
+                            thread_id,
+                            enabled: true,
+                        })
+                    })],
+                    dismiss_on_select: true,
+                    ..Default::default()
+                });
             }
-            items.extend(chat.daybreak_refusal_action(&notice));
             history_cell::new_cyber_policy_error_event(notice)
         }
     };
@@ -136,7 +139,9 @@ pub(super) fn render_failure(
     if !items.is_empty() {
         chat.bottom_pane.show_selection_view(SelectionViewParams {
             view_id: Some(VIEW_ID),
-            title: Some(title.into()),
+            title: Some(
+                "You can choose a rewrite to start a new chat with your earlier context:".into(),
+            ),
             items,
             ..SelectionViewParams::picker()
         });

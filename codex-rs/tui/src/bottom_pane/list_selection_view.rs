@@ -226,8 +226,6 @@ pub(crate) struct SelectionViewParams {
     pub reserve_result_rows: bool,
     /// Whether this picker can continue handling input without the app server.
     pub allow_input_when_disconnected: bool,
-    /// Show a resize prompt instead of allowing a decision with a clipped warning or choices.
-    pub require_full_confirmation: bool,
     pub view_id: Option<&'static str>,
     pub title: Option<String>,
     pub subtitle: Option<String>,
@@ -299,7 +297,6 @@ impl Default for SelectionViewParams {
             max_visible_rows: MAX_POPUP_ROWS,
             reserve_result_rows: false,
             allow_input_when_disconnected: false,
-            require_full_confirmation: false,
             presentation: super::ViewPresentation::Inline,
             view_id: None,
             title: None,
@@ -357,7 +354,6 @@ pub(crate) struct ListSelectionView {
     max_visible_rows: usize,
     reserve_result_rows: bool,
     allow_input_when_disconnected: bool,
-    require_full_confirmation: bool,
     view_id: Option<&'static str>,
     footer_note: Option<Line<'static>>,
     footer_hint: Option<Line<'static>>,
@@ -515,7 +511,6 @@ impl ListSelectionView {
             max_visible_rows: params.max_visible_rows.max(/*other*/ 1),
             reserve_result_rows: params.reserve_result_rows,
             allow_input_when_disconnected: params.allow_input_when_disconnected,
-            require_full_confirmation: params.require_full_confirmation,
             presentation: params.presentation,
             view_id: params.view_id,
             footer_note: params.footer_note,
@@ -1341,12 +1336,6 @@ impl BottomPaneView for ListSelectionView {
         key_event: KeyEvent,
         activation_key: Option<KeyBinding>,
     ) {
-        if self.require_full_confirmation && self.rendered_item_count.get() == 0 {
-            if self.allow_cancel && self.keymap.cancel.is_pressed(key_event) {
-                self.on_ctrl_c();
-            }
-            return;
-        }
         let key = activation_key.unwrap_or_else(|| KeyBinding::from_event(key_event));
         // An active search reserves printable keys for the query. On-demand search leaves the
         // configured list bindings untouched until its shortcut is pressed.
@@ -1744,31 +1733,13 @@ impl Renderable for ListSelectionView {
         let hint_height = hint_lines.len() as u16;
         let header_height = self.header_height(inner_width);
         let tab_height = tab_bar_height(&self.tabs, inner_width);
-        let rows_height = match self.row_display {
-            SelectionRowDisplay::Wrapped => measure_rows_height_with_col_width_mode(
-                &rows,
-                &self.state,
-                self.max_visible_rows,
-                effective_rows_width,
-                column_width,
-            ),
-            SelectionRowDisplay::SingleLine => {
-                rows.len().clamp(/*min*/ 1, self.max_visible_rows) as u16
-            }
-        };
-
-        let rows_height = self.result_area_height(rows_height);
-
         let mut footer_rows = note_height + hint_height;
         // Wrapped hints yield before the title, controls, and selected result.
         let minimum_content = u16::from(self.picker_surface == PickerSurface::Panel)
+            + header_height.min(/*other*/ 1)
             + tab_height
             + u16::from(search_field_visible)
-            + if self.require_full_confirmation {
-                header_height + rows_height
-            } else {
-                header_height.min(/*other*/ 1) + 1
-            };
+            + 1;
         footer_rows = footer_rows.min(area.height.saturating_sub(minimum_content));
         let [content_area, footer_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(footer_rows)]).areas(area);
@@ -1797,6 +1768,21 @@ impl Renderable for ListSelectionView {
         };
 
         let header = self.active_header(inner_width);
+        let rows_height = match self.row_display {
+            SelectionRowDisplay::Wrapped => measure_rows_height_with_col_width_mode(
+                &rows,
+                &self.state,
+                self.max_visible_rows,
+                effective_rows_width,
+                column_width,
+            ),
+            SelectionRowDisplay::SingleLine => {
+                rows.len().clamp(/*min*/ 1, self.max_visible_rows) as u16
+            }
+        };
+
+        let rows_height = self.result_area_height(rows_height);
+
         // Stacked (fallback) side content height — only used when not side-by-side.
         let stacked_side_h = if side_w.is_none() {
             self.stacked_side_content().desired_height(inner_width)
@@ -1826,25 +1812,6 @@ impl Renderable for ListSelectionView {
                 side: stacked_side_h,
             },
         );
-
-        let list_area = if self.require_full_confirmation && list_area.height < rows_height {
-            // A confirmation has no scrolling. Reclaim the optional gap and indicators.
-            Rect {
-                y: header_area.bottom(),
-                height: content_area.bottom().saturating_sub(header_area.bottom()),
-                ..list_area
-            }
-        } else {
-            list_area
-        };
-        if self.require_full_confirmation
-            && (header_area.width == 0
-                || header_area.height < header_height
-                || list_area.height < rows_height)
-        {
-            Line::from("Resize to review").render(outer_content_area, buf);
-            return;
-        }
 
         if !search_field_visible && header_area.height < header_height {
             let [header_area, elision_area] =
@@ -2341,16 +2308,8 @@ mod tests {
 
     #[test]
     fn renders_blank_line_between_subtitle_and_items() {
-        let mut view = make_selection_view(Some("Switch between Codex approval presets"));
+        let view = make_selection_view(Some("Switch between Codex approval presets"));
         assert_snapshot!("list_selection_spacing_with_subtitle", render_lines(&view));
-
-        view.require_full_confirmation = true;
-        view.picker_surface = PickerSurface::Panel;
-        let compact = render_lines_in_area(&view, /*width*/ 80, /*height*/ 5);
-        assert!(compact.contains("Switch between Codex approval presets"));
-        assert!(compact.contains("Full Access"));
-        let clipped = render_lines_in_area(&view, /*width*/ 48, /*height*/ 3);
-        assert_snapshot!(clipped.trim(), @"Resize to review");
     }
 
     #[test]

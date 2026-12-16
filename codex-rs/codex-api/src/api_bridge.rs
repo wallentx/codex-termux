@@ -1,7 +1,5 @@
 use crate::TransportError;
 use crate::error::ApiError;
-use crate::error::STRONG_SESSION_GUIDANCE;
-use crate::error::STRONG_SESSION_REQUIRED;
 use crate::error::parse_terminal_provider_error;
 use crate::rate_limits::parse_promo_message;
 use crate::rate_limits::parse_rate_limit_for_limit;
@@ -45,7 +43,6 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
         | ApiError::RateLimit(_)
         | ApiError::InvalidRequest { .. }
         | ApiError::AccessProgramNotEnabled { .. }
-        | ApiError::StrongSessionRequired { .. }
         | ApiError::InvalidAudioInput { .. }
         | ApiError::ModelNotFound { .. }
         | ApiError::InvalidPrompt { .. }
@@ -104,9 +101,6 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
         ApiError::InvalidRequest { message } => CodexErr::InvalidRequest(message),
         ApiError::AccessProgramNotEnabled { message } => {
             CodexErrorDetails::AccessProgramNotEnabled(ProviderRejection::Stream(message)).into()
-        }
-        ApiError::StrongSessionRequired { message } => {
-            CodexErrorDetails::StrongSessionRequired(ProviderRejection::Stream(message)).into()
         }
         ApiError::InvalidAudioInput { message, kind } => {
             CodexErr::new(CodexErrorDetails::InvalidAudioInput { message, kind })
@@ -315,7 +309,7 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                     })
                     .with_subreason(subreason)
                 } else {
-                    let mut response = UnexpectedResponseError {
+                    let response = UnexpectedResponseError {
                         status,
                         user_message: api_error_user_message(status, &body_text),
                         body: body_text,
@@ -342,17 +336,6 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                             http::StatusCode::FORBIDDEN,
                             Some("invalid_workspace_selected" | "codex_workspace_access_denied"),
                         ) => CodexErrorDetails::WorkspaceAccessDenied(response).into(),
-                        (http::StatusCode::FORBIDDEN, Some(STRONG_SESSION_REQUIRED)) => {
-                            response.user_message = Some(
-                                response
-                                    .extract_error_message()
-                                    .unwrap_or_else(|| STRONG_SESSION_GUIDANCE.to_owned()),
-                            );
-                            CodexErrorDetails::StrongSessionRequired(ProviderRejection::Http(
-                                response,
-                            ))
-                            .into()
-                        }
                         (http::StatusCode::FORBIDDEN, Some("access_program_not_enabled")) => {
                             CodexErrorDetails::AccessProgramNotEnabled(ProviderRejection::Http(
                                 response,

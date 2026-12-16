@@ -50,8 +50,6 @@ impl ChatWidget {
     ) {
         self.bottom_pane.show_selection_view(SelectionViewParams {
             title: Some("Archive this session?".to_string()),
-            view_id: Some(crate::bottom_pane::ARCHIVE_CONFIRMATION_VIEW_ID),
-            require_full_confirmation: true,
             subtitle: Some(warning),
             footer_hint: Some(standard_popup_hint_line()),
             items: vec![
@@ -64,12 +62,12 @@ impl ChatWidget {
                 SelectionItem {
                     name: "Yes, archive".to_string(),
                     description: Some("Archive this session now".to_string()),
-                    on_accept_key: Some(Box::new(move |tx, key| {
+                    actions: vec![Box::new(move |tx| {
                         tx.send(match side_thread_id {
-                            Some(thread_id) => AppEvent::ArchiveSideThread { thread_id, key },
+                            Some(thread_id) => AppEvent::ArchiveSideThread(thread_id),
                             None => AppEvent::ArchiveCurrentThread,
                         });
-                    })),
+                    })],
                     dismiss_on_select: true,
                     ..Default::default()
                 },
@@ -494,10 +492,7 @@ impl ChatWidget {
             }
             SlashCommand::Dot => self
                 .app_event_tx
-                .send(AppEvent::Dot(crate::dot::Event::Open(
-                    /*target*/ None,
-                    crate::dot::OpenOrigin::Conversation,
-                ))),
+                .send(AppEvent::Dot(crate::dot::Event::Open(None))),
             SlashCommand::Agents => {
                 self.app_event_tx.send(AppEvent::OpenAgentsOverview);
             }

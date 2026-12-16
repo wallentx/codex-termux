@@ -87,7 +87,6 @@ impl AttachedApproval {
             parent.clone(),
             context.clone(),
             config.spawn_config.clone(),
-            config.reviewer_header_model.clone(),
             &parent.clone_history().await,
             &config.node_repl_policy,
             /*uses_root_evidence*/ false,

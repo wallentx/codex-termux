@@ -74,7 +74,7 @@ async fn model_catalog_prefetch_and_refresh_use_server_discovery() -> color_eyre
         let request_id = Uuid::new_v4();
         session.fetch_models(
             request_id,
-            &ModelCatalog::new(Vec::new(), Some("alternate".into())),
+            Some("alternate"),
             /*timeout*/ None,
             AppEventSender::new(tx),
         );
@@ -165,11 +165,9 @@ async fn legacy_servers_and_failed_discovery_keep_the_startup_catalog_unscoped()
 }
 
 #[tokio::test]
-async fn routing_refresh_restores_new_thread_defaults_only_for_the_bootstrap_provider() {
+async fn account_update_discards_new_thread_model_metadata() {
     use codex_app_server_client::AppServerEvent;
-    use codex_app_server_protocol::AccountUpdateReason;
     use codex_app_server_protocol::AccountUpdatedNotification;
-    use codex_app_server_protocol::AuthMode;
     use codex_app_server_protocol::ServerNotification;
 
     let (client, _commands, events) = CloudClient::channel(/*capacity*/ 1);
@@ -178,47 +176,17 @@ async fn routing_refresh_restores_new_thread_defaults_only_for_the_bootstrap_pro
         AppServerClient::Cloud(client),
         ThreadParamsMode::Remote,
     );
-    let routing = Some(AccountUpdateReason::WorkspaceRoutingReady);
-    session.catalog_provider = Some("openai".into());
-    for (reason, selected) in [
-        (routing, "alternate"),
-        (routing, "openai"),
-        (Some(AccountUpdateReason::Unknown), "openai"),
-        (None, "openai"),
-    ] {
-        let models = crate::test_support::TEST_MODEL_PRESETS.clone();
-        session.set_available_models(models.clone());
-        let default = session.default_model.clone();
-        events
-            .send(AppServerEvent::ServerNotification(Box::new(
-                ServerNotification::AccountUpdated(AccountUpdatedNotification {
-                    reason,
-                    auth_mode: Some(AuthMode::Chatgpt),
-                    plan_type: None,
-                }),
-            )))
-            .unwrap();
-        session.next_event().await.expect("account event");
-        assert_eq!(session.default_model, None);
-        assert!(session.available_models.is_empty());
-        if reason != routing {
-            continue;
-        }
-        let catalog = ModelCatalog::new(models.clone(), Some(selected.into()))
-            .for_backend(session.backend_id(), &mut Default::default());
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        session.fetch_models(
-            Uuid::new_v4(),
-            &catalog,
-            /*timeout*/ None,
-            AppEventSender::new(tx),
-        );
-        if selected == "openai" {
-            assert_eq!(session.default_model, default);
-            assert_eq!(session.available_models, models);
-            session.set_available_models(Vec::new());
-        }
-        assert_eq!(session.default_model, None);
-        assert!(session.available_models.is_empty());
-    }
+    session.set_available_models(crate::test_support::TEST_MODEL_PRESETS.clone());
+    events
+        .send(AppServerEvent::ServerNotification(Box::new(
+            ServerNotification::AccountUpdated(AccountUpdatedNotification {
+                reason: None,
+                auth_mode: None,
+                plan_type: None,
+            }),
+        )))
+        .unwrap();
+    session.next_event().await.expect("account event");
+    assert_eq!(session.default_model, None);
+    assert!(session.available_models.is_empty());
 }

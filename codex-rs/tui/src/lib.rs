@@ -243,7 +243,6 @@ mod streaming;
 mod style;
 mod subscription;
 mod system_motion;
-mod system_sleep;
 mod task_mentions;
 mod temporary_structured_request;
 mod terminal_capabilities;
@@ -1207,38 +1206,18 @@ pub async fn run_main(
     loader_overrides: LoaderOverrides,
     explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
 ) -> std::io::Result<AppExitInfo> {
-    #[cfg(not(target_os = "linux"))]
     system_motion::initialize().await;
     startup_recovery::scope(async move {
-        // The Linux portal can stall. Overlap its bounded lookup with validation and
-        // bootstrap loading, but join it before deriving any animation settings.
-        #[cfg(target_os = "linux")]
-        let mut motion = tokio::task::JoinSet::new();
-        #[cfg(target_os = "linux")]
-        motion.spawn(system_motion::initialize());
-        let motion_ready = async {
-            #[cfg(target_os = "linux")]
-            motion
-                .join_next()
-                .await
-                .transpose()
-                .map_err(std::io::Error::other)?;
-            Ok(system_motion::mode())
-        };
         // Startup retains a large future for the whole session. Keep it off callers' stacks,
         // which also need room to construct a replacement chat widget on `/new`.
-        let result = boxed_future!(startup_orchestration::run_main_inner(
+        match boxed_future!(startup_orchestration::run_main_inner(
             cli,
             arg0_paths,
             loader_overrides,
             explicit_remote_endpoint,
-            motion_ready,
         ))
-        .await;
-        // An early return must cancel and drain the lookup without waiting for the portal.
-        #[cfg(target_os = "linux")]
-        motion.shutdown().await;
-        match result {
+        .await
+        {
             Err(err) if startup_draft::StartupCancelled::matches(&err) => {
                 Ok(AppExitInfo::default())
             }
@@ -2448,7 +2427,8 @@ async fn run_ratatui_app(
         Ok(StartupHooksReviewOutcome::OpenHooksBrowser(data)) => Some(data),
     };
 
-    let cloud_connection = if cfg!(any(target_os = "macos", target_os = "linux", windows))
+    let mut initial_backends = app::backend_sessions::InitialBackendSessions::singleton(app_server);
+    if cfg!(any(target_os = "macos", target_os = "linux", windows))
         && config.features.enabled(Feature::TuiMultiBackend)
         && cloud_preview_available
         && !workload_identity_selected
@@ -2461,42 +2441,28 @@ async fn run_ratatui_app(
         // A daemon-backed resume can rebuild Config without the local transport handle.
         let mut cloud_config = config.clone();
         embedded_network_policy.bind_config(&mut cloud_config);
-        let connection = cloud_backend::connect_cli(
-            &cloud_config,
-            loader_overrides.clone(),
-            strict_config,
-            codex_cloud_config::managed_config_bundle_loader_for_auth,
-        );
-        let result = startup_draft
-            .run_until(&mut tui, Box::pin(connection))
-            .await;
-        match result {
-            Ok(connection) => Some((cloud_config, connection)),
-            Err(err) => {
-                shutdown_startup_session(Some(app_server), &mut terminal_restore_guard).await;
-                return Err(err.into());
+        let loader_overrides = loader_overrides.clone();
+        // Local startup never waits for optional discovery. The event loop owns the lookup
+        // until the existing managed-policy deadline, or drops it when this session exits.
+        initial_backends.cloud_discovery = Some(boxed_future!(async move {
+            let client = cloud_backend::connect_cli(
+                &cloud_config,
+                loader_overrides,
+                strict_config,
+                codex_cloud_config::managed_config_bundle_loader_for_auth,
+            )
+            .await
+            .ok()?;
+            // The user may have switched accounts while policy was loading.
+            if let codex_app_server_client::AppServerRequestHandle::Cloud(handle) =
+                client.request_handle()
+                && handle.preview_login_is_current().await
+            {
+                return Some(Box::new((client, cloud_config)));
             }
-        }
-    } else {
-        None
-    };
-    let mut initial_backends = app::backend_sessions::InitialBackendSessions::singleton(app_server);
-    if let Some((cloud_config, connection)) = cloud_connection {
-        match connection {
-            Ok(client) => initial_backends.register(
-                AppServerSession::new(
-                    backend_id::BackendId::new(),
-                    client,
-                    ThreadParamsMode::Cloud,
-                ),
-                AppServerTarget::Cloud,
-                cloud_config,
-                local_settings.clone(),
-            ),
-            Err(error) => tui.insert_history_lines(vec![ratatui::text::Line::from(format!(
-                "Could not add the Cloud connection. {error}"
-            ))]),
-        }
+            let _ = client.shutdown().await;
+            None
+        }));
     }
 
     // Keep the large event-loop future out of the enclosing startup futures so session

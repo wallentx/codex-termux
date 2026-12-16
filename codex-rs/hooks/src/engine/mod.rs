@@ -32,9 +32,11 @@ use crate::events::user_prompt_submit::UserPromptSubmitOutcome;
 use crate::events::user_prompt_submit::UserPromptSubmitRequest;
 use crate::mcp::HookMcpExecutor;
 use crate::output_spill::AdditionalContextLimit;
+use codex_config::ConfigLayerStack;
 use codex_config::HookFailurePolicy;
 use codex_config::HookHandlerConfig;
 use codex_plugin::ExecutorPluginHookSource;
+use codex_plugin::PluginHookSource;
 use codex_plugin::PluginId;
 use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::HookExecutionMode;
@@ -352,26 +354,27 @@ pub(crate) struct ClaudeHooksEngine {
     pub(crate) hook_entries: Arc<Vec<HookListEntry>>,
     pub(crate) warnings: Arc<[String]>,
     required_load_errors: Arc<[String]>,
-    pub(crate) managed_layer_errors: Arc<[String]>,
     pub(crate) command_runtime: CommandHookRuntime,
     pub(crate) mcp_executor: Arc<dyn HookMcpExecutor>,
 }
 
 impl ClaudeHooksEngine {
-    pub(crate) fn from_config(
-        config: &crate::HooksConfig,
+    pub(crate) fn new(
+        enabled: bool,
+        bypass_hook_trust: bool,
+        config_layer_stack: Option<&ConfigLayerStack>,
+        plugin_hook_sources: Vec<PluginHookSource>,
+        plugin_hook_load_warnings: Vec<String>,
         command_runtime: CommandHookRuntime,
         mcp_executor: Arc<dyn HookMcpExecutor>,
     ) -> Self {
-        let enabled = config.feature_enabled;
-        if !enabled && (config.managed_only || config.plugin_hook_sources.is_empty()) {
+        if !enabled && plugin_hook_sources.is_empty() {
             return Self {
                 enabled,
                 handlers: Arc::default(),
                 hook_entries: Arc::default(),
                 warnings: Arc::default(),
                 required_load_errors: Arc::default(),
-                managed_layer_errors: Arc::default(),
                 command_runtime,
                 mcp_executor,
             };
@@ -379,15 +382,11 @@ impl ClaudeHooksEngine {
 
         let _ = schema_loader::generated_hook_schemas();
         let mut discovered = discovery::discover_handlers(
-            config.config_layer_stack.as_ref(),
-            config.plugin_hook_sources.clone(),
-            config.plugin_hook_load_warnings.clone(),
-            config.bypass_hook_trust,
-            if config.managed_only {
-                discovery::DiscoveryMode::ManagedOnly
-            } else {
-                discovery::DiscoveryMode::Runtime
-            },
+            config_layer_stack,
+            plugin_hook_sources,
+            plugin_hook_load_warnings,
+            bypass_hook_trust,
+            discovery::DiscoveryMode::Runtime,
         );
         if !enabled {
             discovered.handlers.retain(|handler| handler.builtin);
@@ -395,7 +394,6 @@ impl ClaudeHooksEngine {
             // Disabled ordinary hooks must not emit warnings or reject session startup.
             discovered.warnings.clear();
             discovered.required_load_errors.clear();
-            discovered.managed_layer_errors.clear();
         }
         Self {
             enabled,
@@ -403,7 +401,6 @@ impl ClaudeHooksEngine {
             hook_entries: Arc::new(discovered.hook_entries),
             warnings: discovered.warnings.into(),
             required_load_errors: discovered.required_load_errors.into(),
-            managed_layer_errors: discovered.managed_layer_errors.into(),
             command_runtime,
             mcp_executor,
         }

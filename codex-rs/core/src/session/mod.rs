@@ -146,7 +146,6 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::SandboxEnforcement;
 use codex_protocol::openai_models::CatalogModel;
 use codex_protocol::openai_models::ModelInfo;
-use codex_protocol::openai_models::ModelMessages;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSandboxPolicyContext;
@@ -909,7 +908,7 @@ impl Session {
         let environment_selections =
             TurnEnvironmentSelection::select_all(environment_requests, &selected_capability_roots);
         // Enforce snapshot-only instructions for both managed and inline isolated sessions.
-        let instructions = if isolation != codex_extension_api::SessionIsolation::Inherit {
+        let instructions = if isolation == codex_extension_api::SessionIsolation::Isolated {
             SessionInstructions {
                 user: instructions.user,
                 thread: instructions.thread,
@@ -919,7 +918,7 @@ impl Session {
         } else {
             instructions
         };
-        let exec_policy = if isolation != codex_extension_api::SessionIsolation::Inherit {
+        let exec_policy = if isolation == codex_extension_api::SessionIsolation::Isolated {
             let source_requirements = config
                 .config_layer_stack
                 .requirements()
@@ -1054,9 +1053,7 @@ impl Session {
             resolve_multi_agent_version(&conversation_history, inherited_multi_agent_version);
         // The feature selects the shared runtime. A fresh root's first turn selects
         // its tool version, which may differ from the startup model's preference.
-        let multi_agent_version = if isolation == codex_extension_api::SessionIsolation::Explicit {
-            Some(MultiAgentVersion::Disabled)
-        } else if inherited.is_none()
+        let multi_agent_version = if inherited.is_none()
             && !session_source.is_non_root_agent()
             && config.features.enabled(Feature::MultiAgentV2)
         {
@@ -2750,16 +2747,11 @@ impl Session {
     }
 
     pub(crate) async fn refresh_hooks(&self, mut config: Arc<Config>) {
-        // Explicit sessions keep the managed hooks admitted at startup until shutdown.
-        if self.isolation == codex_extension_api::SessionIsolation::Explicit {
-            return;
-        }
         loop {
             let disabled_plugin_ids = self.state.lock().await.active_disabled_plugin_ids.clone();
             let environments = self.services.turn_environments.snapshot().await;
             let hooks_config = build_hooks_config(
                 config.as_ref(),
-                self.isolation,
                 self.services.plugins_manager.as_ref(),
                 environments.single_local_environment(),
                 &disabled_plugin_ids,
@@ -3653,8 +3645,8 @@ impl Session {
         // throughout the request. A proposed command only needs the prompt's pause.
         let proposing_command = command_approval.is_some();
         let _execution_pause = (!proposing_command).then(pause_timeouts);
-        // Retries, managed approvals, subcommands and stdin writes use a
-        // separate callback ID while retaining the command's call ID.
+        //  command-level approvals use `call_id`.
+        // `approval_id` identifies subcommand callbacks and stdin writes.
         let effective_approval_id = approval_id.clone().unwrap_or_else(|| call_id.clone());
         let parsed_cmd = parse_command(&command);
         let proposed_network_policy_amendments = network_approval_context.as_ref().map(|context| {
@@ -4900,20 +4892,6 @@ impl Session {
                 settings = Arc::new(inherited_settings);
             }
         }
-        if self.isolation == codex_extension_api::SessionIsolation::Explicit {
-            // Drop catalog prompts on the captured step without changing shared model or approval policy.
-            let step = Arc::make_mut(&mut settings);
-            let model = Arc::make_mut(&mut step.model_info);
-            model.model_messages = Some(ModelMessages {
-                instructions_template: turn_context
-                    .config
-                    .base_instructions
-                    .as_deref()
-                    .map(Into::into),
-                persistent_instructions: Some("".into()),
-                ..Default::default()
-            });
-        }
         let dynamic_tools = self.dynamic_tools().await;
         let token_budget = token_budget::resolve_token_budget(
             turn_context.configured_token_budget.as_ref(),
@@ -5076,9 +5054,7 @@ impl Session {
                     required_plugins,
                 )),
                 async {
-                    if self.isolation != codex_extension_api::SessionIsolation::Explicit
-                        && tool_suggest_enabled(&turn_context)
-                    {
+                    if tool_suggest_enabled(&turn_context) {
                         Some(PreparedToolRecommendations::load(self, &turn_context).await)
                     } else {
                         None
@@ -5777,9 +5753,7 @@ impl Session {
         }
         let step_candidates = step_context.extension_data.get::<ToolSuggestCandidates>();
         // Prompt-only recommendations have no install handler to capture candidates for the step.
-        let prompt_only_candidates = if self.isolation
-            != codex_extension_api::SessionIsolation::Explicit
-            && !tool_suggest_enabled(turn_context)
+        let prompt_only_candidates = if !tool_suggest_enabled(turn_context)
             && turn_context
                 .config
                 .features
@@ -6948,34 +6922,9 @@ pub(crate) fn emit_subagent_session_started(
     analytics_events_client.track_subagent_thread_started(input);
 }
 
-fn validate_hooks_for_fixed_tools(
-    hooks: &Hooks,
-    policy: &codex_extension_api::ToolPolicy,
-    tools: &[DynamicToolSpec],
-) -> anyhow::Result<()> {
-    let mut names = Vec::new();
-    for tool in tools {
-        let DynamicToolSpec::Function(tool) = tool else {
-            anyhow::bail!("a fixed dynamic tool catalog requires standalone functions");
-        };
-        let name = ToolName::plain(&tool.name);
-        if policy.allows(&name) {
-            names.push(crate::tools::registry::function_hook_tool_name(&name));
-        }
-    }
-    let inputs = names
-        .iter()
-        .flat_map(|name| {
-            std::iter::once(name.name()).chain(name.matcher_aliases().iter().map(String::as_str))
-        })
-        .collect::<Vec<_>>();
-    hooks.validate_explicit_session(Some(&inputs))
-}
-
 /// Builds hook configuration for one config snapshot, including any enabled plugin hooks.
 async fn build_hooks_config(
     config: &Config,
-    isolation: codex_extension_api::SessionIsolation,
     plugins_manager: &PluginsManager,
     environment: Option<&TurnEnvironment>,
     disabled_plugin_ids: &[String],
@@ -6990,26 +6939,23 @@ async fn build_hooks_config(
             (Some(program), argv)
         })
         .unwrap_or_default();
-    let mut hooks = HooksConfig {
-        managed_only: isolation == codex_extension_api::SessionIsolation::Explicit,
+    let plugins_input = config.plugins_config_input();
+    let plugin_outcome = plugins_manager
+        .plugins_for_config(&plugins_input)
+        .await
+        .without_plugins(disabled_plugin_ids);
+    let plugin_hook_sources = plugin_outcome.effective_plugin_hook_sources();
+    let plugin_hook_load_warnings = plugin_outcome.effective_plugin_hook_warnings();
+    HooksConfig {
+        legacy_notify_argv: config.notify.clone(),
         feature_enabled: config.features.enabled(Feature::CodexHooks),
         bypass_hook_trust: config.bypass_hook_trust,
         config_layer_stack: Some(config.config_layer_stack.clone()),
+        plugin_hook_sources,
+        plugin_hook_load_warnings,
         shell_program: hook_shell_program,
         shell_args: hook_shell_argv,
-        ..Default::default()
-    };
-    if !hooks.managed_only {
-        let plugins_input = config.plugins_config_input();
-        let plugin_outcome = plugins_manager
-            .plugins_for_config(&plugins_input)
-            .await
-            .without_plugins(disabled_plugin_ids);
-        hooks.legacy_notify_argv = config.notify.clone();
-        hooks.plugin_hook_sources = plugin_outcome.effective_plugin_hook_sources();
-        hooks.plugin_hook_load_warnings = plugin_outcome.effective_plugin_hook_warnings();
     }
-    hooks
 }
 
 #[cfg(test)]

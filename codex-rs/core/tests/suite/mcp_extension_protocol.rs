@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use codex_api::AuthError;
 use codex_config::McpServerConfig;
-use codex_config::types::OAuthCredentialsStoreMode;
 use codex_core::GuardianMcpHandoffRecipient;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
@@ -1752,7 +1751,7 @@ async fn mcp_request_auth_session_follows_owner_key() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Status reuses only the catalogs unaffected by a change of account or OAuth store.
+/// The status list can reuse a public catalog, while an account switch requires fresh auth discovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_status_list_rediscovers_tools_for_the_current_request_auth_owner() -> anyhow::Result<()>
 {
@@ -1761,7 +1760,7 @@ async fn mcp_status_list_rediscovers_tools_for_the_current_request_auth_owner() 
     let endpoint = responses::start_mock_server().await;
     mount_session_mcp(&endpoint).await;
     let url = format!("{}/mcp", endpoint.uri());
-    let config: McpServerConfig = serde_json::from_value(json!({"url": url}))?;
+    let config = serde_json::from_value(json!({"url": url}))?;
     let public_config = serde_json::from_value(json!({
         "url": url,
         "http_headers": {"Authorization": "Bearer public-fixture"}
@@ -1769,7 +1768,6 @@ async fn mcp_status_list_rediscovers_tools_for_the_current_request_auth_owner() 
     let provider = Arc::new(RequestAuth(Mutex::new(Some(("alice", "alice")))));
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.mcp_server_contributor(Arc::new(ExtensionServers(vec![
-        McpServerContribution::set("oauth".into(), Box::new(config.clone())),
         McpServerContribution::Set {
             name: "owned".into(),
             config: Box::new(config),
@@ -1782,7 +1780,6 @@ async fn mcp_status_list_rediscovers_tools_for_the_current_request_auth_owner() 
     let fixture = test_codex()
         .with_extensions(Arc::new(extensions.build()))
         .with_config(|config| {
-            config.mcp_oauth_credentials_store_mode = OAuthCredentialsStoreMode::Disabled;
             config
                 .features
                 .disable(Feature::Apps)
@@ -1795,14 +1792,9 @@ async fn mcp_status_list_rediscovers_tools_for_the_current_request_auth_owner() 
         .build_with_auto_env(&model)
         .await?;
 
-    let oauth = McpServerKey::unscoped("oauth");
     let owned = McpServerKey::unscoped("owned");
     let public = McpServerKey::unscoped("public");
-    for (server, description) in [
-        (&oauth, "Visible to public"),
-        (&owned, "Visible to alice"),
-        (&public, "Visible to public"),
-    ] {
+    for (server, description) in [(&owned, "Visible to alice"), (&public, "Visible to public")] {
         let (_, snapshot) = fixture
             .codex
             .mcp_server_status_snapshot(
@@ -1829,20 +1821,12 @@ async fn mcp_status_list_rediscovers_tools_for_the_current_request_auth_owner() 
     let manager = fixture.codex.mcp_manager();
     let auth_manager = manager.auth_manager();
     let auth = auth_manager.auth().await;
-    let page = HashSet::from([oauth.clone(), owned.clone(), public.clone()]);
+    let page = HashSet::from([owned.clone(), public.clone()]);
     let mut snapshot = fixture
         .codex
         .matching_mcp_status_snapshot(&status_config, auth.as_ref(), &page, &context)
         .await;
-    assert_eq!(snapshot.server_keys, HashSet::from([oauth, public.clone()]));
-
-    let mut switched = status_config.clone();
-    switched.mcp_oauth_credentials_store_mode = OAuthCredentialsStoreMode::File;
-    let after_switch = fixture
-        .codex
-        .matching_mcp_status_snapshot(&switched, auth.as_ref(), &page, &context)
-        .await;
-    assert_eq!(after_switch.server_keys, HashSet::from([public.clone()]));
+    assert_eq!(snapshot.server_keys, HashSet::from([public.clone()]));
 
     let mut remaining = codex_mcp::effective_mcp_servers(&status_config, auth.as_ref());
     remaining.retain(|key, _| page.contains(key) && !snapshot.server_keys.contains(key));

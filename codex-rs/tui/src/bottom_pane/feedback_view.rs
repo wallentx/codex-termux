@@ -12,7 +12,6 @@ use ratatui::widgets::Wrap;
 
 use crate::app_event::AppEvent;
 use crate::app_event::FeedbackCategory;
-use crate::app_event::FeedbackConsent;
 use crate::app_event_sender::AppEventSender;
 use crate::history_cell;
 
@@ -53,7 +52,6 @@ pub(crate) fn feedback_success_cell(
     category: FeedbackCategory,
     include_logs: bool,
     thread_id: &str,
-    cloud_feedback_id: Option<&str>,
     feedback_audience: FeedbackAudience,
 ) -> history_cell::WebHyperlinkHistoryCell {
     let prefix = if include_logs {
@@ -71,7 +69,6 @@ pub(crate) fn feedback_success_cell(
     })];
     match issue_url {
         Some(url) if feedback_audience == FeedbackAudience::OpenAiEmployee => {
-            let feedback_id = cloud_feedback_id.unwrap_or(thread_id);
             lines.extend([
                 "".into(),
                 Line::from(vec![
@@ -81,11 +78,11 @@ pub(crate) fn feedback_success_cell(
                 "".into(),
                 Line::from(vec![
                     "  Sentry Feedback ID: ".into(),
-                    feedback_id.to_string().bold(),
+                    thread_id.to_string().bold(),
                 ]),
                 Line::from(vec![
                     "  Sentry URL: ".into(),
-                    format!("https://go/codex-feedback/{feedback_id}")
+                    format!("https://go/codex-feedback/{thread_id}")
                         .fg(crate::style::accent_color())
                         .underlined(),
                 ]),
@@ -112,15 +109,6 @@ pub(crate) fn feedback_success_cell(
                 Line::from(vec!["  Thread ID: ".into(), thread_id.to_string().bold()]),
             ]);
         }
-    }
-    if let Some(id) = cloud_feedback_id
-        && (feedback_audience == FeedbackAudience::External
-            || category == FeedbackCategory::GoodResult)
-    {
-        lines.push(Line::from(vec![
-            "  Feedback ID: ".into(),
-            id.to_string().bold(),
-        ]));
     }
     history_cell::WebHyperlinkHistoryCell::new(lines)
 }
@@ -231,7 +219,7 @@ pub(crate) fn feedback_consent_params(
             let _ = sender;
             tx.send(AppEvent::OpenFeedbackNote {
                 category,
-                consent: FeedbackConsent::SessionLogs,
+                include_logs: true,
             });
         }
     });
@@ -242,7 +230,7 @@ pub(crate) fn feedback_consent_params(
             let _ = sender;
             tx.send(AppEvent::OpenFeedbackNote {
                 category,
-                consent: FeedbackConsent::NoteOnly,
+                include_logs: false,
             });
         }
     });
@@ -523,7 +511,6 @@ mod tests {
                 FeedbackCategory::Bug,
                 /*include_logs*/ true,
                 "thread-1",
-                /*cloud_feedback_id*/ None,
                 FeedbackAudience::External,
             ),
             /*width*/ 120,
@@ -536,22 +523,16 @@ mod tests {
 
     #[test]
     fn feedback_success_cell_matches_employee_bug_copy() {
-        let render = |cloud_feedback_id| {
-            render_cell(
-                &feedback_success_cell(
-                    FeedbackCategory::Bug,
-                    /*include_logs*/ true,
-                    "thread-2",
-                    cloud_feedback_id,
-                    FeedbackAudience::OpenAiEmployee,
-                ),
-                /*width*/ 120,
-            )
-        };
-        let rendered = render(/*cloud_feedback_id*/ None);
+        let rendered = render_cell(
+            &feedback_success_cell(
+                FeedbackCategory::Bug,
+                /*include_logs*/ true,
+                "thread-2",
+                FeedbackAudience::OpenAiEmployee,
+            ),
+            /*width*/ 120,
+        );
         insta::assert_snapshot!("feedback_success_employee", rendered);
-        let rendered = render(Some("1234567890abcdef1234567890abcdef"));
-        insta::assert_snapshot!("feedback_success_employee_cloud", rendered);
     }
 
     #[test]
@@ -561,7 +542,6 @@ mod tests {
                 FeedbackCategory::GoodResult,
                 /*include_logs*/ false,
                 "thread-3",
-                /*cloud_feedback_id*/ None,
                 FeedbackAudience::External,
             ),
             /*width*/ 120,
@@ -584,7 +564,6 @@ mod tests {
                     category,
                     /*include_logs*/ false,
                     "thread-4",
-                    /*cloud_feedback_id*/ None,
                     FeedbackAudience::External,
                 ),
                 /*width*/ 120,

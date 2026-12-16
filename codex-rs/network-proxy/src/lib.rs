@@ -32,7 +32,7 @@ mod secret_substitution;
 mod socket_path;
 mod socks5;
 mod state;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 mod system_dns;
 mod tcp_upstream;
 mod upstream;

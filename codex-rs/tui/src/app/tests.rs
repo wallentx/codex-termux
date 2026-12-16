@@ -36,8 +36,6 @@ mod background_task_defaults_tests;
 mod browsing_pagination_tests;
 #[path = "tests/buffered_replay.rs"]
 mod buffered_replay;
-#[path = "tests/cloud_feedback_tests.rs"]
-mod cloud_feedback;
 #[path = "tests/command_auth_daybreak_tests.rs"]
 mod command_auth_daybreak;
 #[path = "tests/connector_policy.rs"]
@@ -3919,16 +3917,18 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
     let archive = KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL);
     boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(archive))).await?;
     let frame = side_frame(&mut app, &mut tui, size)?;
-    assert!(frame.contains("No, don't archive"), "{frame}");
-    assert!(
-        frame.contains("This will remove it from Side chats."),
-        "{frame}"
-    );
-    for key in [KeyCode::F(5), KeyCode::Char('g')] {
-        boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key.into())))
-            .await?;
-    }
-    assert!(!app.chat_widget.has_active_modal());
+    let prompt = frame
+        .lines()
+        .filter_map(|line| line.split_once('│'))
+        .map(|(_, pane)| pane.trim())
+        .find(|line| line.contains("remove it"))
+        .unwrap_or_else(|| panic!("expected the archive confirmation in {frame}"));
+    insta::assert_snapshot!(prompt, @"This will remove it from Side chats. Archive “New name”?");
+    let enter = TuiEvent::Key(KeyCode::Enter.into());
+    boxed_future!(app.handle_tui_event(&mut tui, &mut server, enter.clone())).await?;
+    let mut release = KeyEvent::from(KeyCode::Enter);
+    release.kind = KeyEventKind::Release;
+    boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(release))).await?;
     assert_eq!(app.current_displayed_thread_id(), Some(child));
     let rollout = server
         .thread_read(child, /*include_turns*/ false)
@@ -3941,9 +3941,7 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
         .join("archived_sessions")
         .join(rollout.file_name().unwrap());
     std::fs::create_dir_all(&destination)?;
-    let enter = TuiEvent::Key(KeyCode::Enter.into());
     for blocked in [true, false] {
-        side_frame(&mut app, &mut tui, size)?;
         app.chat_widget.insert_str("/archive");
         boxed_future!(app.handle_tui_event(&mut tui, &mut server, enter.clone())).await?;
         drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
@@ -5779,16 +5777,6 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
 
 #[tokio::test]
 async fn side_close_key_cannot_accept_a_replacing_approval() -> Result<()> {
-    for action in [
-        sidebar_close::Action::CloseTab,
-        sidebar_close::Action::Archive,
-    ] {
-        boxed_future!(check_replacing_approval(action)).await?;
-    }
-    Ok(())
-}
-
-async fn check_replacing_approval(action: sidebar_close::Action) -> Result<()> {
     let mut app = make_test_app().await;
     enable_side_retention(&mut app)?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -5805,19 +5793,18 @@ async fn check_replacing_approval(action: sidebar_close::Action) -> Result<()> {
         sidebar::SidebarContent::Chat(side_thread_id),
         sidebar::PaneFocus::Sidebar,
     );
-    match action {
-        sidebar_close::Action::CloseTab => {
-            sidebar_close::request(&mut app, &mut tui, &mut app_server, side_thread_id).await?;
-            assert!(app.sidebar().unwrap().close.is_some());
-        }
-        sidebar_close::Action::Archive => {
-            sidebar_close::confirm_archive(&mut app, side_thread_id).await;
-            assert!(app.chat_widget.has_active_modal());
-        }
-    }
+    sidebar_close::request(
+        &mut app,
+        &mut tui,
+        &mut app_server,
+        side_thread_id,
+        sidebar_close::Action::CloseTab,
+    )
+    .await?;
     let even = Size::new(/*width*/ 180, /*height*/ 24);
     let enter = KeyEvent::from(KeyCode::Enter);
     side_frame(&mut app, &mut tui, even)?;
+    assert!(app.sidebar().unwrap().close.is_some());
     let request = exec_approval_request(side_thread_id, "turn", "call", /*approval_id*/ None);
     let Some(ThreadInteractiveRequest::Approval(approval)) = app
         .interactive_request_for_thread_request(side_thread_id, &request)
@@ -5837,10 +5824,6 @@ async fn check_replacing_approval(action: sidebar_close::Action) -> Result<()> {
     let repeat = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
     boxed_future!(app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(repeat))).await?;
     assert!(app.chat_widget.has_active_modal());
-
-    let esc = TuiEvent::Key(KeyCode::Esc.into());
-    boxed_future!(app.handle_tui_event(&mut tui, &mut app_server, esc)).await?;
-    assert!(!app.chat_widget.has_active_modal());
 
     app_server.shutdown().await?;
     Ok(())
@@ -10479,8 +10462,6 @@ fn request_user_input_request(thread_id: ThreadId, turn_id: &str, item_id: &str)
 
 #[tokio::test]
 async fn feedback_submission_stages_logs_cleans_up_and_emits_error_history_cell() -> Result<()> {
-    use crate::app_event::FeedbackConsent::NoteOnly;
-    use crate::app_event::FeedbackConsent::SessionLogs;
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use std::io::Write;
@@ -10506,7 +10487,7 @@ async fn feedback_submission_stages_logs_cleans_up_and_emits_error_history_cell(
             FeedbackCategory::Bug,
             /*reason*/ None,
             /*turn_id*/ None,
-            if include_logs { SessionLogs } else { NoteOnly },
+            include_logs,
             crate::app_event::FeedbackDestination::OpenAi,
         );
         // Reject before network upload, after the client has staged its diagnostics.
@@ -10588,8 +10569,6 @@ async fn feedback_submission_stages_logs_cleans_up_and_emits_error_history_cell(
 
 #[tokio::test]
 async fn local_feedback_saves_a_zip_with_only_consented_logs_and_never_uploads() -> Result<()> {
-    use crate::app_event::FeedbackConsent::NoteOnly;
-    use crate::app_event::FeedbackConsent::SessionLogs;
     use crate::app_event::FeedbackDestination;
     use crate::app_event::FeedbackReceipt;
 
@@ -10602,7 +10581,7 @@ async fn local_feedback_saves_a_zip_with_only_consented_logs_and_never_uploads()
         FeedbackCategory::Bug,
         /*reason*/ None,
         /*turn_id*/ None,
-        SessionLogs,
+        /*include_logs*/ true,
         FeedbackDestination::LocalZip,
     );
     assert!(next_history_message(&mut events).contains("requires a local app server"));
@@ -10615,7 +10594,7 @@ async fn local_feedback_saves_a_zip_with_only_consented_logs_and_never_uploads()
             FeedbackCategory::Bug,
             Some("Review before sharing".into()),
             /*turn_id*/ None,
-            if include_logs { SessionLogs } else { NoteOnly },
+            include_logs,
             FeedbackDestination::LocalZip,
         );
         feedback_upload::deliver_feedback(

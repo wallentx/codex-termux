@@ -92,8 +92,7 @@ pub(super) fn transcript(
                 item.at_ms,
             ))
         }
-        cloud::TranscriptUpdate::Voice(_)
-        | cloud::TranscriptUpdate::CommandOutputDelta(_)
+        cloud::TranscriptUpdate::CommandOutputDelta(_)
         | cloud::TranscriptUpdate::FileChangeOutputDelta(_)
         | cloud::TranscriptUpdate::FileChangePatchUpdated(_) => return Ok(None),
     }))
