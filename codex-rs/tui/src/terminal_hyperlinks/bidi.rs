@@ -65,17 +65,8 @@ pub(crate) fn resolve_paragraphs(lines: &mut [HyperlinkLine]) {
             text.to_mut()
                 .replace_range(range.clone(), &"a".repeat(range.len()));
         }
-        // Keep the generated Markdown heading marker on the left. Literal hashes
-        // in the heading body still need the same shell-comment guard as prose.
-        let heading = source
-            .copy
-            .as_ref()
-            .filter(|_| source.labelled_body.is_none())
-            .map_or(0, |copy| copy.heading);
-        if text
-            .get(heading..)
-            .is_none_or(|body| body.contains(['#', '&']))
-        {
+        // Exempt URL fragments and query separators, but keep checking literals.
+        if text.contains(['#', '&']) {
             continue;
         }
         for range in source.copy.iter().flat_map(|copy| &copy.literal_ranges) {
@@ -87,9 +78,7 @@ pub(crate) fn resolve_paragraphs(lines: &mut [HyperlinkLine]) {
         // An unquoted URL's & is also a shell operator. An LTR base keeps the
         // masked URL at level zero, so no text can move across that boundary.
         let base = source.text.contains('&').then_some(Level::ltr());
-        let mut levels = ParagraphBidiInfo::new(&text, base).levels;
-        levels[..heading].fill(Level::ltr());
-        let levels: Arc<[Level]> = levels.into();
+        let levels: Arc<[Level]> = ParagraphBidiInfo::new(&text, base).levels.into();
         for source in group.iter_mut().filter_map(|line| line.source.as_mut()) {
             source.bidi = Some(Arc::clone(&levels));
         }

@@ -1,6 +1,5 @@
 //! Project personal and shared Dot profiles into the same selection order as tasks.
 use super::*;
-use crate::dot::OpenOrigin;
 use ratatui::style::Color;
 
 #[derive(Clone)]
@@ -68,17 +67,14 @@ impl AgentsOverviewView {
         };
         let id = row.id.clone();
         let mut state = self.state();
-        let origin = if let Some(dock_id) = self.dock_id {
-            OpenOrigin::CommandCenter(dock_id)
-        } else {
+        if !self.hosted_in_dock {
             state.completion = Some(ViewCompletion::Accepted);
-            OpenOrigin::Conversation
-        };
+        }
         state.search.clear();
         state.searching = false;
         state.history = None;
         self.app_event_tx
-            .send(AppEvent::Dot(crate::dot::Event::Open(Some(id), origin)));
+            .send(AppEvent::Dot(crate::dot::Event::Open(Some(id))));
         true
     }
 }

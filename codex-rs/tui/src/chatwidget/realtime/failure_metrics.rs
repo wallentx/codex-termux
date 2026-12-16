@@ -2,7 +2,6 @@
 //! Each session records at most one cause, while lifecycle phase remains an independent fact.
 
 use super::RealtimeConversationPhase;
-use super::RealtimeEnd;
 use crate::chatwidget::ChatWidget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,15 +26,6 @@ pub(crate) enum RealtimeFailureCause {
 }
 
 impl RealtimeFailureCause {
-    pub(super) fn from_close(reason: Option<&str>) -> Option<Self> {
-        match reason {
-            Some("transport_closed") => Some(Self::TransportClosed),
-            Some("error") => Some(Self::Backend),
-            None => Some(Self::UnknownClose),
-            Some(_) => None,
-        }
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::AppServerDisconnect => "app_server_disconnect",
@@ -85,10 +75,6 @@ impl ChatWidget {
         if self.realtime_conversation.phase == RealtimeConversationPhase::Inactive
             || self.realtime_conversation.failure_recorded
         {
-            return;
-        }
-        // Terminal events reconcile sleep first; direct local failures honor accepted sleep here.
-        if self.realtime_conversation.end == RealtimeEnd::SystemSleep {
             return;
         }
         self.realtime_conversation.failure_recorded = true;

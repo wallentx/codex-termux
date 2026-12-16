@@ -22,7 +22,6 @@ use crate::chatwidget::ThreadInputState;
 use crate::chatwidget::ThreadInputStateRestoreMode;
 use crate::dot::Event;
 use crate::dot::LoadedRoom;
-use crate::dot::OpenOrigin;
 use crate::dot::irc::DotMessageCell;
 use crate::dot::irc::QuoteStyle;
 use crate::dot::irc::ReplyLabel;
@@ -76,22 +75,9 @@ impl State {
 // A restarted subscription does not establish access to parked history.
 #[derive(PartialEq, Eq)]
 enum HistoryState {
-    NeedsSnapshot(OpenOrigin),
-    // The final login check can still return the user to the previous chat.
-    AwaitingPresentation(OpenOrigin),
+    NeedsSnapshot,
+    AwaitingPresentation,
     Presented,
-}
-
-impl HistoryState {
-    /// An interrupted open still belongs to its original caller, even when a
-    /// settings change cancels the replacement request before it finishes.
-    fn invalidate(&mut self) {
-        let origin = match *self {
-            Self::AwaitingPresentation(origin) | Self::NeedsSnapshot(origin) => origin,
-            Self::Presented => OpenOrigin::Conversation,
-        };
-        *self = Self::NeedsSnapshot(origin);
-    }
 }
 
 struct Room {
@@ -179,7 +165,7 @@ impl App {
         &mut self,
         server: &AppServerSession,
         target: Option<String>,
-        origin: OpenOrigin,
+        return_to_on_failure: Option<ThreadId>,
     ) {
         if !self.config.features.enabled(Feature::TuiDots) || self.chat_widget.opening_dot.is_some()
         {
@@ -283,15 +269,10 @@ impl App {
             source,
             displayed,
             display_name,
-            origin,
+            return_to_on_failure,
             started_at: Instant::now(),
             _task: AbortOnDropHandle::new(task),
         });
-    }
-
-    fn dot_open_owns_dock(&self, origin: OpenOrigin) -> bool {
-        matches!(origin, OpenOrigin::CommandCenter(id)
-            if self.workspace_center_owns_input() && self.agents_overview.workspace.dock_id() == Some(id))
     }
 
     pub(super) async fn handle_dot(
@@ -391,7 +372,9 @@ impl App {
                     self.transcript_view.restore_bookmark(bookmark);
                 }
             }
-            Event::Open(target, origin) => self.request_dot(server, target, origin),
+            Event::Open(target) => {
+                self.request_dot(server, target, /*return_to_on_failure*/ None)
+            }
             Event::OptOut(id) => {
                 if let Some(room) = &self.threads.dots.room
                     && id == room.generation
@@ -400,12 +383,10 @@ impl App {
                 {
                     if !self.config.features.enabled(Feature::TuiDots) {
                         self.leave_dot(tui, server, /*close*/ true).await?;
-                    } else if room.viewer.is_empty()
-                        && let HistoryState::NeedsSnapshot(origin) = room.history
-                    {
+                    } else if room.viewer.is_empty() {
                         // Only an interrupted PresentHistory needs to reopen in place.
                         let target = room.profile.id.clone();
-                        self.request_dot(server, Some(target), origin);
+                        self.request_dot(server, Some(target), /*return_to_on_failure*/ None);
                     }
                 }
             }
@@ -434,15 +415,11 @@ impl App {
                         .map(|()| Some(room)),
                     other => other,
                 };
-                let parent = match opening.origin {
-                    OpenOrigin::SideConversation(parent) => Some(parent),
-                    OpenOrigin::CommandCenter(_) | OpenOrigin::Conversation => None,
-                };
                 if !matches!(&result, Ok(Some(_))) {
                     if self.dot_needs_initial_history() {
                         self.leave_dot(tui, server, /*close*/ true).await?;
-                    } else if let Some(parent) = parent {
-                        self.select_agent_thread(tui, server, parent).await?;
+                    } else if let Some(return_to) = opening.return_to_on_failure {
+                        self.select_agent_thread(tui, server, return_to).await?;
                     }
                 }
                 match result {
@@ -452,27 +429,23 @@ impl App {
                             profile,
                             initial,
                         } = *loaded;
-                        let main = parent
+                        let main = opening
+                            .return_to_on_failure
                             .or_else(|| source.and_then(|current| self.dot_parent(current)))
                             .or(source)
                             .or(self.threads.dots.origin);
                         let key = profile.messaging_room_id.clone();
-                        let from_focused_dock = self.dot_open_owns_dock(opening.origin);
+                        let from_focused_dock =
+                            opening.target.is_some() && self.workspace_center_owns_input();
                         if opening.target.is_none() {
                             self.threads.dots.primary_id = Some(profile.id.clone());
                         }
-                        let same_room = self.chat_widget.dot_room.as_ref() == Some(&key);
-                        if same_room && initial.is_none() {
+                        if self.chat_widget.dot_room.as_ref() == Some(&key) && initial.is_none() {
                             if from_focused_dock {
                                 self.focus_workspace_composer(tui);
                             }
                             return Ok(());
                         }
-                        // A retried first presentation has installed the widget but
-                        // hasn't shown this room's history yet.
-                        let close_dock = from_focused_dock
-                            && self.local_settings.tui.close_command_center_on_chat_switch
-                            && (!same_room || self.dot_needs_initial_history());
                         self.park_dot();
                         if let Some(previous) = self.threads.dots.room.take() {
                             self.threads
@@ -508,18 +481,13 @@ impl App {
                             key,
                             &profile.display_name,
                         ));
-                        if from_focused_dock && !close_dock {
+                        if from_focused_dock {
                             self.focus_workspace_composer(tui);
                         }
                         self.sync_side_thread_ui();
-                        let history = HistoryState::AwaitingPresentation(if close_dock {
-                            opening.origin
-                        } else {
-                            OpenOrigin::Conversation
-                        });
                         let room = match &mut self.threads.dots.room {
                             Some(room) => {
-                                room.history = history;
+                                room.history = HistoryState::AwaitingPresentation;
                                 if initial.is_some() {
                                     room.generation = id;
                                     room.paging = None;
@@ -531,7 +499,7 @@ impl App {
                                 room
                             }
                             slot @ None => slot.insert(Room {
-                                history,
+                                history: HistoryState::AwaitingPresentation,
                                 previews: Default::default(),
                                 reactions: HashMap::new(),
                                 profile,
@@ -619,7 +587,7 @@ impl App {
                 let input = room.input.take();
                 let reply_target = room.reply_target.take();
                 let retry_draft = room.retry_draft.take();
-                let history = std::mem::replace(&mut room.history, HistoryState::Presented);
+                room.history = HistoryState::Presented;
                 // A fresh snapshot can omit rows removed while disconnected.
                 if snapshot.is_some() {
                     room.messages.clear();
@@ -628,11 +596,6 @@ impl App {
                     room.sync.request_snapshot();
                 }
                 self.reset_for_thread_switch(tui)?;
-                if let HistoryState::AwaitingPresentation(origin) = history
-                    && self.dot_open_owns_dock(origin)
-                {
-                    self.close_command_center(tui, server).await;
-                }
                 self.insert_history_cell(tui, Box::new(header));
                 if let Some(bookmark) = bookmark {
                     self.transcript_view.restore_bookmark(bookmark);
@@ -1014,8 +977,7 @@ impl App {
                     .chain(self.threads.dots.parked.values())
                     .find(|room| &room.profile.messaging_room_id == key)
                     .map(|room| room.profile.id.clone());
-                let origin = parent.map_or(OpenOrigin::Conversation, OpenOrigin::SideConversation);
-                self.request_dot(server, dot, origin);
+                self.request_dot(server, dot, parent);
                 tui.frame_requester().schedule_frame();
                 return Ok(true);
             }

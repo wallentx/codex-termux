@@ -3386,7 +3386,6 @@ async fn guardian_review_session_config_preserves_parent_network_proxy() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .expect("guardian config");
 
@@ -3725,7 +3724,6 @@ async fn guardian_review_session_config_uses_live_network_proxy_state() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .expect("guardian config");
 
@@ -3785,7 +3783,6 @@ async fn guardian_review_session_config_isolates_parent_customizations() {
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .expect("guardian config");
 
@@ -3835,7 +3832,6 @@ async fn guardian_review_session_config_keeps_bedrock_provider_for_bedrock_gpt_5
         ResolvedModelMessages::bundled(),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .expect("guardian config");
 
@@ -3915,7 +3911,6 @@ async fn guardian_review_session_config_uses_requirements_guardian_policy_config
         ResolvedModelMessages::from_model(&model),
         /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
-        /*managed_reviewer*/ None,
     )
     .expect("guardian config");
 

@@ -17,7 +17,7 @@ const WHEEL_DOWN: MouseEvent = MouseEvent {
     modifiers: KeyModifiers::NONE,
 };
 
-pub(super) fn painted_row(text: &str, label: &str) -> u16 {
+fn painted_row(text: &str, label: &str) -> u16 {
     text.lines()
         .position(|line| line.contains(label))
         .unwrap_or_else(|| panic!("missing {label:?} in rendered screen:\n{text}")) as u16
@@ -256,7 +256,7 @@ async fn dot_row_shares_task_columns_before_the_pinned_group() {
     let loading = render(&app.agents_overview_view(vec![task.clone()], Some(id)));
     app.threads.dots.directory.discovery = crate::app::dots::Discovery::Idle;
     let mut view = app.agents_overview_view(vec![task], Some(id));
-    let dot_rows = || {
+    view.set_dot_rows(
         vec![
             DotRow {
                 id: "personal".into(),
@@ -278,9 +278,9 @@ async fn dot_row_shares_task_columns_before_the_pinned_group() {
                 created_at: None,
                 updated_at: None,
             },
-        ]
-    };
-    view.set_dot_rows(dot_rows(), /*previous*/ None);
+        ],
+        /*previous*/ None,
+    );
     view.handle_key_event(KeyCode::Home.into());
     let expanded = render(&view);
     view.handle_key_event(KeyCode::Down.into());
@@ -323,22 +323,10 @@ async fn dot_row_shares_task_columns_before_the_pinned_group() {
     view.handle_key_event(KeyCode::Enter.into());
     assert!(state.lock().unwrap().history.is_none());
     let selected = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
-        AppEvent::Dot(crate::dot::Event::Open(id, crate::dot::OpenOrigin::Conversation)) => id,
+        AppEvent::Dot(crate::dot::Event::Open(id)) => id,
         _ => None,
     });
     assert_eq!(selected.as_deref(), Some("shared"));
-
-    // Opening a Dot can return directly to its existing Insert-mode draft.
-    app.chat_widget.toggle_vim_mode_and_notify();
-    let mut dock = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
-    dock.set_dot_rows(dot_rows(), /*previous*/ None);
-    dock.handle_key_event(KeyCode::Home.into());
-    assert_docked_vim_open_guard(&mut app, &mut dock);
-    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
-        event,
-        AppEvent::Dot(crate::dot::Event::Open(Some(_), crate::dot::OpenOrigin::CommandCenter(id)))
-            if Some(id) == dock.dock_id
-    )));
 }
 
 #[tokio::test]
@@ -1852,7 +1840,6 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     app.local_settings.tui.animations = false;
-    app.local_settings.tui.close_command_center_on_chat_switch = true;
     let wide = Size::new(/*width*/ 90, /*height*/ 14);
     let mut tui = crate::tui::test_support::make_test_tui_with_size(wide)?;
     tui.set_owned_screen(/*owned*/ true)?;
@@ -1998,9 +1985,6 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
     assert_ne!(center[2].fg, conversation[2].fg);
     assert_ne!(center[2].bg, conversation[2].bg);
 
-    let previous_mode = app.agents_overview.view().vim_enabled;
-    app.chat_widget.toggle_vim_mode_and_notify();
-
     crate::boxed_future!(app.handle_tui_event(
         &mut tui,
         &mut server,
@@ -2009,8 +1993,6 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
     .await?;
     app.render_chat_widget_frame(&mut tui, wide)?;
     assert!(buffer_text(tui.terminal.previous_buffer()).contains("No matching tasks"));
-    assert_eq!(app.agents_overview.view().vim_enabled, !previous_mode);
-    app.chat_widget.toggle_vim_mode_and_notify();
     insta::assert_snapshot!("workspace_responsive_focus", screens.join("\n\n"));
     crate::boxed_future!(app.handle_tui_event(
         &mut tui,

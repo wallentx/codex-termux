@@ -28,7 +28,6 @@ use std::task::Context;
 use std::task::Poll;
 
 use crossterm::event::Event;
-use crossterm::event::MouseEventKind;
 use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tokio_stream::Stream;
@@ -329,12 +328,6 @@ impl EventSource for CrosstermEventSource {
 // Bound the amount of input consumed before the event loop can service a draw or backend event.
 const MAX_DRAG_REPORTS_PER_POLL: usize = 64;
 
-// A pane can report wheel input independently of capture. Keep scrolling, but
-// discard queued button events that could resume a cancelled pointer gesture.
-fn should_forward_mouse(kind: MouseEventKind, capture_disabled: bool) -> bool {
-    !capture_disabled || matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
-}
-
 fn is_left_drag(event: &Event) -> bool {
     matches!(event, Event::Mouse(mouse) if mouse.kind == crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left))
 }
@@ -630,10 +623,9 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
                 self.terminal_focused.store(false, Ordering::Relaxed);
                 Some(TuiEvent::FocusLost)
             }
-            Event::Mouse(mouse) => {
-                should_forward_mouse(mouse.kind, super::mouse_capture_disabled())
-                    .then_some(TuiEvent::Mouse(mouse))
-            }
+            // A report queued before capture stopped can precede the cleanup draw.
+            Event::Mouse(_) if super::mouse_capture_disabled() => None,
+            Event::Mouse(mouse) => Some(TuiEvent::Mouse(mouse)),
         }
     }
 
@@ -686,6 +678,7 @@ mod tests {
     use crossterm::event::KeyEvent;
     use crossterm::event::KeyModifiers;
     use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
     use pretty_assertions::assert_eq;
     use std::task::Context;
     use std::task::Poll;
@@ -775,22 +768,6 @@ mod tests {
         let (draw_tx, draw_rx) = broadcast::channel(1);
         let terminal_focused = Arc::new(AtomicBool::new(true));
         (broker, handle, draw_tx, draw_rx, terminal_focused)
-    }
-
-    #[test]
-    fn wheel_scrolls_without_capture_but_queued_gestures_are_ignored() {
-        use MouseEventKind as Kind;
-        use crossterm::event::MouseButton::Left;
-
-        let mut reports = vec![
-            Kind::Down(Left),
-            Kind::ScrollUp,
-            Kind::Drag(Left),
-            Kind::ScrollDown,
-            Kind::Up(Left),
-        ];
-        reports.retain(|kind| should_forward_mouse(*kind, /*capture_disabled*/ true));
-        assert_eq!(reports, [Kind::ScrollUp, Kind::ScrollDown]);
     }
 
     #[tokio::test]

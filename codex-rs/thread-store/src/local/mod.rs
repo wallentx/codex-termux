@@ -49,12 +49,10 @@ mod test_support;
 mod timestamp_metadata_tests;
 
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::realtime::RealtimeItem;
 use codex_rollout::ResponseItemEnvelope;
-use codex_rollout::RolloutGitInfo;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::StateDbHandle;
@@ -615,23 +613,7 @@ impl ThreadStore for LocalThreadStore {
     }
 
     fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(live_writer::create_thread(
-            self,
-            params,
-            RolloutGitInfo::CollectOnWrite,
-        ))
-    }
-
-    fn create_thread_with_git_info(
-        &self,
-        params: CreateThreadParams,
-        git_info: Option<GitInfo>,
-    ) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(live_writer::create_thread(
-            self,
-            params,
-            RolloutGitInfo::Captured(git_info),
-        ))
+        Box::pin(async move { live_writer::create_thread(self, params).await })
     }
 
     fn stage_pending_thread_metadata(

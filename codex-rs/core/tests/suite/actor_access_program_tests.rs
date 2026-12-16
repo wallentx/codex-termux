@@ -120,25 +120,16 @@ async fn actor_program_http_preserves_explicit_choices_and_omission() -> Result<
     Ok(())
 }
 
-/// An explicit access or sign-in denial ends the turn after the first request.
-#[test_case::test_case("access_program_not_enabled", "Program entitlement denied."; "missing_access")]
-#[test_case::test_case("daybreak_red_strong_session_required", "Sign in again with SSO."; "strong_session_required")]
+/// Backend denial remains visible and every retry retains the explicit program.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn actor_program_backend_denial_remains_authoritative(
-    code: &'static str,
-    message: &'static str,
-) -> Result<()> {
+async fn actor_program_backend_denial_remains_authoritative() -> Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
-    let request = responses::mount_response_handler(&server, move |_| {
-        wiremock::ResponseTemplate::new(403)
-            .insert_header("Retry-After", "300")
-            .insert_header("x-request-id", "req-red")
-            .set_body_json(json!({
-                "error": {"message": message, "type": "invalid_request_error", "code": code}
-            }))
-    })
-    .await;
+    let request = responses::mount_response_handler(&server, |_| {
+        wiremock::ResponseTemplate::new(403).set_body_json(json!({
+            "error": {"message": "program entitlement denied", "type": "invalid_request_error", "code": "access_program_not_enabled"}
+        }))
+    }).await;
     let test = test_codex()
         .with_auth(actor_auth())
         .with_config(|config| {
@@ -178,11 +169,14 @@ async fn actor_program_backend_denial_remains_authoritative(
             }
         )
     );
-    assert!(error.message.contains(message));
-    assert!(error.message.contains("request id: req-red"));
+    let requests = request.requests();
+    assert!(!requests.is_empty());
     assert_eq!(
-        request.single_request().body_json()["access_programs"],
-        json!({"cyber": "daybreak_red"})
+        requests
+            .iter()
+            .map(|request| request.body_json().get("access_programs").cloned())
+            .collect::<Vec<_>>(),
+        vec![Some(json!({"cyber": "daybreak_red"})); requests.len()]
     );
     test.codex.shutdown_and_wait().await?;
     Ok(())

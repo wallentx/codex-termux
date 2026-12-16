@@ -9,8 +9,6 @@ use codex_app_server_protocol::AccountUpdateReason;
 use codex_backend_client::AccountEntry;
 use codex_cloud_config::configured_discovery_url;
 use codex_config::ConfigLoadError;
-use codex_core::config::ProjectLayers::FromSession;
-use codex_core::config::ProjectLayers::Refreshed;
 use codex_http_client::NetworkPolicyDenied;
 use codex_login::RefreshTokenError;
 use codex_login::WorkspaceRouting;
@@ -320,31 +318,21 @@ impl AccountRequestProcessor {
         let auth_state = *auth_changes.borrow_and_update();
         let current_auth_changes = auth_changes.clone();
         let read = Box::pin(async {
-            let session = request.and_then(|request| request.session.as_ref());
-            let load_config = |layers| {
-                self.config_manager
-                    .load_workspace_routing_config(session.map(Arc::as_ref), layers)
+            let load_config = async || {
+                match request.and_then(|request| request.session.as_deref()) {
+                    Some(session) => {
+                        self.config_manager
+                            .load_retained_session_config(&session.config_layer_stack, &session.cwd)
+                            .await
+                    }
+                    None => {
+                        self.config_manager
+                            .load_latest_config(/*fallback_cwd*/ None)
+                            .await
+                    }
+                }
             };
-            // Project config cannot select the provider or backend. If the snapshot
-            // conflicts with current user settings, retry once with the current files.
-            let has_candidate = session.is_some() && self.workspace_routing.lock().await.is_some();
-            let mut fresh = None;
-            let result = if let Some(session) = session.filter(|_| has_candidate)
-                && self
-                    .config_manager
-                    .routing_layers_unchanged(session)
-                    .await
-                    .unwrap_or(false)
-            {
-                Ok(Arc::clone(session))
-            } else if has_candidate && let Ok(config) = load_config(FromSession).await {
-                Ok(Arc::new(config.workspace_routing_session()))
-            } else {
-                load_config(Refreshed)
-                    .await
-                    .map(|config| Arc::new(fresh.insert(config).workspace_routing_session()))
-            };
-            let config = match result {
+            let config = match load_config().await {
                 Ok(config) => config,
                 Err(_)
                     if !self
@@ -353,7 +341,7 @@ impl AccountRequestProcessor {
                         .as_ref()
                         .is_some_and(CodexAuth::is_chatgpt_auth) =>
                 {
-                    Arc::new(self.config.workspace_routing_session())
+                    self.config.as_ref().clone()
                 }
                 Err(error) => {
                     return Err(WorkspaceRoutingError::RequirementsLoad(
@@ -421,58 +409,28 @@ impl AccountRequestProcessor {
                         fetch
                     }
                 };
-                let cached_route = async || {
-                    if let Some(cached) = fetch.routing.lock().await.clone() {
-                        return Some(cached);
-                    }
-                    self.workspace_routing
+                let _permit = fetch
+                    .discovery
+                    .acquire()
+                    .await
+                    .map_err(|_| WorkspaceRoutingError::DiscoveryCancelled)?;
+                let fetched = fetch.routing.lock().await.clone();
+                let cached = match fetched {
+                    Some(routing) => Some(routing),
+                    None => self
+                        .workspace_routing
                         .lock()
                         .await
                         .as_ref()
                         .filter(|cached| cached.key == key)
-                        .cloned()
+                        .cloned(),
                 };
-                let routing = 'resolve: {
-                    if let Some(cached) = cached_route().await {
-                        break 'resolve cached;
-                    }
-                    let reload_config = async || {
-                        let latest_config = load_config(Refreshed).await.map_err(|error| {
-                            WorkspaceRoutingError::RequirementsReload(workspace_config_load_reason(
-                                &error,
-                            ))
-                        })?;
-                        if latest_config.chatgpt_base_url != config.chatgpt_base_url
-                            || configured_discovery_url(&latest_config.config_layer_stack)
-                                != key.discovery_override.as_deref()
-                            || latest_config.model_provider_id != config.model_provider_id
-                            || latest_config
-                                .config_layer_stack
-                                .requirements_toml()
-                                .chatgpt_base_url
-                                != required_chatgpt_base_url
-                        {
-                            return Err(WorkspaceRoutingError::ConfigurationChanged);
-                        }
-                        Ok(latest_config)
-                    };
-                    // Project I/O can stall on a network drive. Let other sessions with
-                    // the same key discover a route while we load this project's settings.
-                    let config = match &fresh {
-                        Some(config) => config,
-                        None => &reload_config().await?,
-                    };
-                    let _permit = fetch
-                        .discovery
-                        .acquire()
-                        .await
-                        .map_err(|_| WorkspaceRoutingError::DiscoveryCancelled)?;
-                    if let Some(cached) = cached_route().await {
-                        break 'resolve cached;
-                    }
+                let routing = if let Some(cached) = cached {
+                    cached
+                } else {
                     let runtime = self
                         .thread_manager
-                        .runtime_auth_for_config(config)
+                        .runtime_auth_for_config(&config)
                         .map_err(|_| WorkspaceRoutingError::DiscoveryFailed)?;
                     let mut recovery = self.auth_manager.unauthorized_recovery();
                     let mut discovery_auth = auth.clone();
@@ -545,9 +503,21 @@ impl AccountRequestProcessor {
                     if accounts.next().is_some() {
                         return Err(WorkspaceRoutingError::DuplicateWorkspace.into());
                     }
-                    // Compare rebuilt providers on both sides of discovery. A session
-                    // can have in-memory retry overrides, for example in Guardian.
-                    if reload_config().await?.model_provider != config.model_provider {
+                    let latest_config = load_config().await.map_err(|error| {
+                        WorkspaceRoutingError::RequirementsReload(workspace_config_load_reason(
+                            &error,
+                        ))
+                    })?;
+                    if latest_config.chatgpt_base_url != config.chatgpt_base_url
+                        || configured_discovery_url(&latest_config.config_layer_stack)
+                            != key.discovery_override.as_deref()
+                        || latest_config.model_provider != config.model_provider
+                        || latest_config
+                            .config_layer_stack
+                            .requirements_toml()
+                            .chatgpt_base_url
+                            != required_chatgpt_base_url
+                    {
                         return Err(WorkspaceRoutingError::ConfigurationChanged.into());
                     }
                     let name = entry.name.take();
@@ -556,6 +526,11 @@ impl AccountRequestProcessor {
                         required_chatgpt_base_url.as_deref(),
                         &config.chatgpt_base_url,
                     )?;
+                    let mut cached = self.workspace_routing.lock().await;
+                    if current_auth_changes.borrow().owner_generation != auth_state.owner_generation
+                    {
+                        return Err(WorkspaceRoutingError::AccountChanged.into());
+                    }
                     let routing = CachedWorkspaceRouting {
                         key: WorkspaceRoutingKey {
                             auth_generation: discovery_generation,
@@ -564,21 +539,13 @@ impl AccountRequestProcessor {
                         routing,
                         name,
                     };
-                    {
-                        let mut cached = self.workspace_routing.lock().await;
-                        if current_auth_changes.borrow().owner_generation
-                            != auth_state.owner_generation
-                        {
-                            return Err(WorkspaceRoutingError::AccountChanged.into());
-                        }
-                        // Same-owner refresh can complete a newer discovery first.
-                        if current_auth_changes.borrow().generation == discovery_generation {
-                            *cached = Some(routing.clone());
-                        }
+                    // Same-owner refresh can complete a newer discovery first.
+                    if current_auth_changes.borrow().generation == discovery_generation {
+                        *cached = Some(routing.clone());
                     }
-                    *fetch.routing.lock().await = Some(routing.clone());
                     routing
                 };
+                *fetch.routing.lock().await = Some(routing.clone());
                 Some(routing)
             } else {
                 *self.workspace_routing.lock().await = None;

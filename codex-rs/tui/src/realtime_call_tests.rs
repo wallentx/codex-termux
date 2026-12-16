@@ -59,12 +59,7 @@ async fn create_call(client: &Client, config: &Config) -> Result<()> {
         "cwd": config.cwd, "cliVersion": "test", "source": "cli", "turns": [],
     }))?;
     let call = client
-        .create(
-            config,
-            super::CallBackend::Local,
-            &thread,
-            "offer-sdp".to_string(),
-        )
+        .create(config, &thread, "offer-sdp".to_string())
         .await
         .map_err(|error| anyhow::anyhow!("{error:#}"))?;
     assert_eq!(

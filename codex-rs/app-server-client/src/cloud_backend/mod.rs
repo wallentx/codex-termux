@@ -12,8 +12,6 @@ mod model_defaults;
 mod parked;
 mod preview;
 pub(crate) use preview::read_preview;
-mod realtime;
-mod realtime_closes;
 mod requests;
 pub(crate) use requests::list_turns;
 pub(crate) use requests::selected_builtin_skills;
@@ -131,8 +129,6 @@ struct Replies {
     attached: Arc<AtomicBool>,
     generation: u64,
     stream_losses: CloudStreamLosses,
-    voice: Option<mpsc::UnboundedSender<realtime::Command>>,
-    voice_closes: Arc<realtime_closes::Closes>,
     // Keep the last observed status through EOF until this conversation is unloaded.
     latest_status: Option<(String, cloud::ThreadStatus)>,
 }
@@ -346,7 +342,6 @@ impl Replies {
             ended => {
                 let id = active.thread_id.clone();
                 let error = ended.and_then(Result::err);
-                self.unload_voice(&id);
                 if let Some(recovery) = &mut self.idle {
                     recovery
                         .state
@@ -388,7 +383,6 @@ impl Replies {
         if let Some(recovery) = &mut self.idle {
             recovery.reset();
         }
-        self.unload_voice(&active.thread_id);
         self.report_loss_for_turn(&active.thread_id, turn_id, /*reason*/ None, output);
         self.set_active(/*active*/ None);
     }
@@ -490,11 +484,10 @@ impl Replies {
         }
         self.stream_losses.supersede(id);
         self.park_outgoing(checking);
-        if let Some(idle) = self.active.take() {
-            self.unload_voice(&idle.thread_id);
-            if idle.thread_id != id {
-                self.notify_released(idle.thread_id, output);
-            }
+        if let Some(idle) = self.active.take()
+            && idle.thread_id != id
+        {
+            self.notify_released(idle.thread_id, output);
         }
         self.latest_status = None;
     }
@@ -518,15 +511,6 @@ impl Replies {
             thread_id: id.to_owned(),
             stream,
         }));
-        // Attach is live-only. Close the previous native stream before forwarding
-        // events from the replacement stream.
-        self.voice_closes.native(
-            output,
-            id.into(),
-            cloud::VoiceEvent::Closed {
-                reason: Some("transport_closed".into()),
-            },
-        );
         self.restored_turn = restored_turn_id.map(RestoredTurn::Running);
         if let Some(event) = first_event {
             self.forward_active(event, output);
@@ -540,14 +524,7 @@ impl Replies {
             .map(|(_, status)| status)
     }
 
-    fn unload_voice(&self, id: &str) {
-        if let Some(voice) = &self.voice {
-            let _ = voice.send(realtime::Command::Unload(id.to_owned()));
-        }
-    }
-
     fn detach(&mut self, id: &str) {
-        self.unload_voice(id);
         if let Some(idle) = &mut self.idle
             && (idle.held.as_ref().is_some_and(|(root, _, _)| root == id)
                 || idle
@@ -655,18 +632,6 @@ async fn run_worker_with_prepared(
     output: &mpsc::UnboundedSender<AppServerEvent>,
     mut prepared: Option<PreparedResume>,
 ) {
-    let (voice, voice_commands) = mpsc::unbounded_channel();
-    let (stop_voice, stopping_voice) = oneshot::channel();
-    replies.voice = Some(voice);
-    let mut voice_worker = tokio::spawn(realtime::run(
-        Arc::clone(&requests.client),
-        replies.plugin_catalog.clone(),
-        voice_commands,
-        stopping_voice,
-        output.clone(),
-        Arc::clone(&replies.voice_closes),
-    ));
-    let mut shutdown = None;
     let mut visibility = replies.visible.subscribe();
     let mut previous = std::collections::HashSet::new();
     visibility.mark_changed();
@@ -693,9 +658,9 @@ async fn run_worker_with_prepared(
                 }
                 continue;
             }
-            _ = output.closed() => break,
+            _ = output.closed() => return,
             () = replies.next_event(output) => continue,
-            command = commands.recv() => match command { Some(command) => command, None => break },
+            command = commands.recv() => match command { Some(command) => command, None => return },
             command = async {
                 match &mut prepared {
                     Some(candidate) => candidate.history.recv().await,
@@ -749,21 +714,8 @@ async fn run_worker_with_prepared(
         };
         let request = match command.operation {
             CloudOperation::Shutdown => {
-                shutdown = Some(command.response);
-                break;
-            }
-            CloudOperation::Request(request) if realtime::handles(&request) => {
-                let admission = match &*request {
-                    protocol::ClientRequest::ThreadRealtimeStart { params, .. } => {
-                        replies.admit_turn(&params.thread_id, output)
-                    }
-                    _ => Ok(()),
-                };
-                if let Some(voice) = &replies.voice {
-                    let command = realtime::Command::Request(request, admission, command.response);
-                    let _ = voice.send(command);
-                }
-                continue;
+                let _ = command.response.send(Ok(Ok(Value::Null)));
+                return;
             }
             CloudOperation::PrepareVisibleThread { .. } => {
                 preloads.start(requests, replies, prepared.as_ref(), command, output);
@@ -823,7 +775,7 @@ async fn run_worker_with_prepared(
             } => {
                 preloads.cancel(&params.thread_id);
                 prepared = tokio::select! {
-                    _ = output.closed() => break,
+                    _ = output.closed() => return,
                     candidate = prepare_thread_resume(
                         protocol::ClientRequest::ThreadResume { request_id, params: *params },
                         history, command.response, requests, replies, output,
@@ -991,7 +943,7 @@ async fn run_worker_with_prepared(
                 // the handshake can replace the active attachment.
                 let result = tokio::select! {
                     biased;
-                    _ = output.closed() => break,
+                    _ = output.closed() => return,
                     _ = command.response.closed(), if is_read || is_thread_start => {
                         if let Some(root) = canceled {
                             replies.report_loss(&root, /*reason*/ None, output);
@@ -1025,20 +977,6 @@ async fn run_worker_with_prepared(
             replies.report_loss(&root, /*reason*/ None, output);
         }
         let _ = command.response.send(result);
-    }
-    replies.voice = None;
-    let _ = stop_voice.send(());
-    // Give the scoped stop a chance to reach Cloud, but never hold client shutdown
-    // behind an unresponsive sideband (the caller has a five-second shutdown budget).
-    if tokio::time::timeout(std::time::Duration::from_secs(1), &mut voice_worker)
-        .await
-        .is_err()
-    {
-        voice_worker.abort();
-        let _ = voice_worker.await;
-    }
-    if let Some(response) = shutdown {
-        let _ = response.send(Ok(Ok(Value::Null)));
     }
 }
 
@@ -1346,14 +1284,6 @@ async fn handle_request(
     replies: &mut Replies,
     output: &mpsc::UnboundedSender<AppServerEvent>,
 ) -> Result<Value> {
-    if let protocol::ClientRequest::ThreadRealtimeListVoices { .. } = &request {
-        // Cloud and the local app server both advertise this built-in catalog.
-        return Ok(serde_json::to_value(
-            protocol::ThreadRealtimeListVoicesResponse {
-                voices: codex_protocol::protocol::RealtimeVoicesList::builtin(),
-            },
-        )?);
-    }
     if let protocol::ClientRequest::ThreadLoadedList { .. } = &request {
         // The archive RPC can fail after closing Attach. Observe a ready EOF even
         // when the RPC result won the worker's select before the stream did.
@@ -1534,7 +1464,6 @@ fn forward(
     output: &mpsc::UnboundedSender<AppServerEvent>,
     latest_status: &mut Option<(String, cloud::ThreadStatus)>,
     recovery: Option<&mut idle::Recovery>,
-    voice_closes: &realtime_closes::Closes,
 ) {
     if let Some(status) = event.thread_status_for(id) {
         if let Some(recovery) = recovery {
@@ -1569,19 +1498,14 @@ fn forward(
         }
     }
     let notification = match event {
-        cloud::Event::Transcript(event) => {
-            if let cloud::TranscriptUpdate::Voice(voice) = event.update {
-                return voice_closes.native(output, event.thread_id, voice);
-            }
-            match events::transcript(event.thread_id, event.update) {
-                Ok(Some(notification)) => notification,
-                Ok(None) => return,
-                Err(_) => protocol::ServerNotification::Error(cloud_error(
-                    id,
-                    "The cloud sent an unsupported transcript event.",
-                )),
-            }
-        }
+        cloud::Event::Transcript(event) => match events::transcript(event.thread_id, event.update) {
+            Ok(Some(notification)) => notification,
+            Ok(None) => return,
+            Err(_) => protocol::ServerNotification::Error(cloud_error(
+                id,
+                "The cloud sent an unsupported transcript event.",
+            )),
+        },
         cloud::Event::ServerRequest(_) => protocol::ServerNotification::Warning(protocol::WarningNotification {
             thread_id: Some(id.to_owned()),
             message: "This cloud turn requested an unsupported interaction. Open it in another client to continue.".into(),
@@ -1637,7 +1561,3 @@ mod tests;
 #[cfg(test)]
 #[path = "submission_tests.rs"]
 mod submission_tests;
-
-#[cfg(test)]
-#[path = "realtime_tests.rs"]
-mod realtime_tests;

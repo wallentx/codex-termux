@@ -1,5 +1,5 @@
-//! One command item moves between the invocation and pending reviews. A denied
-//! attempt supplies its result until a launched process takes over completion.
+//! The pending approval owns the proposal during review, then returns it to
+//! the invocation for launch. Dropping either owner finishes an abandoned item.
 
 use super::Session;
 use super::TurnContext;
@@ -21,7 +21,7 @@ use tracing::Instrument;
 
 pub(super) struct ApprovalRequestFailed;
 
-struct PendingCommand {
+struct ProposedCommand {
     publication: TaskTrackerToken,
     interrupted_status: CommandExecutionStatus,
     session: Arc<Session>,
@@ -30,9 +30,9 @@ struct PendingCommand {
     started_at_ms: i64,
 }
 
-/// One invocation owns the command across approvals and sandbox retries.
+/// The proposal belongs to one invocation across approvals and sandbox retries.
 #[derive(Default)]
-pub(crate) struct CommandApproval(Option<Box<PendingCommand>>);
+pub(crate) struct CommandApproval(Option<Box<ProposedCommand>>);
 
 impl CommandApproval {
     pub(super) async fn start(
@@ -68,75 +68,12 @@ impl CommandApproval {
             exit_code: None,
             duration: None,
         };
-        *self = Self::publish_start(
-            Arc::clone(session),
-            Arc::clone(turn),
-            item,
-            request.started_at_ms,
-            publication,
-        )
-        .await;
-        Ok(())
-    }
-
-    /// Reuse the start from a prompt, or open the item before a possible retry.
-    pub(crate) async fn record_denial(
-        &mut self,
-        session: &Arc<Session>,
-        turn: &Arc<TurnContext>,
-        mut item: CommandExecutionItem,
-        started_at_ms: i64,
-    ) {
-        if let Some(command) = &mut self.0 {
-            item.plugin_id = command.item.plugin_id.take();
-            item.script_path = command.item.script_path.take();
-            command.item = item;
-            return;
-        }
-
-        // A process already ran. If Stop drops the waiter, the task finishes
-        // publishing the start and drops the returned owner, in that order.
-        let writes = &session.services.unified_exec_manager.startup_publications;
-        let publication = writes.token();
-        if writes.is_closed() {
-            return;
-        }
-        let start = Self::publish_start(
-            Arc::clone(session),
-            Arc::clone(turn),
-            item,
-            started_at_ms,
-            publication,
-        );
-        match tokio::spawn(start.in_current_span()).await {
-            Ok(command) => *self = command,
-            Err(err) => tracing::warn!(%err, "failed to publish sandboxed command start"),
-        }
-    }
-
-    pub(crate) fn has_denial(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|command| command.item.exit_code.is_some())
-    }
-
-    async fn publish_start(
-        session: Arc<Session>,
-        turn: Arc<TurnContext>,
-        mut item: CommandExecutionItem,
-        started_at_ms: i64,
-        publication: TaskTrackerToken,
-    ) -> Self {
-        // Start events carry no result. Avoid cloning potentially large output.
-        let output = item.aggregated_output.take();
-        let start = CommandExecutionItem {
-            exit_code: None,
-            duration: None,
-            ..item.clone()
-        };
-        item.aggregated_output = output;
         let event = session
-            .prepare_item_started(&turn, TurnItem::CommandExecution(start), started_at_ms)
+            .prepare_item_started(
+                turn,
+                TurnItem::CommandExecution(item.clone()),
+                request.started_at_ms,
+            )
             .await;
         let started_at_ms = event.started_at_ms;
         // Sending to the client queue is the last step of send_event_raw. Take
@@ -147,14 +84,15 @@ impl CommandApproval {
                 msg: EventMsg::ItemStarted(event),
             })
             .await;
-        Self(Some(Box::new(PendingCommand {
+        self.0 = Some(Box::new(ProposedCommand {
             publication,
             interrupted_status: CommandExecutionStatus::Declined,
-            session,
-            turn,
+            session: Arc::clone(session),
+            turn: Arc::clone(turn),
             item,
             started_at_ms,
-        })))
+        }));
+        Ok(())
     }
 
     /// Transfer the legacy begin timestamp and shutdown token to execution.
@@ -183,27 +121,12 @@ impl CommandApproval {
     }
 }
 
-impl PendingCommand {
+impl ProposedCommand {
     fn publish_completion(self, status: CommandExecutionStatus) -> JoinHandle<()> {
         tokio::spawn(self.complete(status).in_current_span())
     }
 
     async fn complete(mut self, status: CommandExecutionStatus) {
-        if self.item.exit_code.is_some() {
-            // Declining a retry cannot undo the failed attempt that already ran.
-            self.item.status = CommandExecutionStatus::Failed;
-            self.session
-                .send_event(
-                    &self.turn,
-                    self.item
-                        .as_legacy_begin_event(self.turn.sub_id.clone(), self.started_at_ms),
-                )
-                .await;
-            self.session
-                .emit_turn_item_completed(&self.turn, TurnItem::CommandExecution(self.item))
-                .await;
-            return;
-        }
         self.item.status = status;
         let event = self
             .session

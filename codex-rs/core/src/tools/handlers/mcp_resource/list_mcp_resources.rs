@@ -1,8 +1,6 @@
 use crate::function_tool::FunctionCallError;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
-use crate::tools::handlers::mcp_resource_spec::LIST_RESOURCES_TOOL_NAME;
-use crate::tools::handlers::mcp_resource_spec::McpResourceToolNamespace;
 use crate::tools::handlers::mcp_resource_spec::create_list_mcp_resources_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
@@ -20,13 +18,12 @@ use super::resource_environments;
 use super::run_resource_operation;
 
 pub struct ListMcpResourcesHandler {
-    namespace: McpResourceToolNamespace,
     spec: ToolSpec,
 }
 
 impl ToolExecutor<ToolInvocation> for ListMcpResourcesHandler {
     fn tool_name(&self) -> ToolName {
-        self.namespace.tool_name(LIST_RESOURCES_TOOL_NAME)
+        ToolName::plain("list_mcp_resources")
     }
 
     fn spec(&self) -> ToolSpec {
@@ -43,14 +40,9 @@ impl ToolExecutor<ToolInvocation> for ListMcpResourcesHandler {
 }
 
 impl ListMcpResourcesHandler {
-    pub(crate) fn new(
-        namespace: McpResourceToolNamespace,
-        messages: Option<&ToolMessage>,
-        include_environment_id: bool,
-    ) -> Self {
+    pub fn new(messages: Option<&ToolMessage>, include_environment_id: bool) -> Self {
         Self {
-            namespace,
-            spec: create_list_mcp_resources_tool(namespace, messages, include_environment_id),
+            spec: create_list_mcp_resources_tool(messages, include_environment_id),
         }
     }
 
@@ -81,7 +73,7 @@ impl ListMcpResourcesHandler {
                 .and_then(Option::as_ref)
                 .and_then(|(key, _)| key.scoped_environment_id())
                 .map(str::to_owned),
-            tool: LIST_RESOURCES_TOOL_NAME.to_string(),
+            tool: "list_mcp_resources".to_string(),
             arguments: arguments.clone(),
         };
 

@@ -933,7 +933,6 @@ impl ModelClient {
 
     async fn realtime_client_setup(
         &self,
-        provider_info: &ModelProviderInfo,
         auth_context: &codex_model_provider::ProviderAuthContext,
         http_client_factory: HttpClientFactory,
         base_url: Option<&str>,
@@ -945,7 +944,7 @@ impl ModelClient {
         let mut info = ModelProviderInfo {
             name: OPENAI_PROVIDER_NAME.to_owned(),
             aws: None,
-            ..provider_info.clone()
+            ..self.state.provider.info().clone()
         };
         if let Some(headers) = headers {
             info.http_headers = Some(
@@ -1078,7 +1077,6 @@ impl ModelClient {
     ) -> Result<RealtimeWebrtcCallStart> {
         let mut setup = self
             .realtime_client_setup(
-                self.state.provider.info(),
                 auth_context,
                 http_client_factory,
                 api_provider_override
@@ -1098,7 +1096,6 @@ impl ModelClient {
         }
         let sideband = self
             .realtime_client_setup(
-                self.state.provider.info(),
                 auth_context,
                 setup.http_client_factory.clone(),
                 Some(sideband_base_url),
@@ -1129,10 +1126,8 @@ impl ModelClient {
         auth_context: &codex_model_provider::ProviderAuthContext,
         http_client_factory: HttpClientFactory,
     ) -> Result<(SharedAuthProvider, ApiHeaderMap, HttpClientFactory)> {
-        let provider = self.state.provider.info();
         let setup = self
             .realtime_client_setup(
-                provider,
                 auth_context,
                 http_client_factory,
                 Some(base_url),

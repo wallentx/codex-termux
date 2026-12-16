@@ -66,10 +66,8 @@ tokio = { workspace = true, features = ["test-util"] }
 libc = { workspace = true }
 rama-unix = { version = "=0.3.0-alpha.4" }
 
-[target.'cfg(any(target_os = "macos", windows))'.dependencies]
-rama-dns = { version = "=0.3.0-alpha.4" }
-
 [target.'cfg(target_os = "macos")'.dependencies]
+rama-dns = { version = "=0.3.0-alpha.4" }
 security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]

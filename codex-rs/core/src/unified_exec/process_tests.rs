@@ -146,7 +146,6 @@ pub(super) async fn remote_process_with_cleanup(
         started,
         OutputDrainPolicy::WaitForOutputClosure,
     )
-    .check_for_early_sandbox_denial()
     .await
     .expect("remote process should start");
     (process, observed)
@@ -159,11 +158,10 @@ async fn dropping_remote_start_during_exit_grace_abandons_it_once() {
         /*terminate_error*/ None,
         /*sandbox_type*/ None,
     );
-    let process = UnifiedExecProcess::from_exec_server_started(
+    let mut starting = Box::pin(UnifiedExecProcess::from_exec_server_started(
         started,
         OutputDrainPolicy::WaitForOutputClosure,
-    );
-    let mut starting = Box::pin(process.check_for_early_sandbox_denial());
+    ));
     assert!(futures::poll!(&mut starting).is_pending());
     drop(starting);
 
@@ -285,7 +283,6 @@ async fn remote_lifecycle_updates_preserve_recovered_exit_state(
         },
         OutputDrainPolicy::WaitForOutputClosure,
     )
-    .check_for_early_sandbox_denial()
     .await
     .expect("remote process should start");
 
