@@ -704,6 +704,74 @@ class ExactReleaseRefTests(unittest.TestCase):
         self.assertEqual(module.merge_updater_additions(changed, path=path), changed)
 
 
+class SplitWriterLockRefTests(unittest.TestCase):
+    UPSTREAM = "rust-v0.179.0-alpha.5"
+    SOURCE = "5cab66e64b533bb38ed9784f55d613a4e9745722"
+    BASELINE = "rust-v0.178.0"
+    PATH = "codex-rs/rollout/src/writer_lock.rs"
+
+    def show(self, ref):
+        return subprocess.check_output(
+            ["git", "show", f"{ref}:{self.PATH}"], cwd=ROOT, stderr=subprocess.DEVNULL
+        ).decode()
+
+    def setUp(self):
+        try:
+            for ref in (self.UPSTREAM, self.SOURCE, self.BASELINE):
+                subprocess.check_output(
+                    ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+                    cwd=ROOT,
+                    stderr=subprocess.DEVNULL,
+                )
+        except subprocess.CalledProcessError:
+            self.skipTest("exact release refs are not available")
+
+    def test_fallback_follows_shared_thread_lock_helper(self):
+        baseline, source, upstream = (
+            self.show(ref) for ref in (self.BASELINE, self.SOURCE, self.UPSTREAM)
+        )
+        adapted = module.adapt_writer_lock(baseline, source, upstream)
+        for expected in (
+            "fn try_acquire_for_repair(",
+            "_coordination_lock: CoordinationLockGuard,",
+            "try_lock_coordination_shared(&file, &path)?",
+            "drop(self.fallback_lock.take());",
+        ):
+            self.assertIn(expected, adapted)
+        self.assertNotIn("file.try_lock", adapted)
+        # Already-adapted or unchanged inputs stay inactive; unknown edits fail closed.
+        self.assertEqual(module.adapt_writer_lock(upstream, adapted, adapted), adapted)
+        self.assertEqual(
+            module.adapt_writer_lock(baseline, baseline, upstream), baseline
+        )
+        with self.assertRaises(ValueError):
+            module.adapt_writer_lock(baseline, source + "// edit\n", upstream)
+
+    def test_exact_refs_generate_tree(self):
+        result = subprocess.run(
+            [
+                "python3",
+                str(HELPER),
+                self.UPSTREAM,
+                self.SOURCE,
+                self.BASELINE,
+                ".github",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tree = result.stdout.strip()
+        cli = subprocess.check_output(
+            ["git", "show", f"{tree}:codex-rs/cli/src/main.rs"], cwd=ROOT
+        ).decode()
+        self.assertIn("async fn run_termux_update()", cli)
+        self.assertIn("async fn update_cli_and_daemon(", cli)
+        self.assertNotIn("<<<<<<<", cli)
+
+
 class PastedImagesRedesignRefTests(unittest.TestCase):
     UPSTREAM = "rust-v0.175.0"
     SOURCE = "ef693b67455b95c232cdd5c2c18bbf504c578fda"
@@ -891,6 +959,15 @@ class UpdaterAdaptationTests(unittest.TestCase):
         )
         self.assertEqual(module.async_updater(original), expected)
         self.assertEqual(module.async_updater(expected), expected)
+
+    def test_adjacent_daemon_update_helper_keeps_termux_updater(self):
+        updater = module.TERMUX_UPDATE_FN
+        daemon = "#[cfg(any(not(debug_assertions), all(test, unix)))]\nasync fn update_cli_and_daemon() {}\n\n"
+        for ours, theirs in ((updater, daemon), (daemon, updater)):
+            conflict = f"<<<<<<< upstream\n{ours}||||||| baseline\n=======\n{theirs}>>>>>>> target\n"
+            self.assertEqual(module.merge_updater_additions(conflict), updater + daemon)
+        unknown = f"<<<<<<< upstream\n{updater}||||||| baseline\n=======\nfn other() {{}}\n>>>>>>> target\n"
+        self.assertEqual(module.merge_updater_additions(unknown), unknown)
 
     def test_unrecognized_conflicts_remain_conflicts(self):
         conflict = "<<<<<<< upstream\nnew\n||||||| baseline\nold\n=======\nTermux\n>>>>>>> target\n"
