@@ -63,7 +63,7 @@ threat detection remains enabled. The only new inference permission is
 - One automatic session per failure fingerprint; repeated scheduled failures
   reuse the existing `termux-repair` issue rather than launching more agents.
 - At most two automatic sessions per upstream tag or release PR, including
-  closed issues. Each agent job has a 30-minute timeout and 40-turn cap.
+  closed issues. Each agent job has a 60-minute timeout and 80-turn cap.
 - Watcher repairs can change only the release-tree helper, focused test scripts,
   and release documentation. Build repairs can change only Rust sources and
   Cargo manifests/lockfile, on the validated current release PR.
@@ -72,8 +72,26 @@ threat detection remains enabled. The only new inference permission is
 - Publication requires successful post-agent checks, including changed-file
   formatting, the exact release preflight, and the existing executable
   startup-lock regressions for watcher repairs.
-- Agents cannot merge, approve, deploy, or bypass failed checks. A watcher fix
-  still needs PR review; the normal scheduled watcher resumes after it is merged.
+- Agents cannot merge, approve, deploy, or bypass failed checks. A separate
+  workflow handles eligible watcher PRs after regression CI succeeds.
+
+## Automatic merging of watcher repairs
+
+On a successful PR run of `termux-release-tests`, `termux-repair-automerge.yml` checks
+that the repair came from the repository's GitHub App and a successful
+watcher-repair publication job. Only a single verified bot commit against
+the current `dev` branch within the repair file allowlist is eligible.
+Drafts, conflicting changes, open review threads and requested changes block
+automatic merging. The workflow checks the tested head and base again before
+requesting a squash merge. A stale or edited repair stays open for review.
+
+The merge workflow runs trusted default-branch code and never executes a PR
+checkout. It waits for CI before requesting auto-merge because GitHub can
+merge immediately when the base branch has no required checks. The normal
+scheduled watcher picks up the fix after merge. Android build repairs still
+update the existing release PR and use the release branch's gates.
+
+## Retrying a repair
 
 An exhausted or unsuccessful attempt leaves its issue with a link to the repair
 run. After inspecting it, a maintainer can explicitly spend another session:
