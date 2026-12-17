@@ -94,6 +94,30 @@ def drop_retired_clipboard_guard(baseline, source, upstream):
     return baseline if source == expected else source
 
 
+TERMUX_UPDATE_FN = """async fn run_termux_update() -> anyhow::Result<()> {
+    println!();
+    println!("Checking wallentx/codex-termux releases...");
+    let outcome = codex_tui::termux_update::update_current_exe(env!("CARGO_PKG_VERSION")).await?;
+
+    if outcome.updated {
+        println!(
+            "Updated Codex from {} to {} using {}.",
+            outcome.previous_version, outcome.latest_version, outcome.tag_name
+        );
+        println!(
+            "Replaced {}. Restart Codex to use the new version.",
+            outcome.executable.display()
+        );
+    } else {
+        println!("Codex is already up to date ({}).", outcome.latest_version);
+    }
+
+    Ok(())
+}
+
+"""
+
+
 def merge_updater_additions(text, *, path=None):
     """Carry only reviewed Termux updater edits through upstream changes."""
     additions = {
@@ -101,6 +125,7 @@ def merge_updater_additions(text, *, path=None):
         '            UpdateAction::TermuxSelfUpdate => ("codex", &["update"]),\n',
         "        Some(UpdateAction::TermuxSelfUpdate) => termux_update::latest_release_version().await?,\n",
         "    if matches!(action, UpdateAction::TermuxSelfUpdate) {\n        run_termux_update().await?;\n        return Ok(());\n    }\n\n",
+        TERMUX_UPDATE_FN,
     }
     pattern = r"^<<<<<<<[^\n]*\n(.*?)^\|\|\|\|\|\|\|[^\n]*\n(.*?)^=======\n(.*?)^>>>>>>>[^\n]*\n"
 
@@ -890,31 +915,97 @@ fn lock_or_fallback(outcome: TryFileLockOutcome, path: &Path) -> io::Result<TryW
 )
 
 
+# Upstream split thread-lock acquisition out of `acquire` so repair scans can
+# take the shared coordination lock without waiting or sweeping.
+_THREAD_LOCK_ACQUIRE = WRITER_LOCK_UPSTREAM_EDITS[1]
+WRITER_LOCK_THREAD_LOCK_EDITS = (
+    WRITER_LOCK_UPSTREAM_EDITS[0],
+    (
+        _THREAD_LOCK_ACQUIRE[0].replace(
+            "        let _coordination_lock = file;\n",
+            "        self.acquire_thread_lock(thread_id, file)\n",
+        ),
+        _THREAD_LOCK_ACQUIRE[1].replace(
+            """        let _coordination_lock = CoordinationLockGuard {
+            _file: file,
+            _fallback_lock: coordination_fallback,
+        };
+""",
+            """        self.acquire_thread_lock(
+            thread_id,
+            CoordinationLockGuard {
+                _file: file,
+                _fallback_lock: coordination_fallback,
+            },
+        )
+""",
+        ),
+        1,
+    ),
+    (
+        """        file.try_lock_shared()?;
+        self.acquire_thread_lock(thread_id, file)
+""",
+        """        let path = self.coordination_path();
+        let fallback_lock = match try_lock_coordination_shared(&file, &path)? {
+            TryWriterLockOutcome::Acquired(fallback_lock) => fallback_lock,
+            TryWriterLockOutcome::WouldBlock => {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+        };
+        self.acquire_thread_lock(
+            thread_id,
+            CoordinationLockGuard {
+                _file: file,
+                _fallback_lock: fallback_lock,
+            },
+        )
+""",
+        1,
+    ),
+    (
+        "        _coordination_lock: File,\n",
+        "        _coordination_lock: CoordinationLockGuard,\n",
+        1,
+    ),
+    *WRITER_LOCK_UPSTREAM_EDITS[2:],
+)
+
+
 def adapt_writer_lock(baseline, source, upstream):
     """Carry lock fallbacks through upstream's bounded-wait coordination redesign."""
     redesign = "    fn open_coordination(&self) -> io::Result<File> {\n"
+    split = "    fn acquire_thread_lock("
+    # Inactive once the paired baseline already carries the newest redesign.
+    newest = split if split in upstream else redesign
     if (
         redesign not in upstream
-        or redesign in baseline
+        or newest in baseline
         or source == baseline
         or "try_lock_exclusive_optional" not in source
+        or "try_lock_exclusive_optional" in upstream
     ):
         return source
+    # A baseline with only the bounded-wait redesign uses the redesigned edits.
+    baseline_edits = (
+        WRITER_LOCK_UPSTREAM_EDITS
+        if redesign in baseline
+        else WRITER_LOCK_BASELINE_EDITS
+    )
+    upstream_edits = (
+        WRITER_LOCK_THREAD_LOCK_EDITS
+        if split in upstream
+        else WRITER_LOCK_UPSTREAM_EDITS
+    )
     expected = baseline
-    for before, after, count in (
-        *WRITER_LOCK_COMMON_EDITS,
-        *WRITER_LOCK_BASELINE_EDITS,
-    ):
+    for before, after, count in (*WRITER_LOCK_COMMON_EDITS, *baseline_edits):
         if expected.count(before) != count:
             raise ValueError("unrecognized writer-lock baseline; refusing adaptation")
         expected = expected.replace(before, after)
     if source != expected:
         raise ValueError("unrecognized Termux writer-lock delta; refusing adaptation")
     adapted = upstream
-    for before, after, count in (
-        *WRITER_LOCK_COMMON_EDITS,
-        *WRITER_LOCK_UPSTREAM_EDITS,
-    ):
+    for before, after, count in (*WRITER_LOCK_COMMON_EDITS, *upstream_edits):
         if adapted.count(before) != count:
             raise ValueError("unrecognized writer-lock code; refusing adaptation")
         adapted = adapted.replace(before, after)
