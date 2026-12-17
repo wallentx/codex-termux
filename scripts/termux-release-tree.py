@@ -145,6 +145,18 @@ def merge_updater_additions(text, *, path=None):
             return match[0]
         if not base and theirs in additions:
             return theirs + ours
+        if (
+            path == "codex-rs/cli/src/main.rs"
+            and not base
+            and theirs.startswith(
+                "async fn run_termux_update() -> anyhow::Result<()> {\n"
+            )
+            and theirs.endswith("    Ok(())\n}\n\n")
+            and theirs.count("async fn ") == 1
+            and ours.startswith("#[cfg(any(not(debug_assertions), all(test, unix)))]\n")
+        ):
+            # Upstream added an adjacent function after the shared update command.
+            return ours + theirs
         signature = (
             "async fn run_update_action(action: UpdateAction) -> anyhow::Result<()> {\n"
         )
@@ -890,31 +902,117 @@ fn lock_or_fallback(outcome: TryFileLockOutcome, path: &Path) -> io::Result<TryW
 )
 
 
+_SPLIT_ACQUIRE_HEAD = (
+    """        let file = self.open_coordination()?;
+        // Never queue a directory sweep behind another writer. Removal remains exclusive.
+        let have_exclusive = !self.cleanup_attempted.swap(true, Ordering::Relaxed)
+            && match file.try_lock() {
+                Ok(()) => true,
+                Err(fs::TryLockError::WouldBlock) => false,
+                Err(fs::TryLockError::Error(err)) => return Err(err),
+            };
+        if have_exclusive {
+            if let Err(err) = self.remove_stale_thread_locks() {
+                warn!("failed to clean up stale thread writer locks: {err}");
+            }
+        } else {
+            Self::wait_for_coordination(|| file.try_lock_shared())?;
+        }
+        self.acquire_thread_lock(thread_id, file)
+""",
+    """        let file = self.open_coordination()?;
+        let coordination_path = self.coordination_path();
+        let mut coordination_fallback = None;
+        // Never queue a directory sweep behind another writer. Removal remains exclusive.
+        let have_exclusive = !self.cleanup_attempted.swap(true, Ordering::Relaxed)
+            && match try_lock_writer_file(&file, &coordination_path)? {
+                TryWriterLockOutcome::Acquired(fallback_lock) => {
+                    coordination_fallback = fallback_lock;
+                    true
+                }
+                TryWriterLockOutcome::WouldBlock => false,
+            };
+        if have_exclusive {
+            if let Err(err) = self.remove_stale_thread_locks() {
+                warn!("failed to clean up stale thread writer locks: {err}");
+            }
+        } else {
+            coordination_fallback = Self::wait_for_coordination(|| {
+                try_lock_coordination_shared(&file, &coordination_path)
+            })?;
+        }
+        self.acquire_thread_lock(
+            thread_id,
+            CoordinationLockGuard {
+                _file: file,
+                _fallback_lock: coordination_fallback,
+            },
+        )
+""",
+    1,
+)
+_SPLIT_ACQUIRE_REPAIR = (
+    """        let file = self.open_coordination()?;
+        file.try_lock_shared()?;
+        self.acquire_thread_lock(thread_id, file)
+""",
+    """        let file = self.open_coordination()?;
+        let fallback_lock = match try_lock_coordination_shared(&file, &self.coordination_path())? {
+            TryWriterLockOutcome::Acquired(fallback_lock) => fallback_lock,
+            TryWriterLockOutcome::WouldBlock => {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+        };
+        self.acquire_thread_lock(
+            thread_id,
+            CoordinationLockGuard {
+                _file: file,
+                _fallback_lock: fallback_lock,
+            },
+        )
+""",
+    1,
+)
+_SPLIT_ACQUIRE_SIGNATURE = (
+    "        _coordination_lock: File,\n    ) -> io::Result<WriterLockGuard> {\n",
+    "        _coordination_lock: CoordinationLockGuard,\n    ) -> io::Result<WriterLockGuard> {\n",
+    1,
+)
+# Upstream edits with the split thread-lock acquisition API.
+WRITER_LOCK_SPLIT_ACQUIRE_EDITS = (
+    WRITER_LOCK_UPSTREAM_EDITS[0],
+    _SPLIT_ACQUIRE_HEAD,
+    _SPLIT_ACQUIRE_REPAIR,
+    _SPLIT_ACQUIRE_SIGNATURE,
+    *WRITER_LOCK_UPSTREAM_EDITS[2:],
+)
+
+
 def adapt_writer_lock(baseline, source, upstream):
     """Carry lock fallbacks through upstream's bounded-wait coordination redesign."""
     redesign = "    fn open_coordination(&self) -> io::Result<File> {\n"
-    if (
-        redesign not in upstream
-        or redesign in baseline
-        or source == baseline
-        or "try_lock_exclusive_optional" not in source
-    ):
+    split_acquire = "    fn acquire_thread_lock(\n"
+    if source == baseline or "try_lock_exclusive_optional" not in source:
+        return source
+    if redesign in upstream and redesign not in baseline:
+        baseline_edits = WRITER_LOCK_BASELINE_EDITS
+        upstream_edits = WRITER_LOCK_UPSTREAM_EDITS
+    elif split_acquire in upstream and split_acquire not in baseline:
+        # The paired baseline already has bounded-wait coordination; upstream
+        # then split thread-lock acquisition and added a try-only repair path.
+        baseline_edits = WRITER_LOCK_UPSTREAM_EDITS
+        upstream_edits = WRITER_LOCK_SPLIT_ACQUIRE_EDITS
+    else:
         return source
     expected = baseline
-    for before, after, count in (
-        *WRITER_LOCK_COMMON_EDITS,
-        *WRITER_LOCK_BASELINE_EDITS,
-    ):
+    for before, after, count in (*WRITER_LOCK_COMMON_EDITS, *baseline_edits):
         if expected.count(before) != count:
             raise ValueError("unrecognized writer-lock baseline; refusing adaptation")
         expected = expected.replace(before, after)
     if source != expected:
         raise ValueError("unrecognized Termux writer-lock delta; refusing adaptation")
     adapted = upstream
-    for before, after, count in (
-        *WRITER_LOCK_COMMON_EDITS,
-        *WRITER_LOCK_UPSTREAM_EDITS,
-    ):
+    for before, after, count in (*WRITER_LOCK_COMMON_EDITS, *upstream_edits):
         if adapted.count(before) != count:
             raise ValueError("unrecognized writer-lock code; refusing adaptation")
         adapted = adapted.replace(before, after)

@@ -967,5 +967,98 @@ class DependencyAdditionTests(unittest.TestCase):
                     )
 
 
+class SplitWriterLockAndUpdateRefTests(unittest.TestCase):
+    UPSTREAM = "rust-v0.179.0-alpha.5.1"
+    SOURCE = "5cab66e64b533bb38ed9784f55d613a4e9745722"
+    BASELINE = "rust-v0.178.0"
+    WRITER = "codex-rs/rollout/src/writer_lock.rs"
+    CLI = "codex-rs/cli/src/main.rs"
+
+    def show(self, ref, path):
+        return subprocess.check_output(
+            ["git", "show", f"{ref}:{path}"], cwd=ROOT, stderr=subprocess.DEVNULL
+        ).decode()
+
+    def setUp(self):
+        try:
+            for ref in (self.UPSTREAM, self.SOURCE, self.BASELINE):
+                subprocess.check_output(
+                    ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+                    cwd=ROOT,
+                    stderr=subprocess.DEVNULL,
+                )
+        except subprocess.CalledProcessError:
+            self.skipTest("exact release refs are not available")
+        self.texts = [
+            self.show(ref, self.WRITER)
+            for ref in (self.BASELINE, self.SOURCE, self.UPSTREAM)
+        ]
+
+    def test_writer_lock_follows_split_thread_lock_acquisition(self):
+        baseline, source, upstream = self.texts
+        adapted = module.adapt_writer_lock(baseline, source, upstream)
+        self.assertIn("fn acquire_thread_lock(", adapted)
+        self.assertIn("_coordination_lock: CoordinationLockGuard,", adapted)
+        self.assertIn("try_lock_coordination_shared(", adapted)
+        # Repair scans must stay non-blocking on both lock types.
+        repair = adapted[adapted.index("fn try_acquire_for_repair") :]
+        repair = repair[: repair.index("fn acquire_thread_lock")]
+        self.assertIn("try_lock_coordination_shared", repair)
+        self.assertNotIn("wait_for_coordination", repair)
+        self.assertNotIn("file.try_lock_shared()", adapted)
+        self.assertEqual(module.adapt_writer_lock(baseline, source, source), source)
+        with self.assertRaises(ValueError):
+            module.adapt_writer_lock(baseline, source + "// edit\n", upstream)
+        # Already-checkpointed baselines stay untouched.
+        self.assertEqual(
+            module.adapt_writer_lock(baseline, baseline, upstream), baseline
+        )
+
+    def test_exact_refs_keep_update_helpers_and_upstream_changes(self):
+        env = dict(os.environ, TMPDIR=os.environ.get("TMPDIR", tempfile.gettempdir()))
+        result = subprocess.run(
+            [
+                "python3",
+                str(HELPER),
+                self.UPSTREAM,
+                self.SOURCE,
+                self.BASELINE,
+                ".github",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tree = result.stdout.strip()
+        cli = self.show(tree, self.CLI)
+        for expected in (
+            "async fn run_termux_update()",
+            "async fn update_cli_and_daemon(",
+            "run_update_action(action, /*cli_executable*/ None).await?;",
+            "server_startup",
+        ):
+            self.assertIn(expected, cli)
+        self.assertNotIn("<<<<<<<", cli)
+        writer = self.show(tree, self.WRITER)
+        self.assertIn("try_acquire_for_repair", writer)
+        self.assertIn("try_acquire_sibling_lock_dir", writer)
+        upstream_only = subprocess.check_output(
+            [
+                "git",
+                "diff",
+                "--name-only",
+                self.UPSTREAM,
+                tree,
+                "--",
+                "codex-rs/rollout/src/state_db.rs",
+            ],
+            cwd=ROOT,
+        )
+        self.assertEqual(upstream_only, b"")
+
+
 if __name__ == "__main__":
     unittest.main()
