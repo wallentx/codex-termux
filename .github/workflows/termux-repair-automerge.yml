@@ -1,0 +1,73 @@
+name: termux-repair-automerge
+
+on:
+  workflow_run:
+    workflows: [termux-release-tests]
+    types: [completed]
+    branches: ["wallentx/repair-*"]
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  statuses: read
+  pull-requests: read
+
+concurrency:
+  group: termux-repair-automerge-dev
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    if: >-
+      github.repository == 'wallentx/codex-termux' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.path == '.github/workflows/termux-release-tests.yml'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Only run the policy from the trusted default branch. No PR checkout,
+      # artifacts, caches or agent-provided code in this privileged workflow.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Check the repair publisher, tested commit and review state
+        id: policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/termux-repair-automerge.py
+      - name: Mint a token only for eligible repairs
+        if: steps.policy.outputs.pr != ''
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Refresh review and check state before merging
+        if: steps.policy.outputs.pr != ''
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/termux-repair-automerge.py
+      - name: Squash the tested repair when GitHub allows it
+        if: steps.latest.outputs.pr != '' && steps.latest.outputs.pr == steps.policy.outputs.pr
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ steps.latest.outputs.pr }}
+          HEAD_SHA: ${{ steps.latest.outputs.head_sha }}
+          BASE_SHA: ${{ steps.latest.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev" --jq .object.sha)"
+          if [[ "$current" != "$BASE_SHA" ]]; then
+            echo "dev advanced after validation; leaving the repair for review."
+            exit 0
+          fi
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --auto --match-head-commit "$HEAD_SHA"
