@@ -165,6 +165,7 @@ use codex_git_utils::SanitizedGitUrl;
 use codex_git_utils::get_git_origin_url;
 use codex_git_utils::get_git_repo_root;
 use codex_login::default_client::originator;
+use codex_protocol::approvals::SANDBOX_RETRY_APPROVAL_PREFIX;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
@@ -1850,15 +1851,20 @@ impl AnalyticsReducer {
                         .and_then(|network| network.enabled)
                         .unwrap_or(false);
                 let requested_additional_permissions = params.additional_permissions.is_some();
+                let is_retry = params
+                    .approval_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(SANDBOX_RETRY_APPROVAL_PREFIX));
                 let trigger = if is_stdin_review {
                     ReviewTrigger::Initial
                 } else if params.kind != CommandExecutionApprovalKind::HumanCommand
                     && params.approval_id.is_some()
+                    && !is_retry
                 {
                     ReviewTrigger::ExecveIntercept
                 } else if requested_network_access {
                     ReviewTrigger::NetworkPolicyDenial
-                } else if requested_additional_permissions {
+                } else if is_retry || requested_additional_permissions {
                     ReviewTrigger::SandboxDenial
                 } else {
                     ReviewTrigger::Initial
@@ -3176,6 +3182,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
         ThreadItemPayload::CommandExecution {
             id,
             sandbox_type,
+            executor_environment_id,
             plugin_id,
             script_path,
             source,
@@ -3210,6 +3217,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 CodexCommandExecutionEventRequest {
                     event_type: "codex_command_execution_event",
                     event_params: CodexCommandExecutionEventParams {
+                        executor_environment_id: executor_environment_id.clone(),
                         sandbox_backend: sandbox_type
                             .map(|sandbox| sandbox.as_metric_tag().to_string()),
                         model_slug: model_context.map(|context| context.model_slug.clone()),

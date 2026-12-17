@@ -3941,12 +3941,20 @@ async fn model_picker_refresh_preserves_dismissal_and_reasoning_submenu() {
 
 #[tokio::test]
 async fn model_picker_refresh_dismisses_empty_choices() {
-    for (explicit_all_models, reasoning_submenu) in
-        [(false, false), (true, false), (false, true), (true, true)]
-    {
+    for (explicit_all_models, reasoning_submenu, routing_refresh) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
         chat.thread_id = Some(ThreadId::new());
         let mut preset = get_available_model(&chat, "gpt-5.5");
+        if routing_refresh {
+            chat.clear_account_models(Some("openai"));
+            assert!(!chat.model_catalog.models().is_empty());
+        }
         chat.open_model_popup();
         if explicit_all_models {
             chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
@@ -3962,7 +3970,12 @@ async fn model_picker_refresh_dismisses_empty_choices() {
             preset.show_in_picker = false;
         }
         while rx.try_recv().is_ok() {}
-        apply_model_list_response(&mut chat, vec![preset]);
+        if routing_refresh {
+            apply_model_list_response(&mut chat, Vec::new());
+            assert!(chat.model_catalog.models().is_empty());
+        } else {
+            apply_model_list_response(&mut chat, vec![preset]);
+        }
         if reasoning_submenu {
             assert_eq!(render_bottom_popup(&chat, /*width*/ 80), before);
             chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
@@ -4666,18 +4679,59 @@ async fn feedback_selection_popup_snapshot() {
 }
 
 #[tokio::test]
+async fn cloud_feedback_requires_rendering_each_disclosure_page_before_sharing() {
+    let (mut chat, mut events, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let id = ThreadId::new();
+    chat.thread_id = Some(id);
+    chat.open_feedback_consent(
+        crate::app_event::FeedbackCategory::Bug,
+        crate::ThreadParamsMode::Cloud,
+    );
+    let mut pages = Vec::new();
+    for _ in 0..3 {
+        // Repeated presses between frames must not skip text or authorize sharing.
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('1'),
+            KeyCode::PageDown,
+            KeyCode::PageDown,
+        ] {
+            chat.handle_key_event(code.into());
+        }
+        assert!(!chat.no_modal_or_popup_active());
+        pages.push(super::helpers::render_bottom_popup_at_size(
+            &chat, /*width*/ 44, /*height*/ 4,
+        ));
+    }
+    assert_chatwidget_snapshot!("cloud_feedback_compact_consent", pages.join("\n\n"));
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event, AppEvent::OpenFeedbackNote {
+                consent: crate::app_event::FeedbackConsent::CloudHistory(thread), ..
+            } if thread == id
+        ))
+    );
+}
+
+#[tokio::test]
 async fn feedback_stops_before_collecting_a_note_when_no_destination_is_available() {
     use crate::ThreadParamsMode;
 
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = None;
     chat.open_feedback(ThreadParamsMode::Cloud);
     chat.config.feedback_enabled = false;
+    chat.thread_id = Some(ThreadId::new());
+    chat.open_feedback(ThreadParamsMode::Cloud);
     chat.open_feedback(ThreadParamsMode::Remote);
 
     assert!(chat.bottom_pane.no_modal_or_popup_active());
     let messages = lines_to_single_string(&drain_insert_history(&mut rx).concat());
     insta::assert_snapshot!(messages.trim(), @"
-    • Feedback is unavailable in Cloud threads.
+    • Open a Cloud thread to send feedback.
+
+    • Feedback uploads are disabled, and saving a ZIP requires a local app server.
 
     • Feedback uploads are disabled, and saving a ZIP requires a local app server.
     ");

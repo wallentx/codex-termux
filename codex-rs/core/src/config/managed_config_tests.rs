@@ -295,7 +295,7 @@ async fn transcript_audio_elastic_budget_loads_for_both_reviewers() {
     let sections = toml::Value::try_from(&policy.sections).unwrap();
     let home = TempDir::new().unwrap();
     let toml = format!(
-        "[features.guardianv2]\nsync_elastic_budgeting = true\nasync_elastic_budgeting = true\nsync_elastic_sections = {sections}"
+        "[features.guardianv2]\nsync_elastic_budgeting = true\nsync_elastic_sections = {sections}"
     );
     let cfg = toml::from_str(&toml).unwrap();
     let config = load_base_config_in_cwd(home.abs(), home.path(), cfg)
@@ -311,14 +311,11 @@ async fn transcript_audio_elastic_budget_loads_for_both_reviewers() {
 }
 
 #[tokio::test]
-async fn only_sync_uses_elastic_budgeting_by_default() {
+async fn both_reviewers_share_the_default_elastic_budget() {
     let config = super::test_config().await;
-    config
-        .guardian_sync_elastic_budget
-        .unwrap()
-        .validate()
-        .unwrap();
-    assert_eq!(config.guardian_async_elastic_budget, None);
+    let budget = config.guardian_sync_elastic_budget.unwrap();
+    budget.validate().unwrap();
+    assert_eq!(config.guardian_async_elastic_budget, Some(budget));
 }
 
 #[test_case::test_case("", codex_guardian_context::ContextBudgeting::Elastic; "default_capture")]
@@ -1084,6 +1081,7 @@ shell_tool = false
 #[test_case::test_case(Feature::Personality; "personality")]
 #[test_case::test_case(Feature::GuardianThreadContext; "guardian thread context")]
 #[test_case::test_case(Feature::Worktrees; "worktrees")]
+#[test_case::test_case(Feature::DeferEnvironmentContext; "defer environment context")]
 #[test_case::test_case(Feature::RealtimeConversation; "realtime conversation")]
 #[test_case::test_case(Feature::ShellZshFork; "shell zsh fork")]
 #[test_case::test_case(Feature::UnifiedExecZshFork; "unified exec zsh fork")]

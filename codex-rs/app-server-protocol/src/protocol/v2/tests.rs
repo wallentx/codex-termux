@@ -2245,6 +2245,7 @@ fn config_requirements_granular_allowed_approval_policy_is_marked_experimental()
             cli_auth_credentials_store: None,
             chatgpt_base_url: None,
             additional_developer_instructions: None,
+            workspace_announcements: None,
             allowed_approval_policies: Some(vec![AskForApproval::Granular {
                 sandbox_approval: true,
                 rules: true,
@@ -3571,6 +3572,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
     let command_item = TurnItem::CommandExecution(CommandExecutionItem {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: Some("launch-environment".to_string()),
         id: "exec-1".to_string(),
         plugin_id: Some("sample@openai-curated".to_string()),
         script_path: Some("scripts/run.py".to_string()),
@@ -3597,11 +3599,17 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
         duration: Some(Duration::from_millis(5)),
     });
 
+    let wire = serde_json::to_string(&command_item).expect("serialize core command");
+    assert!(!wire.contains("launch-environment"));
+    let command = ThreadItemPayload::from(command_item);
+    let wire = serde_json::to_string(&command).expect("serialize app-server command");
+    assert!(!wire.contains("launch-environment"));
     assert_eq!(
-        ThreadItemPayload::from(command_item),
+        command,
         ThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: Some("launch-environment".to_string()),
             id: "exec-1".to_string(),
             plugin_id: Some("sample@openai-curated".to_string()),
             script_path: Some("scripts/run.py".to_string()),

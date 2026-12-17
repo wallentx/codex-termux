@@ -69,6 +69,52 @@ fn write_config(codex_home: &TempDir, contents: &str) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_requirements_read_preserves_workspace_announcement_order_and_labels() -> Result<()>
+{
+    let codex_home = TempDir::new()?;
+    std::fs::write(
+        codex_home.path().join("requirements.toml"),
+        r#"
+[[workspace_announcements]]
+id = "maintenance"
+message = "Scheduled maintenance on Friday."
+title = "Upcoming downtime"
+button_label = "Dismiss"
+
+[[workspace_announcements]]
+id = "access"
+message = "Review the access policy."
+"#,
+    )?;
+    let mut app_server = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let request_id = app_server.send_config_requirements_read_request().await?;
+    let response: serde_json::Value =
+        timeout(DEFAULT_READ_TIMEOUT, app_server.read_response(request_id)).await??;
+
+    assert_eq!(
+        response["requirements"]["workspaceAnnouncements"],
+        json!([
+            {
+                "id": "maintenance",
+                "message": "Scheduled maintenance on Friday.",
+                "title": "Upcoming downtime",
+                "buttonLabel": "Dismiss"
+            },
+            {
+                "id": "access",
+                "message": "Review the access policy.",
+                "title": null,
+                "buttonLabel": null
+            },
+        ])
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_requirements_read_exposes_independent_speed_policy() -> Result<()> {
     for (fast_enabled, ultrafast_enabled) in
         [(false, false), (false, true), (true, false), (true, true)]

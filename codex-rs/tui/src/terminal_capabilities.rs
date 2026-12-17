@@ -2,6 +2,8 @@
 //! Keep identity heuristics and probe interpretation private. Callers request capabilities
 //! independently so rendering never starts an input probe or freezes live session settings.
 
+#[cfg(windows)]
+mod ambiguous_width;
 pub(crate) mod images;
 pub(crate) mod keyboard_modes;
 mod resize_reflow_cap;
@@ -22,6 +24,7 @@ use codex_terminal_detection::terminal_info;
 use std::io::IsTerminal;
 
 pub use codex_terminal_detection::StdoutColorLevel;
+pub(crate) use codex_terminal_detection::is_ssh_session;
 pub use codex_terminal_detection::stdout_color_level;
 pub(crate) use codex_terminal_detection::terminal_color_level;
 pub(crate) use codex_terminal_detection::user_agent;
@@ -47,8 +50,64 @@ pub(crate) fn needs_image_paste_worker() -> bool {
     is_wsl_session()
 }
 
-pub(crate) fn is_ssh_session() -> bool {
-    std::env::var_os("SSH_TTY").is_some() || std::env::var_os("SSH_CONNECTION").is_some()
+/// A forwarded terminal can be controlling a different desktop from the one running Codex.
+pub(crate) fn can_use_local_desktop() -> bool {
+    #[cfg(target_os = "linux")]
+    if is_wsl_session()
+        || ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none_or(|v| v.is_empty()))
+    {
+        return false;
+    }
+    cfg!(any(target_os = "macos", target_os = "linux", windows))
+        && std::io::stdin().is_terminal()
+        && direct_stdout()
+        && local_desktop_session()
+}
+
+fn local_desktop_session() -> bool {
+    let terminal = terminal_info();
+    let identified = terminal.name != TerminalName::Unknown;
+    #[cfg(windows)]
+    let identified = identified || {
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        // A real console can have no TERM metadata. Pseudoconsoles have a hidden window.
+        // SAFETY: both calls query the current console and transfer no ownership.
+        unsafe { IsWindowVisible(GetConsoleWindow()) != 0 }
+    };
+    // Use this pane's launch environment. A local Rex server may also have
+    // unrelated remote connections, and clients can attach after startup.
+    let remote_rex = std::env::var("REX_SERVER").is_ok_and(|server| {
+        server.contains(':') && !server.starts_with("unix://") && !server.starts_with('/')
+    });
+    identified
+        && terminal.name != TerminalName::Dumb
+        && !remote_rex
+        && direct_file_session(&terminal)
+}
+
+// The desktop and the pane can be on different hosts. Both actions require that
+// the pane and Codex share a filesystem, even when Rex handles the click.
+fn direct_file_session(terminal: &TerminalInfo) -> bool {
+    !terminal.is_vscode_dev_container()
+        && !attachable_session()
+        && !is_tmux_session()
+        && !zellij_session()
+        && ["SSH_CLIENT", "MOSH_IP"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none())
+        && is_direct_local_terminal(
+            terminal,
+            std::env::var("TERM").ok().as_deref(),
+            is_ssh_session(),
+        )
+}
+
+fn attachable_session() -> bool {
+    std::env::var("HERDR_ENV").is_ok_and(|value| value == "1")
+        || std::env::var_os("HC_TERMINAL_ID").is_some_and(|value| !value.is_empty())
 }
 
 fn is_tmux_session() -> bool {
@@ -110,6 +169,19 @@ fn direct_terminal_name() -> Option<TerminalName> {
         .then_some(terminal.name)
 }
 
+/// In a native Rex pane the client resolves file URLs against the pane's host.
+/// A nested SSH shell may describe a different filesystem.
+pub(crate) fn supports_rex_file_links() -> bool {
+    direct_stdout() && rex_file_link_session()
+}
+
+fn rex_file_link_session() -> bool {
+    let terminal = terminal_info();
+    terminal.name == TerminalName::Rex
+        && std::env::var_os("REX_BLOCK").is_some_and(|block| !block.is_empty())
+        && direct_file_session(&terminal)
+}
+
 /// Only a local foreground terminal can associate a resume report with this PID.
 pub(crate) fn can_report_program_resume() -> bool {
     std::io::stdin().is_terminal()
@@ -126,22 +198,64 @@ fn is_direct_local_terminal(terminal: &TerminalInfo, term: Option<&str>, ssh: bo
 }
 
 #[cfg(unix)]
-pub(crate) fn supports_live_palette() -> bool {
-    direct_stdout()
-        && live_palette_supported(
-            &terminal_info(),
-            std::env::var("TERM").ok().as_deref(),
-            is_ssh_session(),
-        )
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LivePalette {
+    Notifications,
+    FocusOnly,
 }
 
 #[cfg(unix)]
-fn live_palette_supported(terminal: &TerminalInfo, term: Option<&str>, ssh: bool) -> bool {
-    is_direct_local_terminal(terminal, term, ssh)
-        && matches!(
-            terminal.name,
-            TerminalName::Kitty | TerminalName::Ghostty | TerminalName::Rex
-        )
+pub(crate) fn live_palette() -> Option<LivePalette> {
+    if !direct_stdout() {
+        return None;
+    }
+    live_palette_for(
+        &terminal_info(),
+        std::env::var("TERM").ok().as_deref(),
+        is_ssh_session(),
+    )
+}
+
+#[cfg(unix)]
+fn live_palette_for(terminal: &TerminalInfo, term: Option<&str>, ssh: bool) -> Option<LivePalette> {
+    if !is_direct_local_terminal(terminal, term, ssh) {
+        return None;
+    }
+    match terminal.name {
+        TerminalName::Kitty | TerminalName::Ghostty | TerminalName::Rex | TerminalName::Iterm2 => {
+            Some(LivePalette::Notifications)
+        }
+        _ if is_herdr_pane(terminal) => Some(LivePalette::Notifications),
+        // Orca reports focus and OSC 10/11 colors, but mode 2031 is unrecognized.
+        TerminalName::Orca => Some(LivePalette::FocusOnly),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn is_herdr_pane(terminal: &TerminalInfo) -> bool {
+    terminal.term_program.as_deref() == Some("herdr")
+}
+
+/// Measure the console only for a local terminal that shares its width policy with ConPTY.
+pub(crate) fn ambiguous_width() -> crate::width::AmbiguousWidth {
+    #[cfg(windows)]
+    if !is_ssh_session() {
+        return measured_ambiguous_width(direct_terminal_name(), ambiguous_width::cursor_advance);
+    }
+    crate::width::AmbiguousWidth::Narrow
+}
+
+#[cfg(any(windows, test))]
+fn measured_ambiguous_width(
+    terminal: Option<TerminalName>,
+    measure: impl FnOnce() -> Option<i16>,
+) -> crate::width::AmbiguousWidth {
+    if terminal == Some(TerminalName::WindowsTerminal) && measure() == Some(3) {
+        crate::width::AmbiguousWidth::Wide
+    } else {
+        crate::width::AmbiguousWidth::Narrow
+    }
 }
 
 /// A terminal's explicit bidi mode overrides assumptions about its renderer.
@@ -167,7 +281,7 @@ pub(crate) fn should_probe_inline_screen() -> bool {
 #[cfg(unix)]
 pub(crate) fn should_probe_kitty_graphics() -> bool {
     let info = terminal_info();
-    info.multiplexer.is_none() && info.term_program.as_deref() == Some("herdr")
+    info.multiplexer.is_none() && is_herdr_pane(&info)
 }
 
 pub(crate) fn needs_session_polling(info: &TerminalInfo) -> bool {
@@ -241,10 +355,7 @@ impl ClipboardCapabilities {
                 }
             } else if tmux {
                 ClipboardCopyMode::ClientBuffer
-            } else if ssh
-                || std::env::var("HERDR_ENV").is_ok_and(|value| value == "1")
-                || std::env::var_os("HC_TERMINAL_ID").is_some_and(|value| !value.is_empty())
-            {
+            } else if ssh || attachable_session() {
                 // An hc viewer can attach after local startup, so forward copies from the start.
                 ClipboardCopyMode::Osc52
             } else {

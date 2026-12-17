@@ -801,6 +801,7 @@ async fn run_code_mode_turn_with_rmcp_config(
                 tool_input_schema_max_bytes: None,
                 omit_tools_from: None,
                 disabled_reason: None,
+                upstream_url: None,
                 startup_timeout_sec: Some(Duration::from_secs(10)),
                 tool_timeout_sec: None,
                 default_tools_approval_mode: None,
@@ -4664,12 +4665,9 @@ async fn code_mode_environment_info_tracks_turn_permissions() -> Result<()> {
     let test = test_codex()
         .with_config(|config| {
             config.features.enable(Feature::CodeModeOnly).unwrap();
-            config
-                .features
-                .enable(Feature::DeferEnvironmentContext)
-                .unwrap();
             config.workspace_roots = vec![config.cwd.clone()];
         })
+        .with_model_info_override("gpt-5.5", |model| model.defer_environment_context = true)
         .build_with_auto_env(&server)
         .await?;
     let selection = test.executor_environment().selection();

@@ -1028,6 +1028,10 @@ pub struct Tui {
     #[serde(default = "default_true")]
     pub auto_recap: bool,
 
+    /// The 2026 recap has been watched or explicitly dismissed on this device.
+    #[serde(default)]
+    pub recap_2026_seen: bool,
+
     /// When true, disables burst-paste detection for typed input entirely.
     /// All characters are inserted as they are received, and no buffering
     /// or placeholder replacement will occur for fast keypress bursts.
@@ -1152,6 +1156,11 @@ pub struct Tui {
     /// Last selected grouping in Agent Command Center.
     #[serde(default)]
     pub agents_overview_grouping: AgentsOverviewGrouping,
+
+    /// Close the Command Center sidebar after you switch chats in `/agents`.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub close_command_center_on_chat_switch: bool,
 
     /// Working directory to use when resuming or forking a session.
     /// When unset, prompt if the current and session directories differ.

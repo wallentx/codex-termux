@@ -687,12 +687,7 @@ impl App {
             self.add_agents_overview_error(error.to_string());
             return Ok(());
         }
-        if self
-            .threads
-            .overview
-            .pending_archives
-            .contains_key(&thread_id)
-        {
+        if self.threads.overview.blocks_open(&thread_id) {
             return Ok(());
         }
         if self
@@ -1180,8 +1175,16 @@ impl App {
             });
         self.threads.sidebars.remove(&None);
         self.threads.pending_realtime_speech_replay.clear();
-        self.threads.pending_realtime_transcript_replay.clear();
-        self.threads.realtime_replay_order.clear();
+        // A backend switch can reset twice, first while the outgoing view is still selected.
+        let replay = destination
+            .filter(|key| self.backend_registry.owner(key.thread_id) == Some(key.backend_id))
+            .map(|key| key.thread_id);
+        self.threads
+            .pending_realtime_transcript_replay
+            .retain(|id, _| Some(*id) == replay);
+        self.threads
+            .realtime_replay_order
+            .retain(|id| Some(*id) == replay);
         self.threads.pending_server_profiles.clear();
         self.threads.overview.activity.clear();
         let subscribed =
@@ -1571,7 +1574,7 @@ impl App {
         app_server: &mut AppServerSession,
         session_start_source: Option<ThreadStartSource>,
     ) -> Result<PreparedFreshSession> {
-        let (config, local_settings, choices) =
+        let (config, local_settings, mut choices) =
             crate::boxed_future!(self.load_new_session_config(app_server))
                 .await
                 .map_err(|err| {
@@ -1585,6 +1588,11 @@ impl App {
             Some((_, environment)) => CloudThreadStart::Saved(environment.id.clone()),
             None => CloudThreadStart::Project(self.backend_preference_context.local_cwd.as_deref()),
         };
+        let selected_profile = self.new_session_permission_selection();
+        // A same-directory picker edit supersedes selectors, retaining configured roots and rules.
+        if let Some(selection) = &selected_profile {
+            choices.apply_permission_selection(selection);
+        }
         let (started, thread) = crate::boxed_future!(app_server.start_thread_with_environment(
             crate::session_start::SessionStartConfig {
                 local_settings: &local_settings,
@@ -1602,6 +1610,12 @@ impl App {
         })?;
         self.claim_started_thread(app_server, started.session.thread_id)
             .await?;
+        if let Some(selection) = selected_profile {
+            self.threads
+                .overview
+                .selected_permission_profiles
+                .insert(started.session.thread_id, selection.profile_id);
+        }
         Ok(PreparedFreshSession {
             started,
             thread,
@@ -1700,7 +1714,7 @@ impl App {
         self.local_settings = local_settings;
         self.refresh_server_version_overview_notice(CODEX_CLI_VERSION);
         self.config = config;
-        self.remember_launch_permissions();
+        self.prepare_fresh_permission_overrides(/*preset*/ None);
 
         let name_error = if let Some(name) = new_thread_name {
             match app_server

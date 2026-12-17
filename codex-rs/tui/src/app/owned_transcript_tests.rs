@@ -362,10 +362,10 @@ async fn shortcut_action_list_leaves_room_for_the_owned_transcript() -> Result<(
       ? / esc close
     ");
 
-    assert!(
-        app.chat_widget
-            .handle_shortcut_view_key(KeyCode::Tab.into())
-    );
+    assert!(app.chat_widget.handle_shortcut_guide_event(
+        &TuiEvent::Key(KeyCode::Tab.into()),
+        /*guide_owns_input*/ true,
+    ));
     app.render_owned_transcript(&mut tui, size)?;
     let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
     let screen = buffer_text(buffer);
@@ -381,10 +381,10 @@ async fn shortcut_keyboard_fits_in_owned_transcript_at_80x24() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     attach_thread(&mut app, ThreadId::new());
     app.chat_widget.handle_key_event(KeyCode::Char('?').into());
-    assert!(
-        app.chat_widget
-            .handle_shortcut_view_key(KeyCode::Tab.into())
-    );
+    assert!(app.chat_widget.handle_shortcut_guide_event(
+        &TuiEvent::Key(KeyCode::Tab.into()),
+        /*guide_owns_input*/ true,
+    ));
 
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
@@ -1796,6 +1796,7 @@ async fn offline_backtrack_keeps_the_preview_and_draft_without_reverting() -> Re
 async fn slash_picker_overlays_history_without_moving_the_transcript_or_composer() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     attach_thread(&mut app, ThreadId::new());
+    app.chat_widget.set_model("gpt-test");
     app.chat_widget
         .set_status_line(Some("gpt-test default · /tmp/project".into()));
     app.local_settings.tui.animations = false;
@@ -1809,7 +1810,7 @@ async fn slash_picker_overlays_history_without_moving_the_transcript_or_composer
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-    for (width, height) in [(80, 14), (32, 14), (80, 7), (80, 5)] {
+    for (width, height) in [(80, 14), (32, 14), (32, 7), (80, 7), (80, 5)] {
         let size = Size::new(width, height);
         tui.terminal.resize(size)?;
         app.chat_widget.apply_external_edit(String::new());
@@ -1856,6 +1857,10 @@ async fn slash_picker_overlays_history_without_moving_the_transcript_or_composer
                 .lines()
                 .position(|line| line.contains("› /model"))
                 .expect("available rows show command matches");
+            assert!(
+                open_text.lines().nth(menu_y).unwrap().contains("gpt-test"),
+                "{open_text}"
+            );
             let prefix_len = menu_y * usize::from(width);
             assert_eq!(
                 &open.content()[..prefix_len],
@@ -2299,6 +2304,21 @@ async fn fullscreen_composer_mouse_copy_and_input_ownership() -> Result<()> {
     // A fresh composer click takes ownership away from the transcript selection.
     app.handle_owned_transcript_event(&mut tui, &mut server, &mouse(Down(Left), x, y))?;
     assert!(!app.transcript_view.has_active_interaction());
+    for kind in [Drag(Left), Up(Left)] {
+        app.handle_owned_transcript_event(&mut tui, &mut server, &mouse(kind, x + 5, y))?;
+    }
+    assert!(app.chat_widget.side_draft().1.edit_target().replaces_text());
+    crate::app::test_support::enable_side_retention(&mut app)?;
+    app.sidebar_mut()
+        .show(sidebar::SidebarContent::Chooser, sidebar::PaneFocus::Main);
+    let only = KeyEvent::from(KeyCode::Char('o'));
+    let leader = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    for key in [leader, only, only] {
+        Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key))).await?;
+    }
+    app.chat_widget.flush_pending_composer_input();
+    assert!(app.sidebar_is_hidden());
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "hellox world");
     app.chat_widget.apply_external_edit("/".into());
     assert!(!app.chat_widget.no_modal_or_popup_active());
     app.render_owned_transcript(&mut tui, size)?;

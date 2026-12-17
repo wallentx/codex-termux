@@ -223,6 +223,7 @@ mod session_start;
 mod session_state;
 mod shortcut_help;
 mod sidebar_chooser;
+mod sidebar_file;
 mod sidebar_image;
 mod sidebar_tab_strip;
 mod skills_helpers;
@@ -243,6 +244,7 @@ mod streaming;
 mod style;
 mod subscription;
 mod system_motion;
+mod system_sleep;
 mod task_mentions;
 mod temporary_structured_request;
 mod terminal_capabilities;
@@ -1182,6 +1184,7 @@ fn restore_terminal_before_fatal_exit() {
     if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
         let _ = tui::restore_after_exit();
     }
+    startup_recovery::print_migration_hint();
     startup_recovery::print_unsent_draft();
 }
 
@@ -1206,18 +1209,38 @@ pub async fn run_main(
     loader_overrides: LoaderOverrides,
     explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
 ) -> std::io::Result<AppExitInfo> {
+    #[cfg(not(target_os = "linux"))]
     system_motion::initialize().await;
     startup_recovery::scope(async move {
+        // The Linux portal can stall. Overlap its bounded lookup with validation and
+        // bootstrap loading, but join it before deriving any animation settings.
+        #[cfg(target_os = "linux")]
+        let mut motion = tokio::task::JoinSet::new();
+        #[cfg(target_os = "linux")]
+        motion.spawn(system_motion::initialize());
+        let motion_ready = async {
+            #[cfg(target_os = "linux")]
+            motion
+                .join_next()
+                .await
+                .transpose()
+                .map_err(std::io::Error::other)?;
+            Ok(system_motion::mode())
+        };
         // Startup retains a large future for the whole session. Keep it off callers' stacks,
         // which also need room to construct a replacement chat widget on `/new`.
-        match boxed_future!(startup_orchestration::run_main_inner(
+        let result = boxed_future!(startup_orchestration::run_main_inner(
             cli,
             arg0_paths,
             loader_overrides,
             explicit_remote_endpoint,
+            motion_ready,
         ))
-        .await
-        {
+        .await;
+        // An early return must cancel and drain the lookup without waiting for the portal.
+        #[cfg(target_os = "linux")]
+        motion.shutdown().await;
+        let result = match result {
             Err(err) if startup_draft::StartupCancelled::matches(&err) => {
                 Ok(AppExitInfo::default())
             }
@@ -1230,7 +1253,10 @@ pub async fn run_main(
                 Ok(info)
             }
             result => result,
-        }
+        };
+        // A canceled picker or a switch to Agents can skip chat entirely.
+        startup_recovery::print_migration_hint();
+        result
     })
     .await
 }
@@ -2230,6 +2256,7 @@ async fn run_ratatui_app(
         session_selection,
         resume_picker::SessionSelection::StartFresh
     ) && (cli.resume_last || cli.resume_picker || cli.resume_session_id.is_some())
+        && cli.initial_approval_preset.is_none()
         && let Some(warning) = add_dir_warning_message(
             &cli.add_dir,
             &config.permissions.effective_permission_profile(),
@@ -2239,13 +2266,12 @@ async fn run_ratatui_app(
         color_eyre::eyre::bail!("Error adding directories: {warning}");
     }
     let initial_permission_config = if let Some(preset) = &cli.initial_approval_preset {
-        let resuming = cli.resume_picker || cli.resume_last || cli.resume_session_id.is_some();
-        if resuming
-            && !matches!(
-                session_selection,
-                resume_picker::SessionSelection::Resume(_)
-            )
-        {
+        let resuming = matches!(
+            session_selection,
+            resume_picker::SessionSelection::Resume(_)
+        );
+        // Only a failed --last lookup should reject StartFresh. Esc requests it explicitly.
+        if cli.resume_last && !resuming {
             color_eyre::eyre::bail!("No conversation selected to resume with --approve-for-me.");
         }
         if resuming && app_server.thread_params_mode() != ThreadParamsMode::Embedded {
@@ -2467,6 +2493,7 @@ async fn run_ratatui_app(
 
     // Keep the large event-loop future out of the enclosing startup futures so session
     // transitions have enough stack headroom to rebuild configuration and the chat widget.
+    let mut daemon_update_task = None;
     let app_result = boxed_future!(App::run(
         &mut tui,
         initial_backends,
@@ -2494,6 +2521,7 @@ async fn run_ratatui_app(
         startup_hooks_browser,
         daemon_startup_warning,
         managed_daemon,
+        &mut daemon_update_task,
         startup_draft,
         managed_worktree,
         daemon_cli_executable,
@@ -2501,6 +2529,10 @@ async fn run_ratatui_app(
     .await;
 
     terminal_restore_guard.restore_silently();
+    // Finish any in-flight updater launch with terminal input already restored.
+    if let Some(task) = daemon_update_task {
+        let _ = task.await;
+    }
     codex_statsig::StatsigRuntime::finish(statsig).await;
     // Mark the end of the recorded session.
     session_log::log_session_end();

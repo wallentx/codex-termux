@@ -1521,6 +1521,7 @@ async fn start_command_execution_item(
                 id: item_id,
                 model_context: details.model_context.clone(),
                 sandbox_type: None,
+                executor_environment_id: None,
                 plugin_id: details.plugin_id.clone(),
                 script_path: details.script_path.clone(),
                 command: details.command.clone(),
@@ -1569,6 +1570,7 @@ async fn complete_command_execution_item(
         id: item_id,
         model_context: completion_item.model_context,
         sandbox_type: None,
+        executor_environment_id: None,
         plugin_id: completion_item.plugin_id,
         script_path: completion_item.script_path,
         command: completion_item.command,
@@ -2579,6 +2581,7 @@ mod tests {
                     ThreadItemPayload::CommandExecution {
                         model_context: None,
                         sandbox_type: None,
+                        executor_environment_id: None,
                         id: "cmd-1".to_string(),
                         plugin_id: completion_item.plugin_id.clone(),
                         script_path: completion_item.script_path.clone(),
@@ -2813,6 +2816,38 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "approved review should not complete the command item"
+        );
+
+        // A yielded command can need another review after its turn has ended.
+        thread_state
+            .lock()
+            .await
+            .take_turn_summary("turn-guardian-approved");
+        for status in [
+            GuardianAssessmentStatus::InProgress,
+            GuardianAssessmentStatus::Denied,
+        ] {
+            let mut retry = guardian_command_assessment(
+                "cmd-guardian-approved",
+                "turn-guardian-approved",
+                status,
+            );
+            retry.id = "sandbox-retry:second-review".into();
+            guardian_context
+                .apply_guardian_assessment_event(retry)
+                .await;
+        }
+        assert!(matches!(
+            recv_broadcast_notification(&mut rx).await?,
+            ServerNotification::ItemGuardianApprovalReviewStarted(_)
+        ));
+        assert!(matches!(
+            recv_broadcast_notification(&mut rx).await?,
+            ServerNotification::ItemGuardianApprovalReviewCompleted(_)
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "retry review must not complete the command"
         );
 
         thread_state

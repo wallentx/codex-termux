@@ -60,6 +60,7 @@ use tracing::warn;
 use crate::McpConfig;
 use crate::McpServerKey;
 use crate::binding::McpBinding;
+use crate::binding::McpBindingCatalog;
 use crate::binding::PreparedMcpCall;
 use crate::client_tool_catalog::CodexAppsToolSnapshot;
 use crate::connection_manager::BindingCatalogRevision;
@@ -82,10 +83,14 @@ use crate::tools::ToolInfo;
 pub enum McpStartupPolicy {
     /// Start configured servers when their task's MCP runtime is published.
     Eager,
+    /// Start eagerly but leave retry decisions to the caller of a one-shot Apps refresh.
+    EagerWithoutAppsReconnect,
     /// Defer cached stdio servers unless startup requires their live connection.
     DeferCachedStdio,
     /// Allow cached tools to satisfy startup for any eligible transport, including required servers.
     DeferCachedServers,
+    /// Restart only transiently rejected HTTP handshakes on the current runtime.
+    RetryFailedHttp,
 }
 
 /// Startup behavior for a host-requested MCP tool call.
@@ -104,6 +109,7 @@ pub struct McpToolCallResult {
 }
 
 /// Configuration and owning-thread state needed to materialize an MCP runtime.
+#[derive(Clone)]
 pub struct McpRuntimeInput {
     /// Policy source captured with the configuration and connections in this publication.
     pub network_policy_metadata: Option<Arc<dyn crate::NetworkPolicyMetadataProvider>>,
@@ -156,6 +162,7 @@ struct EventStreamCancellation {
 }
 
 struct PublishedMcpRuntime {
+    startup_input: Option<Arc<McpRuntimeInput>>,
     connections: Arc<McpConnectionSet>,
     config: Option<Arc<McpConfig>>,
     auth: Option<CodexAuth>,
@@ -241,7 +248,8 @@ impl PublishedMcpRuntime {
 struct CachedMcpBinding {
     model: Option<String>,
     catalog_revisions: HashMap<McpServerKey, BindingCatalogRevision>,
-    // Reuse a frozen binding while a model step or caller still needs it.
+    // Keep descriptions between turns. Only live callers retain execution handles.
+    catalog: Arc<McpBindingCatalog>,
     binding: Weak<McpBinding>,
 }
 
@@ -310,6 +318,7 @@ impl McpRuntime {
     pub fn empty(prefix_mcp_tool_names: bool) -> Self {
         Self {
             current: ArcSwap::from_pointee(PublishedMcpRuntime {
+                startup_input: None,
                 connections: Arc::new(McpConnectionSet::empty(prefix_mcp_tool_names)),
                 config: None,
                 auth: None,
@@ -429,6 +438,18 @@ impl McpRuntime {
         }
     }
 
+    /// Called under the host's refresh permit before the first model binding of a turn.
+    pub async fn retry_failed_http_startups(&self) {
+        let current = self.current.load_full();
+        if let Some(input) = &current.startup_input
+            && current.connections.has_due_http_retry()
+        {
+            let mut input = input.as_ref().clone();
+            input.startup_policy = McpStartupPolicy::RetryFailedHttp;
+            self.publish(input, /*reuse_previous*/ true).await;
+        }
+    }
+
     async fn publish(&self, input: McpRuntimeInput, reuse_previous: bool) {
         // Also cover callers which replace the runtime without Core's dirty-state machinery.
         self.invalidate_apps_tool_refresh();
@@ -482,6 +503,11 @@ impl McpRuntime {
         let ready_selected_capability_roots = input.ready_selected_capability_roots.clone();
         let environment_selections = Arc::clone(&input.runtime_context.environment_selections);
         let ready_environments = input.runtime_context.ready_environments.clone();
+        let startup_input = if input.startup_policy == McpStartupPolicy::RetryFailedHttp {
+            current.startup_input.clone()
+        } else {
+            Some(Arc::new(input.clone()))
+        };
         // Keep MCP startup state out of the caller's nested session-initialization future.
         let connections = Arc::new(
             Box::pin(McpConnectionSet::new(
@@ -529,6 +555,7 @@ impl McpRuntime {
                 .revoke_retired_ema(&connections);
         }
         self.current.store(Arc::new(PublishedMcpRuntime {
+            startup_input,
             connections,
             config: Some(config),
             auth,
@@ -605,7 +632,11 @@ impl McpRuntime {
             .await
     }
 
-    #[tracing::instrument(name = "mcp.binding.capture", skip_all, fields(cache_hit))]
+    #[tracing::instrument(
+        name = "mcp.binding.capture",
+        skip_all,
+        fields(cache_hit, catalog_reused)
+    )]
     async fn binding_from_published_runtime(
         current: Arc<PublishedMcpRuntime>,
         model: Option<&str>,
@@ -617,6 +648,7 @@ impl McpRuntime {
             .connections
             .stable_catalog_revisions(required_servers, required_plugins)
             .await;
+        let mut catalog = None;
         if let Some(catalog_revisions) = &stable_catalog_revisions {
             let cached = tracing::info_span!("mcp.binding.cache_lock_wait").in_scope(|| {
                 current
@@ -627,37 +659,57 @@ impl McpRuntime {
             if let Some(cached) = cached.as_ref()
                 && &cached.catalog_revisions == catalog_revisions
                 && cached.model.as_deref() == model
-                && let Some(binding) = cached.binding.upgrade()
             {
-                tracing::Span::current().record("cache_hit", true);
-                return Some(binding);
+                if let Some(binding) = cached.binding.upgrade() {
+                    tracing::Span::current().record("cache_hit", true);
+                    return Some(binding);
+                }
+                catalog = Some(Arc::clone(&cached.catalog));
             }
         }
 
-        // A binding built below is a miss even if a concurrent capture wins publication.
-        tracing::Span::current().record("cache_hit", false);
-        // Keep the instrumented catalog fan-out out of its callers' future layouts.
-        // The cache-hit path above does not need this allocation.
-        let (binding, cacheable) = Box::pin(current.connections.capture_binding_for_model(
-            model,
-            config,
-            current.plugins_available,
-            required_servers,
-            required_plugins,
-        ))
-        .await;
-        let binding = Arc::new(binding);
-        if !cacheable {
-            return Some(binding);
-        }
-        if let Some(catalog_revisions) = stable_catalog_revisions
-            && current
+        let binding = if let (Some(catalog), Some(revisions)) = (catalog, &stable_catalog_revisions)
+            && let Some(binding) = current
                 .connections
-                .stable_catalog_revisions(required_servers, required_plugins)
+                .rebind_catalog(
+                    catalog,
+                    revisions,
+                    &config,
+                    current.plugins_available,
+                    required_servers,
+                    required_plugins,
+                )
                 .await
-                .as_ref()
-                == Some(&catalog_revisions)
         {
+            tracing::Span::current().record("cache_hit", true);
+            tracing::Span::current().record("catalog_reused", true);
+            binding
+        } else {
+            tracing::Span::current().record("cache_hit", false);
+            // Keep the instrumented catalog fan-out out of callers' future layouts.
+            let (binding, cacheable) = Box::pin(current.connections.capture_binding_for_model(
+                model,
+                config,
+                current.plugins_available,
+                required_servers,
+                required_plugins,
+            ))
+            .await;
+            // A fresh capture can serve this step even if it cannot be cached.
+            if !cacheable
+                || stable_catalog_revisions.is_none()
+                || current
+                    .connections
+                    .stable_catalog_revisions(required_servers, required_plugins)
+                    .await
+                    != stable_catalog_revisions
+            {
+                return Some(Arc::new(binding));
+            }
+            binding
+        };
+        let binding = Arc::new(binding);
+        if let Some(catalog_revisions) = stable_catalog_revisions {
             let mut cached = current
                 .cached_binding
                 .lock()
@@ -672,6 +724,7 @@ impl McpRuntime {
             *cached = Some(CachedMcpBinding {
                 model: model.map(str::to_owned),
                 catalog_revisions,
+                catalog: Arc::clone(&binding.catalog),
                 binding: Arc::downgrade(&binding),
             });
         }
@@ -1450,6 +1503,7 @@ mod tests {
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,
+            upstream_url: None,
             startup_timeout_sec: None,
             tool_timeout_sec: None,
             default_tools_approval_mode: None,
@@ -1503,6 +1557,7 @@ mod tests {
             McpServerPermissions::Thread,
         );
         let published = Arc::new(PublishedMcpRuntime {
+            startup_input: None,
             connections: Arc::clone(&connections),
             config: Some(Arc::new(config)),
             auth: None,
@@ -1584,11 +1639,47 @@ mod tests {
         .expect("cached refreshed binding");
         assert!(Arc::ptr_eq(&refreshed, &repeated));
         let released = Arc::downgrade(&refreshed);
+        let catalog = Arc::downgrade(&refreshed.catalog);
         drop(refreshed);
         drop(repeated);
         assert!(
             released.upgrade().is_none(),
             "the runtime cache must not pin an unused binding"
+        );
+        let rebound = McpRuntime::binding_from_published_runtime(
+            Arc::clone(&published),
+            /*model*/ None,
+            /*required_servers*/ &[],
+            /*required_plugins*/ &HashSet::new(),
+        )
+        .await
+        .expect("rebound catalog");
+        assert!(Arc::ptr_eq(
+            &catalog.upgrade().expect("retained descriptions"),
+            &rebound.catalog
+        ));
+        let call = rebound
+            .prepare_call(
+                &crate::McpServerKey::unscoped(CODEX_APPS_MCP_SERVER_NAME),
+                "search",
+            )
+            .expect("rebound call");
+        call.call(
+            /*arguments*/ None, /*meta*/ None, /*timeout*/ None,
+        )
+        .await?;
+        let templates = rebound
+            .list_resource_templates(
+                &crate::McpServerKey::unscoped(CODEX_APPS_MCP_SERVER_NAME),
+                /*params*/ None,
+            )
+            .await?;
+        assert_eq!(
+            templates.resource_templates,
+            vec![rmcp::model::ResourceTemplate::new(
+                "test://{id}",
+                "test-template"
+            )]
         );
         Ok(())
     }
@@ -1596,6 +1687,7 @@ mod tests {
     #[tokio::test]
     async fn cached_bindings_are_scoped_to_the_published_runtime() {
         let published = Arc::new(PublishedMcpRuntime {
+            startup_input: None,
             connections: Arc::new(McpConnectionSet::empty(/*prefix_mcp_tool_names*/ true)),
             config: Some(Arc::new(crate::mcp::tests::test_mcp_config(
                 std::env::temp_dir(),

@@ -286,11 +286,13 @@ impl App {
             side = format!("Side {index}/{}", tabs.choices.len());
         }
         let parent_is_main = self.root_thread_id() == Some(parent_thread_id);
+        let saved_inline = scrollback && storage == SideChatStorage::Attached;
+        let suffix = if saved_inline { "" } else { " thread" };
         if parent_is_main {
-            label_parts.push("from main thread".to_string());
+            label_parts.push(format!("from main{suffix}"));
         } else {
             let parent_label = self.thread_label(parent_thread_id);
-            label_parts.push(format!("from parent thread ({parent_label})"));
+            label_parts.push(format!("from parent{suffix} ({parent_label})"));
         }
         if let Some(parent_status) = parent_status {
             label_parts.push(parent_status.label(parent_is_main).to_string());
@@ -299,6 +301,8 @@ impl App {
             && self.local_settings.workspace_enabled(&self.config)
         {
             "archive"
+        } else if saved_inline {
+            "stop & leave"
         } else {
             "close"
         };
@@ -345,6 +349,8 @@ impl App {
         self.side_retention_enabled(tui)
             && self.overlay.is_none()
             && (self.chat_widget.no_modal_or_popup_active()
+                // Clicking Command Center can leave a query or completion in the parked composer.
+                || self.workspace_center_owns_input()
                 // Replaying the parent may reopen a completion for its parked draft.
                 // The focused chooser hides it and owns the keystrokes.
                 || (self.panel_focus() == Some(sidebar::PaneFocus::Sidebar)
@@ -497,17 +503,12 @@ impl App {
                 && !self.transcript_view.owns_interaction_key(key)
                 && side.storage == SideChatStorage::Attached
             {
-                if let Err(err) = sidebar_close::request(
-                    self,
-                    tui,
-                    app_server,
-                    target,
-                    sidebar_close::Action::Archive,
-                )
-                .await
-                {
-                    self.chat_widget.add_error_message(err.to_string());
-                }
+                let guard = crate::activation_key_guard::ActivationKeyGuard::for_task_action(
+                    KeyBinding::from_event(key),
+                    Instant::now(),
+                );
+                sidebar_close::confirm_archive(self, target).await;
+                self.chat_widget.set_view_transition_key_guard(guard);
                 return true;
             }
             if self

@@ -312,7 +312,7 @@ impl ChatComposer {
                 ],
             );
         }
-        if let Some(label) = &self.footer.side_conversation_context_label {
+        if let Some(label) = self.visible_side_conversation_context_label() {
             let kind = if self.side_conversation_active {
                 Side
             } else {
@@ -337,14 +337,8 @@ impl ChatComposer {
         }
         if can_navigate && !self.is_in_paste_burst() {
             let empty = mode == FooterMode::ComposerEmpty;
-            if empty && self.agents_navigation_available() {
-                hints.add(
-                    Agents,
-                    [shortcut(
-                        key_hint::plain(KeyCode::Left).into(),
-                        " for agents",
-                    )],
-                );
+            if empty && let Some(key) = self.agents_navigation_hint() {
+                hints.add(Agents, [shortcut(key.into(), " for agents")]);
             }
             let escape = KeyEvent::from(KeyCode::Esc);
             if let Some(key) = options.stream_interrupt_key

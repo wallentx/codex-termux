@@ -149,6 +149,8 @@ impl PreparedConversation {
         {
             frame.set_cursor_style(bottom.cursor_style(bottom_area));
             frame.set_cursor_position(position);
+        } else {
+            chat_widget.park_approval_cursor(frame, bottom_area);
         }
         if chat_widget.no_modal_or_popup_active() {
             frame.image_placements.extend(view.image_placements());
@@ -537,6 +539,11 @@ impl App {
                 tui_link_position.filter(|_| self.chat_widget.no_modal_or_popup_active());
             self.transcript_view
                 .paint_document_links(frame.buffer, link_pointer);
+            self.paint_rex_links(
+                frame.buffer,
+                &frames,
+                conversation_available && self.chat_widget.no_modal_or_popup_active(),
+            );
             match &self.conversation_frame.sidebar {
                 Some(sidebar::SidebarLayout::Chat(panes)) => {
                     let watch_only = self.docked_agent().is_some_and(|(_, id)| {
@@ -567,7 +574,6 @@ impl App {
                             frame,
                             &self.local_settings,
                             &self.keymap,
-                            &frames,
                             watch_only,
                         );
                         if let Some(local_workspace) = local_workspace {
@@ -610,6 +616,12 @@ impl App {
                         {
                             frame.cursor_position = Some(cursor);
                         }
+                        sidebar_targets.extend(
+                            doc.path_actions
+                                .targets
+                                .iter()
+                                .map(|&(action, area)| (SidebarTarget::File(action), area)),
+                        );
                     } else if let Some(creation) =
                         self.sidebar().and_then(|pane| pane.creation.as_ref())
                     {
@@ -805,7 +817,9 @@ impl App {
             }
             if let Some(point) = pointer {
                 for &(target, area) in &sidebar_targets {
-                    if matches!(target, SidebarTarget::Footer(_)) && area.contains(point) {
+                    if matches!(target, SidebarTarget::Footer(_) | SidebarTarget::File(_))
+                        && area.contains(point)
+                    {
                         frame.buffer.set_style(
                             area,
                             crate::style::hover_style(crate::style::quiet_workspace_style()),
@@ -1003,6 +1017,10 @@ impl App {
             .map(|offer| HyperlinkLine::from(offer.compact_hint()));
         let hint = prepared.composer_hint.as_ref().or(compact.as_ref());
         let rows = &mut self.agents_overview.cloud_rows;
+        let waiting = self
+            .thread_views
+            .current_key()
+            .is_some_and(|key| rows.preparing(key));
         let reader = preview_reader(rows, &self.thread_views, &self.config, &self.keymap.pager);
         let thread_view = self.thread_views.current_mut();
         let chat_widget = &thread_view.chat_widget;
@@ -1096,6 +1114,7 @@ impl App {
             needs_redraw = false;
         }
         view.finish_collapse_layout(&thread_view.transcript_cells);
+        let connecting = chat_widget.cloud_connection_pending();
         let mut welcome = None;
         let mut welcome_tick = None;
         let settings = &self.local_settings.tui;
@@ -1121,11 +1140,21 @@ impl App {
                     ..view.remaining_area()
                 },
                 frame.buffer,
-                composer.filter(|_| welcome.is_none() && settings.effects.welcome),
+                composer.filter(|_| !connecting && welcome.is_none() && settings.effects.welcome),
                 MotionMode::from_animations_enabled(self.local_settings.tui.animations),
             );
+        if connecting && reader.is_none() && thread_view.transcript_cells.is_empty() && waiting {
+            use ratatui::layout::Constraint::Length;
+            let region = transcript_area.centered(Length(18), Length(3));
+            let mut label = ratatui::widgets::Paragraph::new("Loading…").centered();
+            if region.height == 3 && region.width >= 12 {
+                label = label.block(ratatui::widgets::Block::bordered());
+            }
+            ratatui::style::Stylize::dim(label).render(region, frame.buffer);
+        }
         // Revocable history belongs only to this frame, never to scrollback or exports.
         if let Some(reader) = reader {
+            reader.set_presentation(view.is_detailed(), chat_widget.history_render_mode());
             reader.render_body(transcript_area, frame.buffer);
         }
         bottom.render(bottom_area, frame.buffer);
@@ -1231,7 +1260,7 @@ impl App {
         {
             query.into()
         } else {
-            let hints = sidebar_document::footer::reading_hints(
+            let hints = sidebar_document::footer::reading_hints::<()>(
                 &self.keymap,
                 sidebar_document::footer::PagerHints::SingleKeys,
                 /*link*/ None,

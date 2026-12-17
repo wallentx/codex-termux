@@ -5,6 +5,7 @@ use super::App;
 use super::agents_overview_view::AgentsOverviewView;
 use super::agents_overview_view::StartingTask;
 use super::sidebar::PaneFocus;
+use super::sidebar::SidebarPane;
 use crate::activation_key_guard::ActivationKeyGuard;
 use crate::activation_key_guard::ActivationKeySuppression;
 use crate::app_event::AppEvent;
@@ -28,6 +29,7 @@ use crossterm::event::MouseEventKind;
 use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
+use uuid::Uuid;
 
 pub(super) fn dispatch_docked_key(
     view: &mut AgentsOverviewView,
@@ -128,8 +130,13 @@ impl Workspace {
         }
     }
 
+    pub(super) fn dock_id(&self) -> Option<Uuid> {
+        self.focus?;
+        self.view.as_ref()?.dock_id
+    }
+
     pub(super) fn replace_view(&mut self, mut view: AgentsOverviewView) {
-        view.hosted_in_dock = true;
+        view.dock_id = Some(self.dock_id().unwrap_or_else(Uuid::new_v4));
         if self.focus == Some(Pane::Conversation)
             && let Some(previous) = &self.view
         {
@@ -204,6 +211,20 @@ impl App {
             && !self.chat_widget.has_active_view()
     }
 
+    pub(super) fn can_hide_all_sidebars(&self) -> bool {
+        if !self.main_composer_shortcut_available() {
+            return false;
+        }
+        let workspace = &self.agents_overview.workspace;
+        if self.workspace_center_owns_input() {
+            return workspace
+                .view
+                .as_ref()
+                .is_some_and(|view| view.can_return_to_chat);
+        }
+        workspace.is_open() || self.sidebar().is_some_and(SidebarPane::can_hide)
+    }
+
     pub(super) fn workspace_chat_area(&self, viewport: Rect) -> Rect {
         if self.agents_overview.workspace.is_open()
             || self
@@ -253,6 +274,14 @@ impl App {
         self.cancel_pending_key_chord();
     }
 
+    pub(super) async fn close_command_center(&mut self, tui: &mut Tui, server: &AppServerSession) {
+        self.agents_overview.workspace.focus = None;
+        self.focus_workspace_composer(tui);
+        self.conversation_frame = Default::default();
+        self.cancel_cloud_inventory_refresh(server).await;
+        self.leave_reconnect_overview();
+    }
+
     pub(super) async fn handle_workspace_key(
         &mut self,
         tui: &mut Tui,
@@ -262,6 +291,10 @@ impl App {
         if self.cancel_dot_open(tui, app_server, &key).await {
             tui.frame_requester().schedule_frame();
             return;
+        }
+        // A dock can stay mounted while the composer switches Vim mode.
+        if self.agents_overview.view().vim_enabled != self.chat_widget.composer_is_vim_enabled() {
+            self.repaint_agents_overview();
         }
         if self.should_recover_vim_insert_escape(tui, key)
             && let Some(view) = &mut self.agents_overview.workspace.view
@@ -315,11 +348,19 @@ impl App {
             if bindings.open_agents.is_pressed(key) || bindings.focus_pane_left.is_pressed(key) {
                 return;
             }
+            if bindings.hide_all_sidebars.is_pressed(key)
+                && Box::pin(self.handle_side_focus_key(tui, app_server, key)).await
+            {
+                return;
+            }
         }
         let Some(view) = &mut self.agents_overview.workspace.view else {
             return;
         };
         if !view.owns_nested_input() && self.keymap.app.select_transcript.is_pressed(key) {
+            if !view.can_return_to_chat {
+                return;
+            }
             self.focus_workspace_composer(tui);
             self.begin_transcript_selection();
         } else {
@@ -348,9 +389,7 @@ impl App {
                 dispatch_docked_key(view, &mut thread_view.chat_widget, key, activation);
             }
             if view.is_complete() {
-                self.agents_overview.workspace.focus = None;
-                self.focus_workspace_composer(tui);
-                self.conversation_frame = Default::default();
+                self.close_command_center(tui, app_server).await;
             }
         }
         tui.frame_requester().schedule_frame();
