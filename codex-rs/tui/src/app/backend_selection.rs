@@ -49,7 +49,10 @@ impl App {
                 .get(&owner.thread(thread_id))
                 .is_some_and(ThreadInputState::has_unsent_input)
             || matches!(self.threads.overview.dispatched_requests.get(&thread_id), Some(requests) if !requests.is_empty())
-            || matches!(overview.pins_by_backend.get(&owner), Some(Some(pins)) if pins.contains(&thread_id))
+            || overview
+                .pins_by_backend
+                .get(&owner)
+                .is_some_and(|pins| pins.ids(self, owner).any(|id| *id == thread_id))
             || matches!(self.threads.overview.threads.get(&thread_id), Some(Some(row)) if row.name.is_some() || !row.preview.is_empty() || matches!(row.status, ThreadStatus::Active { .. }))
         {
             self.threads.overview.unused_startup_thread = None;
@@ -637,7 +640,7 @@ impl App {
     }
 
     // Both create and resume call this after the destination thread is ready.
-    async fn switch_backend_context(
+    pub(super) async fn switch_backend_context(
         &mut self,
         tui: &mut tui::Tui,
         backends: &mut BackendSessions,
@@ -717,11 +720,15 @@ impl App {
             return;
         };
         self.bind_backend_workspace(destination, cwd);
+        self.bind_account(destination, bootstrap);
+    }
+
+    pub(super) fn bind_account(&mut self, host: &AppServerSession, bootstrap: AppServerBootstrap) {
         self.chat_widget.statusline_blocked_by_policy =
             bootstrap.required_statusline_enabled == Some(false);
         self.model_catalog = Arc::new(
             ModelCatalog::new(bootstrap.available_models, bootstrap.catalog_provider)
-                .for_backend(destination.backend_id(), &mut self.provider_writes)
+                .for_backend(host.backend_id(), &mut self.provider_writes)
                 .with_collaboration_modes(bootstrap.collaboration_modes),
         );
         self.feedback_audience = bootstrap.feedback_audience;
@@ -761,18 +768,21 @@ impl App {
         target: SessionTarget,
     ) -> futures::future::LocalBoxFuture<'a, Result<AppRunControl>> {
         Box::pin(async move {
+            // The resume picker also uses this path. Only finish a selection
+            // for the task the dock was opening before the handoff.
+            let owner = target.backend_id;
+            let opening = self.agents_overview.view().opening_task;
+            let selection = opening
+                .filter(|task| {
+                    task.thread_id == target.thread_id && self.workspace_center_owns_input()
+                })
+                .map(|task| self.docked_selection(task.thread_id));
             if self.overview_selected_index().is_some()
                 && matches!(
-                    self.backend_registry.request_handle(target.backend_id),
+                    self.backend_registry.request_handle(owner),
                     Some(AppServerRequestHandle::Cloud(_))
                 )
-                && let Some(thread) = self
-                    .threads
-                    .overview
-                    .threads
-                    .get(&target.thread_id)
-                    .and_then(Option::as_ref)
-                    .or_else(|| self.threads.overview.search_matches.get(&target.thread_id))
+                && let Some(thread) = self.threads.overview.listed(target.thread_id)
             {
                 let title = super::agents_overview_view::display_title(thread).to_owned();
                 self.begin_cloud_open(tui, target.clone(), title)?;
@@ -781,6 +791,13 @@ impl App {
                 .resume_backend_session_inner(tui, backends, target)
                 .await;
             self.finish_cloud_open(tui);
+            if let Some(selection) = selection
+                && matches!(result, Ok(AppRunControl::Continue))
+                && self.selected_backend_id() == owner
+                && let Some(server) = backends.session(owner)
+            {
+                self.finish_docked_selection(tui, server, selection).await;
+            }
             result
         })
     }

@@ -28,6 +28,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use crossterm::event::Event;
+use crossterm::event::MouseEventKind;
 use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tokio_stream::Stream;
@@ -39,6 +40,8 @@ use super::TuiEvent;
 #[cfg(unix)]
 use super::palette_source::PaletteSource;
 use super::size_monitor::SizeMonitor;
+#[cfg(unix)]
+use crate::terminal_capabilities::LivePalette;
 
 /// Result type produced by an event source.
 pub type EventResult = std::io::Result<Event>;
@@ -158,6 +161,15 @@ impl<S: EventSource + Default> EventBroker<S> {
         self.pause().discard_lookahead();
     }
 
+    pub(super) fn pause_for_input_drain(&self) {
+        let mut state = self.pause();
+        state.discard_lookahead();
+        #[cfg(unix)]
+        if let Some(palette) = &mut state.palette {
+            palette.before_input_drain();
+        }
+    }
+
     fn pause(&self) -> std::sync::MutexGuard<'_, BrokerInput<S>> {
         if let Some(monitor) = &self.size_monitor {
             monitor.set_active(/*active*/ false);
@@ -183,11 +195,14 @@ impl<S: EventSource + Default> EventBroker<S> {
         super::windows_console::prepare_input_handoff(handoff)?;
         #[cfg(unix)]
         if let Some(palette) = &mut state.palette {
-            palette.handoff(crate::terminal_probe::DEFAULT_TIMEOUT)?;
-            // A key decoded while waiting for the marker belongs to the old
-            // screen. In particular, Enter must never submit the edited draft.
-            // On timeout the caller resumes with those keys still available.
-            crossterm::event::discard_buffered_input()?;
+            if palette.needs_handoff() {
+                palette.handoff(crate::terminal_probe::DEFAULT_TIMEOUT)?;
+                // Keys decoded while waiting belong to the old screen. On timeout
+                // the caller resumes with those keys still available.
+                crossterm::event::discard_buffered_input()?;
+            } else {
+                palette.request_refresh();
+            }
         }
         state.discard_lookahead();
         Ok(())
@@ -271,7 +286,7 @@ impl EventBroker {
         }
     }
 
-    pub(super) fn enable_palette_source(&self, frames: super::FrameRequester) {
+    pub(super) fn enable_palette_source(&self, frames: super::FrameRequester, mode: LivePalette) {
         let mut state = self
             .state
             .lock()
@@ -280,7 +295,7 @@ impl EventBroker {
             if matches!(state.source, EventBrokerState::Running(_)) {
                 state.source = EventBrokerState::Start;
             }
-            state.palette = Some(PaletteSource::new(frames));
+            state.palette = Some(PaletteSource::new(frames, mode));
         }
     }
 }
@@ -327,6 +342,12 @@ impl EventSource for CrosstermEventSource {
 
 // Bound the amount of input consumed before the event loop can service a draw or backend event.
 const MAX_DRAG_REPORTS_PER_POLL: usize = 64;
+
+// A pane can report wheel input independently of capture. Keep scrolling, but
+// discard queued button events that could resume a cancelled pointer gesture.
+fn should_forward_mouse(kind: MouseEventKind, capture_disabled: bool) -> bool {
+    !capture_disabled || matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+}
 
 fn is_left_drag(event: &Event) -> bool {
     matches!(event, Event::Mouse(mouse) if mouse.kind == crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left))
@@ -623,9 +644,10 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
                 self.terminal_focused.store(false, Ordering::Relaxed);
                 Some(TuiEvent::FocusLost)
             }
-            // A report queued before capture stopped can precede the cleanup draw.
-            Event::Mouse(_) if super::mouse_capture_disabled() => None,
-            Event::Mouse(mouse) => Some(TuiEvent::Mouse(mouse)),
+            Event::Mouse(mouse) => {
+                should_forward_mouse(mouse.kind, super::mouse_capture_disabled())
+                    .then_some(TuiEvent::Mouse(mouse))
+            }
         }
     }
 
@@ -678,7 +700,6 @@ mod tests {
     use crossterm::event::KeyEvent;
     use crossterm::event::KeyModifiers;
     use crossterm::event::MouseEvent;
-    use crossterm::event::MouseEventKind;
     use pretty_assertions::assert_eq;
     use std::task::Context;
     use std::task::Poll;
@@ -768,6 +789,22 @@ mod tests {
         let (draw_tx, draw_rx) = broadcast::channel(1);
         let terminal_focused = Arc::new(AtomicBool::new(true));
         (broker, handle, draw_tx, draw_rx, terminal_focused)
+    }
+
+    #[test]
+    fn wheel_scrolls_without_capture_but_queued_gestures_are_ignored() {
+        use MouseEventKind as Kind;
+        use crossterm::event::MouseButton::Left;
+
+        let mut reports = vec![
+            Kind::Down(Left),
+            Kind::ScrollUp,
+            Kind::Drag(Left),
+            Kind::ScrollDown,
+            Kind::Up(Left),
+        ];
+        reports.retain(|kind| should_forward_mouse(*kind, /*capture_disabled*/ true));
+        assert_eq!(reports, [Kind::ScrollUp, Kind::ScrollDown]);
     }
 
     #[tokio::test]

@@ -126,6 +126,7 @@ pub(crate) struct TranscriptView {
     live_key: Option<(u16, ActiveCellTranscriptKey)>,
     live_continuation: bool,
     area: Rect,
+    content: RenderContent,
     last_rendered_width: u16,
     prompt_header_target: Option<(Rect, EntryKey)>,
     suppressed_prompt_header: Option<prompt_header::SuppressedHeader>,
@@ -178,6 +179,7 @@ impl Default for TranscriptView {
             live_key: None,
             live_continuation: false,
             area: Rect::default(),
+            content: RenderContent::Transcript,
             last_rendered_width: 0,
             prompt_header_target: None,
             suppressed_prompt_header: None,
@@ -298,6 +300,7 @@ impl TranscriptView {
             .is_some_and(|row| row.layout.width != area.width);
         self.prepare_width(area.width);
         self.area = area;
+        self.content = content;
         self.normalize_selection(cells);
         if resized {
             self.reveal_copy_context(cells);
@@ -317,12 +320,13 @@ impl TranscriptView {
         {
             self.reveal_select_cursor(cells);
         }
-        if let Some(key) = self.disclosure.anchor_control.take()
+        if let Some((key, control_offset)) = self.disclosure.anchor_control.take()
             && let Position::Reading(mut anchor) = self.position
             && anchor.key == key
             && let Some(layout) = self.layout(cells, anchor.index)
             && let Some(row) = layout.disclosure_row()
         {
+            let row = row + control_offset;
             anchor.offset = layout.position_at(row, /*column*/ 0);
             anchor.row_bias = layout.row_for_offset(anchor.offset) as isize - row as isize;
             self.position = Position::Reading(anchor);
@@ -465,7 +469,7 @@ impl TranscriptView {
         {
             self.extend_selection(pointer.x, pointer.y);
         }
-        self.tail_visible = match content {
+        self.tail_visible = match self.content {
             RenderContent::Transcript => self.current_tail_is_visible(current_cells),
             // Documents have immutable chunks and no hidden reasoning or live tail.
             RenderContent::Document => !self.document_has_rows_below(cells),
@@ -498,6 +502,39 @@ impl TranscriptView {
         Some((row, link))
     }
 
+    fn document_regions(&self) -> impl Iterator<Item = (&VisibleRow, &TerminalHyperlink, Rect)> {
+        let area = self.area;
+        (area.top()..area.bottom())
+            .zip(&self.visible)
+            .flat_map(move |(y, row)| {
+                let (inset, links) = row.layout.row_links(row.row).unwrap_or((0, &[]));
+                links
+                    .iter()
+                    .filter(|link| link.is_document())
+                    .filter_map(move |link| {
+                        let columns = (inset + link.columns.start)
+                            ..(inset + link.columns.end).min(usize::from(area.width));
+                        (!columns.is_empty()).then(|| {
+                            (
+                                row,
+                                link,
+                                Rect::new(
+                                    area.x + columns.start as u16,
+                                    y,
+                                    columns.len() as u16,
+                                    1,
+                                ),
+                            )
+                        })
+                    })
+            })
+    }
+
+    pub(crate) fn visible_document_links(&self) -> impl Iterator<Item = (Rect, &str)> {
+        self.document_regions()
+            .map(|(_, link, area)| (area, link.destination.as_str()))
+    }
+
     pub(crate) fn paint_document_links(&self, buf: &mut Buffer, pointer: Option<ScreenPosition>) {
         let Some((hit_row, hit_link)) = pointer
             .filter(|_| self.document_links && !self.has_active_interaction())
@@ -506,34 +543,14 @@ impl TranscriptView {
         else {
             return;
         };
-        for (y, row) in (self.area.top()..self.area.bottom()).zip(&self.visible) {
-            if row.key != hit_row.key {
-                continue;
-            }
-            let Some((inset, links)) = row.layout.row_links(row.row) else {
-                continue;
-            };
-            for link in links.iter().filter(|link| link.is_document()) {
-                if !(std::ptr::eq(hit_link, link) && hit_row.row == row.row
+        for (row, link, area) in self.document_regions() {
+            if row.key == hit_row.key
+                && (std::ptr::eq(hit_link, link) && hit_row.row == row.row
                     || hit_link.markdown_source.is_some()
                         && hit_link.markdown_source == link.markdown_source
                         && hit_link.destination == link.destination)
-                {
-                    continue;
-                }
-                let columns = (inset + link.columns.start)
-                    ..(inset + link.columns.end).min(usize::from(self.area.width));
-                if !columns.is_empty() {
-                    buf.set_style(
-                        Rect::new(
-                            self.area.x + columns.start as u16,
-                            y,
-                            columns.len() as u16,
-                            1,
-                        ),
-                        ratatui::style::Style::default().bold(),
-                    );
-                }
+            {
+                buf.set_style(area, ratatui::style::Style::default().bold());
             }
         }
     }
@@ -621,7 +638,14 @@ impl TranscriptView {
             let bidi_layout = self.bidi_layout;
             self.sync_live_layout(width, key, |width| {
                 let lines = bidi::session_lines(auxiliary(width), bidi_layout);
-                Some(row.layout(width, expanded, lines))
+                Some(row.layout(
+                    width,
+                    expanded,
+                    active,
+                    lines,
+                    bidi_layout,
+                    /*first_open*/ false,
+                ))
             })
         } else {
             let mode = self.mode;
@@ -885,6 +909,11 @@ impl TranscriptView {
         if self.history == TranscriptHistoryState::LoadingBeginning {
             // Keep the in-flight page, but let the user's new navigation supersede the jump.
             self.history = TranscriptHistoryState::LoadingOlder;
+        }
+        if let Some(mode) = &mut self.select_mode
+            && mode.yank == Some(select_mode::PendingYank::Beginning)
+        {
+            mode.yank = None;
         }
     }
 

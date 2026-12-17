@@ -106,6 +106,7 @@ pub struct UnifiedExecRuntime<'a> {
 }
 
 pub(crate) struct UnifiedExecAttempt {
+    pub(crate) launch_started_at_ms: i64,
     pub(crate) command_approval: CommandApproval,
     pub(crate) process: UnifiedExecProcess,
     pub(crate) metrics_sidecar: Option<PluginMetricsSidecar>,
@@ -231,6 +232,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest<'_>, UnifiedExecAttempt> for UnifiedExec
         attempt: &SandboxAttempt<'_>,
         ctx: &ToolCtx,
     ) -> Result<UnifiedExecAttempt, ToolError> {
+        let launch_started_at_ms = crate::turn_timing::now_unix_timestamp_ms();
         let prepared = req.prepared;
         let base_command = &prepared.resolved.command;
         let requested_shell = &prepared.resolved.shell.shell;
@@ -650,23 +652,21 @@ impl<'a> ToolRuntime<UnifiedExecRequest<'_>, UnifiedExecAttempt> for UnifiedExec
         if prepared.completion_timeout.is_none() && ctx.cancellation_token.is_cancelled() {
             return Err(ToolError::Codex(CodexErr::TurnAborted));
         }
-        let process = self
-            .manager
-            .open_session_with_exec_env(
-                req.process_id,
-                ctx,
-                request,
-                managed_network,
-                req.exec_server_env_config.clone(),
-                req.shell_snapshot.clone(),
-                windows_sandbox_proxy_settings_mode,
-                prepared,
-            )
-            .await;
+        let launch = self.manager.open_session_with_exec_env(
+            req.process_id,
+            ctx,
+            request,
+            managed_network,
+            req.exec_server_env_config.clone(),
+            req.shell_snapshot.clone(),
+            windows_sandbox_proxy_settings_mode,
+            prepared,
+        );
         let mut process =
-            with_launch_failure_events(process, prepared, ctx, &mut self.command_approval).await?;
+            with_launch_failure_events(launch, req, ctx, &mut self.command_approval).await?;
         process._shell_snapshot = shell_snapshot;
         Ok(UnifiedExecAttempt {
+            launch_started_at_ms,
             command_approval: std::mem::take(&mut self.command_approval),
             process,
             metrics_sidecar,

@@ -23,6 +23,7 @@ use crate::protocol::v2::PatchApplyStatus;
 use crate::protocol::v2::PatchChangeKind;
 use crate::protocol::v2::ThreadItemPayload;
 use codex_protocol::ThreadId;
+use codex_protocol::approvals::SANDBOX_RETRY_APPROVAL_PREFIX;
 use codex_protocol::parse_command::ParsedCommand;
 use codex_protocol::protocol::ApplyPatchApprovalRequestEvent;
 use codex_protocol::protocol::ExecCommandBeginEvent;
@@ -99,6 +100,7 @@ pub fn build_command_execution_begin_item(payload: &ExecCommandBeginEvent) -> Th
     ThreadItemPayload::CommandExecution {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         id: payload.call_id.clone(),
         plugin_id: payload.plugin_id.clone(),
         script_path: payload.script_path.clone(),
@@ -127,6 +129,7 @@ pub fn build_command_execution_end_item(payload: &ExecCommandEndEvent) -> Thread
     ThreadItemPayload::CommandExecution {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         id: payload.call_id.clone(),
         plugin_id: payload.plugin_id.clone(),
         script_path: payload.script_path.clone(),
@@ -189,13 +192,16 @@ fn command_actions_for_path_uri(parsed_cmd: &[ParsedCommand], cwd: &PathUri) -> 
 ///
 /// Currently this only synthesizes [`ThreadItem::CommandExecution`] for
 /// [`GuardianAssessmentAction::Command`] and [`GuardianAssessmentAction::Execve`].
-/// Stdin reviews are child approvals and must not change the parent item lifecycle.
+/// Stdin and sandbox retries review an existing command. Core supplies its result.
 pub fn build_item_from_guardian_event(
     assessment: &GuardianAssessmentEvent,
     status: CommandExecutionStatus,
 ) -> Option<ThreadItemPayload> {
     match &assessment.action {
         GuardianAssessmentAction::Command { command, cwd, .. } => {
+            if assessment.id.starts_with(SANDBOX_RETRY_APPROVAL_PREFIX) {
+                return None;
+            }
             let id = assessment.target_item_id.as_ref()?;
             let command = command.clone();
             let command_actions = vec![CommandAction::Unknown {
@@ -205,6 +211,7 @@ pub fn build_item_from_guardian_event(
                 id: id.clone(),
                 model_context: assessment.model_context.clone(),
                 sandbox_type: None,
+                executor_environment_id: None,
                 plugin_id: assessment.plugin_id.clone(),
                 script_path: assessment.script_path.clone(),
                 command,
@@ -245,6 +252,7 @@ pub fn build_item_from_guardian_event(
                 id: id.clone(),
                 model_context: assessment.model_context.clone(),
                 sandbox_type: None,
+                executor_environment_id: None,
                 plugin_id: assessment.plugin_id.clone(),
                 script_path: assessment.script_path.clone(),
                 command,

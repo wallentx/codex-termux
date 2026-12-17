@@ -257,6 +257,13 @@ impl TranscriptView {
         self.dot_focus.is_some()
     }
 
+    pub(crate) fn end_dot_navigation(&mut self) {
+        if self.dot_focus.take().is_some() {
+            self.cancel_beginning();
+            self.close_search_after_select_mode();
+        }
+    }
+
     pub(crate) fn focus_dot_entry(&mut self, cells: &[Arc<dyn HistoryCell>], index: usize) {
         if let Some(focus) = Focus::at(cells, index) {
             self.hold_position();
@@ -345,9 +352,7 @@ impl TranscriptView {
             && ((code == Char('c') && mods == KeyModifiers::CONTROL)
                 || (plain && matches!(code, Esc | Char('q'))))
         {
-            self.cancel_beginning();
-            self.dot_focus = None;
-            self.close_search_after_select_mode();
+            self.end_dot_navigation();
             return Some(ViewAction::ExitSelectMode);
         }
         let snapshot = self.snapshot_cells();
@@ -558,6 +563,15 @@ impl TranscriptView {
         } else if focus.is_none() {
             self.reply_focus?;
             "Replies · Esc back".into()
+        } else if self.select_cursor_link().is_some() {
+            let full = format!(
+                "Select text · Enter open link · v mark · arrows move · c copy{reply} · Esc back"
+            );
+            if unicode_width::UnicodeWidthStr::width(full.as_str()) <= usize::from(width) {
+                full
+            } else {
+                format!("Enter open link · c copy{reply} · v mark · Esc back")
+            }
         } else if self.select_mode.is_some() {
             format!("Select text · v mark · arrows move · c copy{reply} · Esc back")
         } else if self.reply_focus.is_some() && width < 60 {

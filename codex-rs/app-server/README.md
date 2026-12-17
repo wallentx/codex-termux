@@ -185,11 +185,11 @@ reason to distinguish shutdown from other invalid requests.
 
 # Thread read state (experimental)
 
-Local durable ordinary user threads expose a `readState` on the
+Local durable user threads and agent-created chats (`agent_created_thread`) expose a `readState` on the
 `thread/read` response. `thread/list` returns `readStates`, a map from eligible
 thread IDs on the returned page to their receipts. Null (or absent on older servers)
 means durable read state is unavailable; a missing map entry means that row is
-ineligible. Ephemeral, not-yet-persisted, service and product-owned threads are
+ineligible. Ephemeral, not-yet-persisted, service and other product-owned threads are
 ineligible. Shared `Thread` objects, including search and lifecycle responses,
 carry no receipts. After start, resume or fork, use `thread/read` to obtain the
 current receipt.
@@ -320,12 +320,20 @@ Use `thread/metadata/update` for later changes. This preference does not select
 
 With `experimentalApi`, a client preparing a thread for later use can pass
 `daybreakProgramPropagationEnrolled: false` to `thread/start` to opt that root
-out of Daybreak propagation. A managed requirement to enable propagation takes
-precedence. Omitted, null, or true uses the configured enrollment rule.
+out of the propagation experiment. A managed requirement to enable propagation
+takes precedence. Omitted, null, or true uses the configured enrollment rule.
 `thread.daybreakProgramPropagationEnrolled` reports actual enrollment for the
 live thread, including in the start response and `thread/started` notification.
 Stored metadata alone yields null. Reusing the same live session preserves its
 enrollment. Starting a new session from storage yields false.
+
+With `daybreak_program_propagation` enabled, automatic goal turns use the
+thread’s current `daybreakEnabled` setting regardless of enrollment, including
+after a restart. If the model requires Daybreak, the turn uses it without
+changing the thread setting. Otherwise, the server selects the program when
+the setting is unset. Native subagents inherit the choice used by the goal
+turn that spawned them. The original turn’s `cyberAccessProgram` does not
+carry over to later goal turns.
 
 # Application network policy
 
@@ -391,6 +399,23 @@ App-server does not persist this selection.
 discovery finds no project-root marker, Git checkout, or project-local `.codex`
 directory. Starting a task there does not preapprove project configuration added
 later. Existing trust decisions and permission checks for projects are unchanged.
+
+## Isolated dynamic tools (experimental)
+
+For a fresh reviewer, send `thread/start` with `isolatedDynamicTools: true`,
+`ephemeral: true`, `environments: []`, explicit `baseInstructions` and
+`developerInstructions`, and only standalone functions in `dynamicTools`.
+Omit capability roots. Configured prompt files must load normally, but their
+contents and local instructions stay out of the thread's model context.
+It does not grant project trust. Startup fails if a local setting disables
+managed hooks or a required hook cannot run.
+
+The thread keeps its tools and managed hooks for its lifetime. Start a fresh
+thread for each review so it picks up changes to managed hooks.
+Wait for `isolatedDynamicTools: true` in the response before sending evidence
+through `turn/start`. These threads reject `review/start` because it launches a delegate.
+They also reject `thread/resume`, including a rollout path that names the live thread.
+Older servers may ignore the request field.
 
 # Review delivery
 
@@ -579,6 +604,21 @@ refuses to initialize a session on this device, even with a remote executor.
 This blocks `thread/start` and `thread/resume` for unloaded threads. Clients
 can still display saved history with `thread/read` and `includeTurns: true`.
 The startup check does not revoke sessions that are already loaded.
+
+## Workspace announcements
+
+`configRequirements/read` returns the effective `[[workspace_announcements]]`
+entries from managed requirements in `requirements.workspaceAnnouncements`.
+Each entry has a stable `id` and a `message`. The list preserves file order.
+Treat a missing or null list as no configured announcements.
+
+Admins can set `title` and `button_label` independently in `requirements.toml`.
+The response exposes them as `title` and `buttonLabel`. Use the client's default
+text for each missing or null field. `buttonLabel` only sets the text of the
+dismiss button, not its action.
+
+`message` can contain up to 500 Unicode characters. `title` and `button_label`
+can each contain up to 100. All three must be nonblank when provided.
 
 ## Model provider admission
 
@@ -922,8 +962,8 @@ process control and custom output caps do not apply to MXC.
 
 ### Gateway OAuth sign-in
 
-A provider can obtain its gateway token through browser OAuth or a credential
-export command. Clients with a gateway sign-in UI set
+A provider can obtain its gateway token through browser sign-in, device
+authorization, or a credential export command. Clients with a gateway sign-in UI set
 `initialize.capabilities.explicitGatewayOauth: true`, complete initialization, and
 successfully call `account/gatewayOAuth/read` before sending authenticated requests,
 including startup `model/list` and inference requests. Repeat this probe on each
@@ -954,11 +994,18 @@ access and reject HTTP redirects. After an inference HTTP 401 or a rejected
 WebSocket upgrade with status 401, Codex clears the cached export and reruns
 the command once for the retry.
 
-Clients that omit the capability or set it to `false`, including the TUI, retain
-automatic browser authorization after initialization. Startup credential reads
+Clients that omit the capability or set it to `false`, including the TUI, allow
+automatic browser authorization after initialization. If the provider supports
+device authorization and the app-server environment prefers it, the request
+fails immediately with sign-in instructions instead. Startup credential reads
 cannot open a browser before initialization. Explicit opt-in is shared by gateway
 managers using the same home and network configuration within the process and
 cannot be undone by a later connection that omits the capability.
+
+To recover in the TUI, start `codex` with the same provider, sign in, and retry
+the request. If sign-in doesn't start for `[model_providers.<id>.gateway_oauth]`,
+run `codex --no-daemon`. This lets Codex open a browser available to the current
+terminal even when the shared daemon is headless.
 
 - `account/gatewayOAuth/read` returns the selected `providerId`,
   `providerName`, `required`, `supportsDeviceAuth`, `status`, and `error`. `required` indicates that this

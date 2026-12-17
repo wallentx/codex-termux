@@ -385,6 +385,10 @@ pub enum ThreadItemPayload {
         #[serde(skip)]
         #[schemars(skip)]
         #[ts(skip)]
+        executor_environment_id: Option<String>,
+        #[serde(skip)]
+        #[schemars(skip)]
+        #[ts(skip)]
         model_context: Option<codex_protocol::items::ModelInvocationContext>,
         id: String,
         /// Trusted first-party plugin id when this command resolves to one plugin script.
@@ -1020,6 +1024,7 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                     id: command.id,
                     model_context: command.model_context,
                     sandbox_type: command.sandbox_type,
+                    executor_environment_id: command.executor_environment_id,
                     plugin_id: command.plugin_id,
                     script_path: command.script_path,
                     command: presentation.command,
@@ -1702,7 +1707,8 @@ pub struct CommandExecutionRequestApprovalParams {
     pub started_at_ms: i64,
     /// Unique identifier for this specific approval callback.
     ///
-    /// For regular shell/unified_exec approvals, this is null.
+    /// A regular initial command approval uses null. A sandbox retry keeps
+    /// the same `itemId` and gets its own opaque `approvalId`.
     ///
     /// For zsh-exec-bridge subcommand approvals, multiple callbacks can belong to
     /// one parent `itemId`, so `approvalId` is a distinct opaque callback id

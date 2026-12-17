@@ -7822,6 +7822,16 @@ class WindowsWorldWritableWarningNotification(BaseModel):
     sample_paths: Annotated[list[str], Field(alias="samplePaths")]
 
 
+class WorkspaceAnnouncement(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    button_label: Annotated[str | None, Field(alias="buttonLabel")] = None
+    id: str
+    message: str
+    title: str | None = None
+
+
 class WorkspaceMessageType(Enum):
     headline = "headline"
     announcement = "announcement"
@@ -13981,6 +13991,13 @@ class ConfigRequirements(BaseModel):
     models: ModelsRequirements | None = None
     otel: OtelRequirements | None = None
     sqlite_home: Annotated[str | None, Field(alias="sqliteHome")] = None
+    workspace_announcements: Annotated[
+        list[WorkspaceAnnouncement] | None,
+        Field(
+            alias="workspaceAnnouncements",
+            description="Managed workspace announcements in display order.",
+        ),
+    ] = None
 
 
 class ConfigRequirementsReadResponse(BaseModel):

@@ -3,9 +3,10 @@
 use crate::CodexThread;
 use crate::StartThreadOptions;
 use crate::ThreadManager;
+use crate::agent::helper_daybreak::SavedChoiceSource;
 use crate::agent::helper_daybreak::SavedIntent;
 use crate::agent::helper_daybreak::saved_choice;
-use crate::agent::helper_daybreak::turn::HelperTurnAdmission;
+use crate::agent::helper_daybreak::turn::DaybreakTurnAdmission;
 use crate::agent::next_thread_spawn_depth;
 use crate::agent::types::SpawnAgentOptions;
 use crate::agent::types::SpawnProgramSource;
@@ -264,7 +265,10 @@ async fn native_spawn_captures_the_saved_choice(
             !path.exists(),
             "parent rollout should still be unmaterialized"
         );
-        assert_eq!(saved_choice(&root.thread.session).await, Ok(pending));
+        assert_eq!(
+            saved_choice(&root.thread.session, SavedChoiceSource::Helper).await,
+            Ok(pending)
+        );
     }
     root.thread
         .start_or_steer_turn(
@@ -326,7 +330,7 @@ async fn native_spawn_captures_the_saved_choice(
             .new_turn_with_default_settings(
                 "constructed".into(),
                 NewTurnContextOptions {
-                    helper_admission: HelperTurnAdmission::capture(&child.session),
+                    daybreak_admission: DaybreakTurnAdmission::for_helper(&child.session),
                     ..Default::default()
                 },
             )
@@ -559,7 +563,7 @@ async fn copied_program_rechecks_the_spawning_turn_owner() {
 }
 
 #[tokio::test]
-async fn goal_daybreak_retains_saved_choice_without_leaking_to_foreground() {
+async fn goal_daybreak_follows_saved_choice_without_leaking_to_foreground() {
     let home = tempdir().expect("create test home");
     let blue = CyberAccessProgram::DaybreakBlue;
     let red = CyberAccessProgram::DaybreakRed;
@@ -573,15 +577,15 @@ async fn goal_daybreak_retains_saved_choice_without_leaking_to_foreground() {
         home.path().to_owned(),
     );
     let root = manager
-        .start_thread(StartThreadOptions::new(config))
+        .start_thread(StartThreadOptions {
+            prevent_daybreak_program_propagation_enrollment: true,
+            ..StartThreadOptions::new(config.clone())
+        })
         .await
         .expect("start root");
     let thread = &root.thread;
     save_choice(thread, /*enabled*/ true).await;
-    let saved = thread.capture_saved_goal_daybreak().await;
-    assert!(saved.is_some());
 
-    save_choice(thread, /*enabled*/ false).await;
     thread
         .start_or_steer_turn(
             TurnInputRequest::user_input(text()).on_start(TurnStartOptions {
@@ -602,7 +606,7 @@ async fn goal_daybreak_retains_saved_choice_without_leaking_to_foreground() {
     };
     assert_eq!(
         thread
-            .start_goal_turn_if_idle(goal_request(), saved.clone())
+            .start_goal_turn_if_idle(goal_request())
             .await
             .unwrap(),
         crate::StartIfIdleSubmission::NotSubmitted {
@@ -615,11 +619,38 @@ async fn goal_daybreak_retains_saved_choice_without_leaking_to_foreground() {
         .abort_all_tasks(TurnAbortReason::Interrupted)
         .await;
     thread
-        .start_goal_turn_if_idle(goal_request(), saved.clone())
+        .start_goal_turn_if_idle(goal_request())
         .await
         .unwrap();
     let continuation = admitted_turn(&mut turns, thread).await;
     assert_eq!(continuation.cyber_access_program, Some(blue));
+
+    // The child inherits the goal turn's choice even if the picker changes before spawn.
+    save_choice(thread, /*enabled*/ false).await;
+    let child = spawn_child(
+        &manager,
+        &config,
+        thread,
+        &continuation,
+        SpawnProgramSource::ParentTurn,
+    )
+    .await
+    .unwrap();
+    let child_turn = admitted_turn(&mut turns, &child).await;
+    assert_eq!(child_turn.cyber_access_program, Some(blue));
+    child.shutdown_and_wait().await.unwrap();
+
+    thread
+        .session
+        .abort_all_tasks(TurnAbortReason::Interrupted)
+        .await;
+    thread
+        .start_goal_turn_if_idle(goal_request())
+        .await
+        .unwrap();
+    let continuation = admitted_turn(&mut turns, thread).await;
+    assert!(!thread.daybreak_program_propagation_enrolled());
+    assert_eq!(continuation.cyber_access_program, Some(standard));
 
     thread
         .session
@@ -646,7 +677,7 @@ async fn goal_daybreak_retains_saved_choice_without_leaking_to_foreground() {
         .abort_all_tasks(TurnAbortReason::Interrupted)
         .await;
     thread
-        .start_goal_turn_if_idle(goal_request(), saved)
+        .start_goal_turn_if_idle(goal_request())
         .await
         .expect("admit and reject old owner's program before sampling");
     let switched = admitted_turn(&mut turns, thread).await;
@@ -657,6 +688,78 @@ async fn goal_daybreak_retains_saved_choice_without_leaking_to_foreground() {
         .expect("guard old owner's choice")
         .validate()
         .expect_err("account switch invalidates old preference");
-    assert!(error.to_string().contains("account for this goal"));
+    assert!(
+        error
+            .to_string()
+            .contains("saved Daybreak choice has changed")
+    );
     thread.shutdown_and_wait().await.expect("shut down root");
+}
+
+#[test_case::test_case(true, CyberAccessProgram::DaybreakBlue; "daybreak")]
+#[test_case::test_case(false, CyberAccessProgram::Standard; "standard")]
+#[tokio::test]
+async fn nested_helper_uses_resolved_program_when_catalog_metadata_is_missing(
+    enabled: bool,
+    expected: CyberAccessProgram,
+) -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let (mut config, manager, mut turns) = paused_helpers(
+        home.path(),
+        Some(vec![
+            CyberAccessProgram::DaybreakBlue,
+            CyberAccessProgram::Standard,
+        ]),
+    )
+    .await;
+    let root = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await?;
+    save_choice(&root.thread, enabled).await;
+    root.thread
+        .start_or_steer_turn(TurnInputRequest::user_input(text()))
+        .await?;
+    let root_turn = admitted_turn(&mut turns, &root.thread).await;
+    let child = spawn_child(
+        &manager,
+        &config,
+        &root.thread,
+        &root_turn,
+        SpawnProgramSource::ParentTurn,
+    )
+    .await?;
+    let worker = admitted_turn(&mut turns, &child).await;
+    assert_eq!(worker.cyber_access_program, Some(expected));
+
+    config.model = Some("uncatalogued-helper".to_owned());
+    let nested = spawn_child(
+        &manager,
+        &config,
+        &child,
+        &worker,
+        SpawnProgramSource::ParentTurn,
+    )
+    .await?;
+    let nested_turn = admitted_turn(&mut turns, &nested).await;
+    assert!(nested_turn.model_info().available_access_programs.is_none());
+    assert_eq!(nested_turn.cyber_access_program, Some(expected));
+    assert_eq!(
+        crate::agent::helper_daybreak::turn::explicit_program_for_spawn(&nested_turn),
+        None
+    );
+
+    save_choice(&nested, !enabled).await;
+    nested
+        .session
+        .abort_all_tasks(TurnAbortReason::Interrupted)
+        .await;
+    nested
+        .start_or_steer_turn(TurnInputRequest::user_input(text()))
+        .await?;
+    let local = admitted_turn(&mut turns, &nested).await;
+    assert_eq!(local.cyber_access_program, None);
+    nested.shutdown_and_wait().await?;
+    child.shutdown_and_wait().await?;
+    root.thread.shutdown_and_wait().await?;
+    Ok(())
 }

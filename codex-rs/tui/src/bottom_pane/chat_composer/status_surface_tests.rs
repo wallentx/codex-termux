@@ -895,6 +895,42 @@ fn active_side_action_keeps_plan_expanded_on_the_other_row() {
 }
 
 #[test]
+fn saved_side_shortcuts_follow_input_availability() {
+    let mut composer = composer();
+    composer.set_side_conversation_active(/*active*/ true);
+    let saved = "Side 1/1 from main · ctrl+/ to cycle · ctrl+c to stop & leave";
+    composer.set_side_conversation_context_label(Some(saved.to_string()));
+    composer.set_restricted_input_mode(Some(RestrictedInputMode::Disconnected));
+    composer.set_footer_hint_override(Some(vec![("ctrl+c".into(), "quit".into())]));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains("quit"));
+    assert!(text.contains("Side 1/1 from main"));
+    assert!(!text.contains("to cycle"));
+    assert!(!text.contains("stop & leave"));
+
+    composer.set_restricted_input_mode(/*mode*/ None);
+    composer.set_footer_hint_override(Some(vec![("Connecting to Cloud…".into(), String::new())]));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains("Side 1/1 from main"));
+    assert!(!text.contains("to cycle"));
+    assert!(!text.contains("stop & leave"));
+
+    composer.set_footer_hint_override(/*items*/ None);
+    composer.set_restricted_input_mode(Some(RestrictedInputMode::UnavailableThread));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains(saved));
+
+    composer.set_restricted_input_mode(/*mode*/ None);
+    composer.set_disable_paste_burst(/*disabled*/ false);
+    let now = std::time::Instant::now();
+    composer.handle_input_basic_with_time(KeyCode::Char('x').into(), now);
+    assert!(composer.prepare_typing_preview(now));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains("to cycle"));
+    assert!(!text.contains("stop & leave"));
+}
+
+#[test]
 fn oversized_goal_yields_to_an_eligible_whole_hint_with_status_disabled() {
     let mut composer = composer();
     composer.set_status_line_enabled(/*enabled*/ false);
@@ -936,7 +972,13 @@ fn shortcut_help_stays_above_the_prompt_and_bottom_status() {
         (80, Some(12), 0, None),
     ] {
         if height == Some(24) {
-            assert!(composer.handle_shortcut_view_key(KeyCode::Tab.into()));
+            assert_eq!(
+                composer.handle_shortcut_guide_event(
+                    &crate::tui::TuiEvent::Key(KeyCode::Tab.into()),
+                    /*guide_owns_input*/ true,
+                ),
+                (true, true)
+            );
         }
         let (text, cursor) = render_with_height(&composer, width, /*footer*/ None, height);
         let rows: Vec<_> = text.lines().collect();

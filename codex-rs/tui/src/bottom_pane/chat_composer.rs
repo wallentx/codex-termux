@@ -24,6 +24,7 @@
 //! Shortcut help opens a grouped action list above the composer and can switch to a keyboard.
 //! Its close hint replaces the final shortcuts row so input and persistent status stay anchored.
 //! Escape dismisses visible shortcut help before editing, transcript backtracking, or interruption.
+//! A paste that creates a draft dismisses the guide just like typing.
 //! Fullscreen limits the composer height; wheel browsing preserves the caret until editor input.
 //! Transcript interactions borrow the hint footer through `ComposerRenderOptions`;
 //! its resolved presentation drives height, painting, and the focused cursor together.
@@ -60,13 +61,16 @@
 //!
 //! # Key Event Routing
 //!
-//! Plain Left opens agents from an empty, active composer connected to a local daemon or remote App Server.
+//! Move Left (including Vim Normal h) opens agents from an empty, active composer.
 //! Explicit editor remaps take precedence.
 //! Most key handling goes through [`ChatComposer::handle_key_event`], which dispatches to a
 //! popup-specific handler if a popup is visible and otherwise to
 //! [`ChatComposer::handle_key_event_without_popup`]. After every handled key, we call
 //! [`ChatComposer::sync_popups`] so UI state follows the latest buffer/cursor.
 //! The composer submit shortcut remains active while slash-argument suggestions are open.
+//! A server-name target opens the argument popup before inventory arrives. Tab accepts a
+//! selection without replacing later lines or stays in the popup when there is no match.
+//! Escape resumes ordinary key routing.
 //! A pending backend handoff uses the basic editor and paste detection while holding submission.
 //! Redraws preserve the paste detector's window so trailing keys stay with the outgoing composer.
 //! Fresh Vim drafts start in Insert; Normal `/` and `?` search the composer.
@@ -667,8 +671,10 @@ impl ChatComposerConfig {
 }
 
 pub(crate) struct ChatComposer {
+    enhanced_keys_supported: bool,
     draft: DraftState,
-    popups: PopupState,
+    // Session switches rebuild the composer on the production stack.
+    popups: Box<PopupState>,
     pub(super) picker_usage: PickerUsage,
     app_event_tx: AppEventSender,
     history: ChatComposerHistory,
@@ -784,8 +790,9 @@ impl ChatComposer {
         let default_keymap = RuntimeKeymap::defaults();
 
         let mut this = Self {
+            enhanced_keys_supported,
             draft: DraftState::new(default_keymap.clone()),
-            popups: PopupState::default(),
+            popups: Box::default(),
             picker_usage: PickerUsage::default(),
             app_event_tx,
             history: ChatComposerHistory::new(),
@@ -1089,12 +1096,14 @@ impl ChatComposer {
         });
     }
 
-    pub fn set_service_tier_commands(
+    pub fn set_model_commands(
         &mut self,
+        model_command_description: Option<String>,
         commands: Vec<ServiceTierCommand>,
         speeds: crate::slash_command_settings::ModelSpeeds,
     ) {
         self.update_slash_command_catalog(|composer| {
+            composer.popups.model_command_description = model_command_description;
             composer.service_tier_commands = commands;
             composer.model_speeds = speeds;
         });
@@ -1701,32 +1710,12 @@ impl ChatComposer {
             .set_cursor(visible_cursor.min(self.draft.textarea.text().len()));
     }
 
-    fn current_text_elements(&self) -> Vec<TextElement> {
-        let shift = if self.draft.is_bash_mode { 1 } else { 0 };
-        self.draft
-            .textarea
-            .text_elements()
-            .into_iter()
-            .filter_map(|element| Self::shift_text_element(element, shift))
-            .collect()
-    }
-
-    fn shift_text_element(element: TextElement, shift: isize) -> Option<TextElement> {
-        let start = element.byte_range.start.checked_add_signed(shift)?;
-        let end = element.byte_range.end.checked_add_signed(shift)?;
-        if start >= end {
-            return None;
-        }
-
-        Some(element.map_range(|_| (start..end).into()))
-    }
-
     pub(super) fn snapshot_draft(&self) -> ComposerDraft {
         let (mention_bindings, mention_ranges) = self.snapshot_mention_bindings_with_ranges();
         ComposerDraft {
             command_prefix: self.draft.command_prefix(),
             text: self.current_text(),
-            text_elements: self.current_text_elements(),
+            text_elements: self.draft_text_elements(),
             local_image_paths: self.attachments.local_image_paths(),
             remote_image_urls: self.attachments.remote_image_urls(),
             mention_bindings,
@@ -4278,6 +4267,13 @@ impl ChatComposer {
                 }
             }
         }
+        if let ActivePopup::Command(popup) = &mut self.popups.active
+            && popup.model_command_description != self.popups.model_command_description
+        {
+            popup
+                .model_command_description
+                .clone_from(&self.popups.model_command_description);
+        }
     }
 
     /// Synchronize the legacy file-search popup with the current `@` token.
@@ -4799,7 +4795,7 @@ impl ChatComposer {
                         )
                     };
                     let right_line =
-                        if let Some(label) = self.footer.side_conversation_context_label.as_ref() {
+                        if let Some(label) = self.visible_side_conversation_context_label() {
                             Some(side_conversation_context_line(label))
                         } else if let Some(line) = self.shell_mode_footer_line() {
                             Some(line)
@@ -5650,7 +5646,7 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
         composer.set_text_content_with_mention_bindings(
-            "@sample plugin".to_string(),
+            "@sample @sample".to_string(),
             Vec::new(),
             Vec::new(),
             vec![MentionBinding {
@@ -5659,6 +5655,10 @@ mod tests {
                 path: "plugin://sample@test".to_string(),
             }],
         );
+        // An unbound chip from a replayed native mention must not consume the plugin.
+        let selected = composer.current_text_elements();
+        composer.draft.textarea.add_element_range(8..15).unwrap();
+        assert_eq!(composer.current_text_elements(), selected);
         let (result, _) =
             composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(result, InputResult::Submitted { .. }));
@@ -9523,7 +9523,8 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
         composer.set_service_tier_commands_enabled(/*enabled*/ true);
-        composer.set_service_tier_commands(
+        composer.set_model_commands(
+            /*model_command_description*/ None,
             vec![ServiceTierCommand {
                 id: "priority".to_string(),
                 name: "fast".to_string(),

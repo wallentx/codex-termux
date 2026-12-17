@@ -416,7 +416,7 @@ pub(crate) async fn make_chatwidget_manual_with_sender() -> (
     tokio::sync::mpsc::UnboundedReceiver<Op>,
 ) {
     let (widget, rx, op_rx) = boxed_future!(make_chatwidget_manual(/*model_override*/ None)).await;
-    let app_event_tx = AppEventSender::new(widget.app_event_tx.channel());
+    let app_event_tx = widget.app_event_tx.new_scope(widget.app_event_tx.channel());
     (widget, app_event_tx, rx, op_rx)
 }
 
@@ -1017,6 +1017,7 @@ pub(super) fn begin_exec_with_source(
     let item = AppServerThreadItemPayload::CommandExecution {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         id: call_id.to_string(),
         command: codex_shell_command::parse_command::shlex_join(&command),
         cwd: chat.config.cwd.clone().into(),
@@ -1044,6 +1045,7 @@ pub(crate) fn begin_unified_exec_startup(
     let item = AppServerThreadItemPayload::CommandExecution {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         id: call_id.to_string(),
         command: codex_shell_command::parse_command::shlex_join(&command),
         cwd: chat.config.cwd.clone().into(),
@@ -1287,6 +1289,7 @@ pub(super) fn end_exec(
         AppServerThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id,
             command,
             cwd,

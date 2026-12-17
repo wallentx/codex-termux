@@ -18,6 +18,9 @@ mod selection;
 use super::agents_overview_discovery::AgentsOverviewDiscovery;
 use super::agents_overview_discovery::is_overview_root;
 use super::agents_overview_discovery::is_visible_in_agents_overview;
+use super::agents_overview_discovery::supports_pinning;
+use super::agents_overview_pins::OverviewPins;
+use super::agents_overview_pins::SharedPins;
 use super::agents_overview_view::AgentsOverviewGroup;
 use super::agents_overview_view::AgentsOverviewRow;
 use super::agents_overview_view::AgentsOverviewView;
@@ -26,7 +29,9 @@ use super::app_server_requests::BufferedServerRequest;
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
 use crate::app_event::AgentsOverviewThreadRefresh;
+use crate::app_event::CloudTaskFocus;
 use crate::backend_id::BackendId;
+use crate::backend_id::ThreadKey;
 use crate::bottom_pane::BottomPaneView;
 use crate::chatwidget::ThreadInputStateRestoreMode;
 use crate::local_settings::LocalSettings;
@@ -36,8 +41,28 @@ use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_protocol::protocol::SubAgentSource;
 use std::collections::VecDeque;
+use tokio::sync::oneshot;
 
 pub(crate) const AGENTS_OVERVIEW_VIEW_ID: &str = "agents-overview";
+
+/// A successful archive can also detach a primary discovered by its ancestry check.
+type ArchiveOutcome = Result<Option<ThreadId>, String>;
+
+pub(super) struct PendingArchive {
+    /// Protect a resumed chat with missing ancestry without assuming it was removed.
+    pub(super) unchecked_primary: Option<ThreadId>,
+    pub(super) targets: HashSet<ThreadId>,
+    pub(super) restored: HashSet<ThreadId>,
+    pub(super) input_hold: Option<(ThreadKey, Arc<()>)>,
+    pub(super) outcome: oneshot::Receiver<ArchiveOutcome>,
+}
+
+impl PendingArchive {
+    pub(super) fn protects(&self, id: &ThreadId) -> bool {
+        (self.targets.contains(id) || self.unchecked_primary == Some(*id))
+            && !self.restored.contains(id)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct OverviewThreads {
@@ -53,8 +78,9 @@ pub(super) struct OverviewThreads {
     /// Local visibility only; activity and metadata refreshes never reveal hidden roots.
     pub(super) hidden_threads: HashSet<ThreadId>,
     /// Hide pending archives; retain their outcomes if shutdown beats event dispatch.
-    pub(super) pending_archives:
-        HashMap<ThreadId, tokio::sync::oneshot::Receiver<Result<(), String>>>,
+    pub(super) pending_archives: HashMap<ThreadKey, PendingArchive>,
+    /// Either the UI or archive cleanup can submit the stop for the current call.
+    pub(super) voice_stop: Option<ThreadId>,
     pub(super) unread: HashSet<ThreadId>,
     pub(super) last_messages: HashMap<ThreadId, String>,
     pub(super) usage: HashMap<ThreadId, super::agents_overview_usage::AgentsOverviewUsage>,
@@ -81,6 +107,49 @@ impl OverviewThreads {
         row.or_else(|| self.search_matches.get(&id))
     }
 
+    pub(super) fn start_archive(
+        &mut self,
+        key: ThreadKey,
+        targets: HashSet<ThreadId>,
+    ) -> (&mut PendingArchive, oneshot::Sender<ArchiveOutcome>) {
+        let (sender, outcome) = oneshot::channel();
+        let archive = PendingArchive {
+            unchecked_primary: None,
+            targets,
+            restored: HashSet::new(),
+            input_hold: None,
+            outcome,
+        };
+        let entry = self.pending_archives.entry(key).insert_entry(archive);
+        (entry.into_mut(), sender)
+    }
+
+    pub(super) fn is_archiving(&self, id: &ThreadId) -> bool {
+        self.pending_archives
+            .values()
+            .any(|archive| archive.targets.contains(id) && !archive.restored.contains(id))
+    }
+
+    pub(super) fn archive_blocks_work(&self, key: ThreadKey) -> bool {
+        self.pending_archives.iter().any(|(owner, archive)| {
+            owner.backend_id == key.backend_id && archive.protects(&key.thread_id)
+        })
+    }
+
+    pub(super) fn blocks_open(&self, id: &ThreadId) -> bool {
+        self.pending_archives.values().any(|job| job.protects(id))
+    }
+
+    pub(super) fn blocks_archive(&self, key: ThreadKey) -> bool {
+        self.pending_archives.contains_key(&key) || self.is_archiving(&key.thread_id)
+    }
+
+    pub(super) fn retain_search_match(&mut self, id: ThreadId) {
+        if let Some(row) = self.search_matches.remove(&id) {
+            self.threads.entry(id).or_default().get_or_insert(row);
+        }
+    }
+
     pub(super) fn is_unused_startup(&self, id: ThreadId) -> bool {
         self.unused_startup_thread
             .is_some_and(|(_, startup)| startup == id)
@@ -96,9 +165,7 @@ impl OverviewThreads {
     }
 
     pub(super) fn retain_listed_startup(&mut self, backend: BackendId, id: ThreadId) {
-        if self.unused_startup_thread == Some((backend, id))
-            && !self.pending_archives.contains_key(&id)
-        {
+        if self.unused_startup_thread == Some((backend, id)) && !self.is_archiving(&id) {
             self.clear_unused_startup(id);
         }
     }
@@ -129,7 +196,7 @@ pub(super) struct AgentsOverviewState {
     pub(super) pending_refresh_backends: VecDeque<BackendId>,
     pub(super) pin_refresh_requested: bool,
     pub(super) active_refresh_thread_ids: HashSet<ThreadId>,
-    pub(super) pins_by_backend: std::collections::BTreeMap<BackendId, Option<Vec<ThreadId>>>,
+    pub(super) pins_by_backend: std::collections::BTreeMap<BackendId, OverviewPins>,
     pub(super) pending_pin_change: Option<(Uuid, BackendId)>,
     pub(super) refresh_task: Option<tokio::task::JoinHandle<()>>,
     pub(super) rendered_full_screen: bool,
@@ -199,9 +266,35 @@ impl App {
         self.agents_overview.visible_thread_ids.get(index).copied()
     }
 
+    pub(super) fn archive_blocks_chat(&self) -> bool {
+        let blocked = |id| self.threads.overview.blocks_open(&id);
+        self.current_displayed_thread_id()
+            .is_some_and(|id| blocked(id) || self.root_thread_id().is_some_and(blocked))
+    }
+
     pub(super) fn agents_overview_has_focus(&self) -> bool {
         self.workspace_center_owns_input()
             || self.chat_widget.active_view_is(AGENTS_OVERVIEW_VIEW_ID)
+    }
+
+    pub(super) fn open_agents_overview_from_key(
+        &mut self,
+        app_server: &AppServerSession,
+        key: crate::key_hint::KeyBinding,
+    ) {
+        // Preserve existing arrow and offline Escape behavior. A Vim motion can
+        // also be a task action, including Stop, on the newly focused list.
+        if key != crate::key_hint::plain(crossterm::event::KeyCode::Left)
+            && key != crate::key_hint::plain(crossterm::event::KeyCode::Esc)
+        {
+            self.chat_widget.set_view_transition_key_guard(
+                crate::activation_key_guard::ActivationKeyGuard::for_task_action(
+                    key,
+                    std::time::Instant::now(),
+                ),
+            );
+        }
+        self.open_agents_overview(app_server);
     }
 
     pub(super) fn open_agents_overview(&mut self, app_server: &AppServerSession) {
@@ -312,10 +405,11 @@ impl App {
                 for id in refresh.cleared_unread {
                     self.threads.overview.unread.remove(&id);
                 }
-                if let Some(pinned_thread_ids) = refresh.pinned_thread_ids {
-                    let pins = pinned_thread_ids.map(|ids| {
+                if let Some(mut pins) = refresh.pinned_thread_ids {
+                    if let SharedPins::Listed(ids) = pins.shared {
                         let mut seen = HashSet::new();
-                        ids.into_iter()
+                        let ids = ids
+                            .into_iter()
                             .filter(|id| {
                                 self.backend_registry.observe(refresh_backend_id, *id)
                                     && seen.insert(*id)
@@ -325,8 +419,9 @@ impl App {
                                     .overview
                                     .retain_listed_startup(refresh_backend_id, id)
                             })
-                            .collect()
-                    });
+                            .collect();
+                        pins.shared = SharedPins::Listed(ids);
+                    }
                     self.agents_overview
                         .pins_by_backend
                         .insert(refresh_backend_id, pins);
@@ -340,19 +435,29 @@ impl App {
                             .overview
                             .retain_listed_startup(refresh_backend_id, id);
                     }
-                    // Fresh Cloud list rows can recover from a missed unarchive.
-                    for id in discovery.fresh_cloud_page_ids.drain(..) {
+                    // Reconcile missed lifecycle events without overriding newer notifications.
+                    let fresh = discovery.fresh_cloud_page_ids.drain(..);
+                    let missing = discovery.unavailable_cloud_pins.drain(..);
+                    for (id, visible) in fresh
+                        .map(|id| (id, true))
+                        .chain(missing.map(|id| (id, false)))
+                    {
                         if refill_succeeded
                             && self.backend_registry.owner(id) == Some(refresh_backend_id)
-                            && !self.threads.overview.pending_archives.contains_key(&id)
+                            && !self.threads.overview.is_archiving(&id)
                             && !self
                                 .threads
                                 .overview
                                 .refresh_notifications
                                 .contains_key(&id)
                         {
-                            self.threads.overview.removed_threads.remove(&id);
-                            self.threads.overview.archived_threads.remove(&id);
+                            if visible {
+                                self.threads.overview.removed_threads.remove(&id);
+                                self.threads.overview.archived_threads.remove(&id);
+                            } else if !self.threads.overview.blank_sessions.contains_key(&id) {
+                                // A prewarmed draft is undiscoverable until its first turn.
+                                self.remove_agents_overview_thread(id);
+                            }
                         }
                     }
                     if !discovery.has_more() {
@@ -440,6 +545,12 @@ impl App {
             std::mem::take(&mut self.threads.overview.refresh_notifications).into_values()
         {
             for notification in notifications {
+                // Replaying these live events could undo a later archive or restore.
+                if let ServerNotification::ThreadArchived(_)
+                | ServerNotification::ThreadUnarchived(_) = notification
+                {
+                    continue;
+                }
                 if let ServerNotification::ThreadReverted(reverted) = &notification
                     && let Ok(thread_id) = ThreadId::from_string(&reverted.thread_id)
                 {
@@ -497,6 +608,7 @@ impl App {
             .copied()
             .filter(|&backend_id| {
                 (!self.reconnect.offline || self.selected_backend_id() != backend_id)
+                    && !self.agents_overview.cloud_rows.sign_in_required(backend_id)
                     && (visible || !self.agents_overview.initialized.contains(&backend_id))
             })
             .find_map(|backend_id| {
@@ -608,6 +720,16 @@ impl App {
     }
 
     pub(super) fn repaint_agents_overview(&mut self) {
+        // Search and device membership can arrive in either order.
+        if !self.threads.overview.search_matches.is_empty() {
+            for (&owner, pins) in &self.agents_overview.pins_by_backend {
+                for &id in pins.saved() {
+                    if self.visible_device_pin(owner, id) {
+                        self.threads.overview.retain_search_match(id);
+                    }
+                }
+            }
+        }
         let Some(selected) = self.overview_selected_index() else {
             return;
         };
@@ -639,6 +761,7 @@ impl App {
         let view = self.agents_overview_view(threads, selected_thread_id);
         let matches = &mut self.threads.overview.search_matches;
         if !matches.is_empty() {
+            let pending = &self.threads.overview.pending_archives;
             let visible: HashSet<_> = view
                 .visible_indices()
                 .into_iter()
@@ -651,7 +774,7 @@ impl App {
                         .owner(*id)
                         .is_some_and(|owner| self.threads.renames.contains_key(&owner.thread(*id)))
                     || self.threads.overview.hidden_threads.contains(id)
-                    || self.threads.overview.pending_archives.contains_key(id)
+                    || pending.values().any(|job| job.protects(id))
             });
         }
         view.load_search_matches(/*additional*/ 0);
@@ -744,7 +867,7 @@ impl App {
         threads.retain(|thread| {
             is_visible_in_agents_overview(thread)
                 && !ThreadId::from_string(&thread.id)
-                    .is_ok_and(|id| self.threads.overview.pending_archives.contains_key(&id))
+                    .is_ok_and(|id| self.threads.overview.is_archiving(&id))
         });
         for thread in &mut threads {
             if let Some(name) = edited_name(thread) {
@@ -784,6 +907,8 @@ impl App {
                 .then_with(|| right.updated_at.cmp(&left.updated_at))
                 .then_with(|| left.id.cmp(&right.id))
         });
+        let pins = &self.agents_overview.pins_by_backend;
+        let connected: HashSet<_> = self.backend_registry.connected_backends().collect();
         let mut rows = Vec::new();
         for (root, group) in roots {
             let Ok(thread_id) = ThreadId::from_string(&root.id) else {
@@ -792,13 +917,18 @@ impl App {
             if self.threads.overview.hidden_threads.contains(&thread_id) {
                 continue;
             }
-            let backend_id = self
-                .backend_registry
-                .owner(thread_id)
-                .unwrap_or_else(|| self.selected_backend_id());
+            let owner = self.backend_registry.owner(thread_id);
+            let backend_id = owner.unwrap_or_else(|| self.selected_backend_id());
             rows.push(AgentsOverviewRow {
                 backend_id: Some(backend_id),
                 label_style: self.backend_registry.thread_label_style(backend_id),
+                pin_target: owner
+                    .filter(|id| {
+                        connected.contains(id)
+                            && !self.agents_overview.cloud_rows.sign_in_required(*id)
+                            && supports_pinning(root, self.backend_registry.is_cloud(*id))
+                    })
+                    .and_then(|id| pins.get(&id)?.target(thread_id)),
                 archived: self.threads.overview.archived_threads.contains(&thread_id)
                     && self
                         .threads
@@ -849,30 +979,22 @@ impl App {
             }
             view.set_dot_rows(dots, self.overview_selected_index());
         }
-        let pins = &self.agents_overview.pins_by_backend;
-        view.pinned_thread_ranks = pins.values().any(Option::is_some).then(|| {
-            pins.values()
-                .flatten()
-                .flatten()
-                .copied()
-                .enumerate()
-                .map(|(rank, id)| (id, rank))
-                .collect()
-        });
+        for (rank, &id) in pins
+            .iter()
+            .flat_map(|(&owner, pins)| pins.ids(self, owner))
+            .enumerate()
+        {
+            view.pinned_thread_ranks.entry(id).or_insert(rank);
+        }
         for (rank, id) in self.threads.overview.archived_pins.iter().enumerate() {
             if self.threads.overview.archived_threads.contains(id) {
-                view.pinned_thread_ranks
-                    .get_or_insert_default()
-                    .insert(*id, rank);
+                view.pinned_thread_ranks.insert(*id, rank);
             }
         }
         view.can_return_to_chat =
             self.pending_startup_thread_start || self.current_displayed_thread_id().is_some();
+        view.can_return_to_chat &= !self.archive_blocks_chat();
         view.can_return_to_chat |= self.chat_widget.dot_room.is_some();
-        view.pin_action_supported = pins
-            .get(&self.selected_backend_id())
-            .map(Option::is_some)
-            .unwrap_or(true);
         view.pin_action_pending = self.agents_overview.pending_pin_change.is_some();
         view.select_first_ranked_match(selected_thread_id);
         view
@@ -931,6 +1053,18 @@ impl App {
                 cwd: Some(thread.cwd.to_path_buf()),
                 history_mode: Some(thread.history_mode),
             };
+            // Terminal scrollback needs the full resume history policy.
+            if tui.is_owned_screen()
+                && self.agents_overview.cloud_rows.manages(owner)
+                && self.eligible_cloud_row(owner.thread(thread_id))
+            {
+                self.app_event_tx
+                    .send(AppEvent::FocusCloudTask(CloudTaskFocus {
+                        target,
+                        close_dock_id: self.docked_selection(thread_id).close_dock_id,
+                    }));
+                return Ok(AppRunControl::Continue);
+            }
             self.paint_docked_task_opening(tui, thread_id)?;
             self.app_event_tx
                 .send(AppEvent::ResumeBackendSession(target));
@@ -1085,7 +1219,6 @@ impl App {
             let fresh_start = started
                 .as_ref()
                 .is_some_and(|thread| thread.session.forked_from_id.is_none());
-            let preserve_explicit_permissions = fresh_start;
             let (mut resume_config, mut local_settings) = if let Some(settings) = prepared {
                 settings
             } else if unloaded {
@@ -1240,28 +1373,16 @@ impl App {
                 None => release.await,
             }
             self.capture_root_for_navigation().await;
-            // Read-only views retain explicit choices but never another task's restored state.
-            let preserve_explicit_permissions =
-                preserve_explicit_permissions || !view.is_interactive();
-            self.runtime_approvals_reviewer_override = self
-                .runtime_approvals_reviewer_override
-                .filter(|_| preserve_explicit_permissions);
-            self.runtime_approval_policy_override =
-                self.runtime_approval_policy_override.filter(|policy| {
-                    preserve_explicit_permissions
-                        && matches!(policy, RuntimeApprovalPolicyOverride::Explicit(_))
-                });
-            self.runtime_permission_profile_override = self
-                .runtime_permission_profile_override
-                .take()
-                .filter(|profile| {
-                    preserve_explicit_permissions
-                        && profile.turn_override
-                            == RuntimePermissionProfileTurnOverride::LegacySandbox
-                });
             self.local_settings = local_settings;
             self.refresh_server_version_overview_notice(CODEX_CLI_VERSION);
             self.config = resume_config;
+            if fresh_start {
+                self.prepare_fresh_permission_overrides(/*preset*/ None);
+            } else if view.is_interactive() {
+                self.clear_runtime_permission_overrides();
+            } else {
+                self.retain_explicit_permission_overrides();
+            }
             tui.set_notification_settings(
                 self.local_settings.tui.notification_settings.method,
                 self.local_settings.tui.notification_settings.condition,
@@ -1299,10 +1420,16 @@ impl App {
                     .set_workspace_roots(self.config.permissions.workspace_roots().to_vec());
             }
             self.config = destination_config;
-            if fresh_start {
-                self.remember_launch_permissions();
-            }
-            if view.is_interactive() {
+            // A blank task uses the thread/start summary as its baseline unless
+            // the server confirmed a deliberate picker choice.
+            let selected = self
+                .threads
+                .overview
+                .selected_permission_profiles
+                .get(&root_thread_id);
+            let active = self.config.permissions.active_permission_profile();
+            let picked = active.is_some_and(|p| selected == Some(&p.id));
+            if view.is_interactive() && (picked || !fresh_start) {
                 let approval = self.config.permissions.approval_policy.value();
                 if self
                     .runtime_approval_policy_override
@@ -1311,10 +1438,11 @@ impl App {
                     self.runtime_approval_policy_override = (approval != baseline_approval)
                         .then_some(RuntimeApprovalPolicyOverride::Restored(approval.into()));
                 }
-                if self
-                    .runtime_permission_profile_override
-                    .as_ref()
-                    .is_none_or(|profile| !profile.matches_config(&self.config))
+                if (picked || !restored_blank_session)
+                    && self
+                        .runtime_permission_profile_override
+                        .as_ref()
+                        .is_none_or(|profile| !profile.matches_config(&self.config))
                 {
                     self.runtime_permission_profile_override = (!baseline_permissions
                         .matches_config(&self.config)
@@ -1510,21 +1638,22 @@ impl App {
             .await
             .ok()?;
         if let Some(profile) = self.runtime_permission_profile_override.as_ref()
-            && profile.turn_override == RuntimePermissionProfileTurnOverride::LegacySandbox
-            && profile
-                .active_permission_profile
-                .as_ref()
-                .is_some_and(|active| !active.id.starts_with(':'))
-            && self.chat_widget.thread_id().is_none_or(|thread_id| {
-                self.threads
-                    .overview
-                    .selected_permission_profiles
-                    .get(&thread_id)
-                    != profile
-                        .active_permission_profile
-                        .as_ref()
-                        .map(|active| &active.id)
-            })
+            && profile.turn_override != RuntimePermissionProfileTurnOverride::Preserve
+            && match &profile.active_permission_profile {
+                Some(active) => {
+                    !active.id.starts_with(':')
+                        && self.chat_widget.thread_id().is_none_or(|thread_id| {
+                            self.threads
+                                .overview
+                                .selected_permission_profiles
+                                .get(&thread_id)
+                                != Some(&active.id)
+                        })
+                }
+                None => {
+                    profile.turn_override == RuntimePermissionProfileTurnOverride::DirectoryGuard
+                }
+            }
             && (!profile.matches_config(&config)
                 || config.permissions.profile_workspace_roots()
                     != self.config.permissions.profile_workspace_roots())
@@ -1558,6 +1687,7 @@ impl App {
         if let Some(draft) = startup_draft.as_deref_mut() {
             draft.apply_settings(&local_settings, config.cwd.as_path());
         }
+        let mut projectless = crate::projectless::AppliedDefaults::default();
         let defaults = match StartupDraftPump::run_with_optional_draft(
             startup_draft,
             tui,
@@ -1569,7 +1699,7 @@ impl App {
         .await
         {
             Ok(Some(defaults)) => {
-                crate::projectless::apply_defaults(
+                projectless = crate::projectless::apply_defaults(
                     &mut config,
                     &self.harness_overrides,
                     app_server,
@@ -1586,15 +1716,13 @@ impl App {
                 return None;
             }
         };
-        // New sessions inherit explicit choices, not permissions restored from another task.
-        if let Err(error) = self
-            .apply_runtime_policy_overrides(&mut config, RuntimePolicyOverrideScope::ExplicitOnly)
-        {
-            self.add_agents_overview_error(format!("{error:#}"));
-            return None;
-        }
-        let choices =
+        let mut choices =
             self.new_session_execution(&mut config, app_server, &local_settings, defaults.as_ref());
+        super::new_session::apply_new_session_permissions(
+            &mut choices,
+            projectless,
+            &self.runtime_overrides(),
+        );
         Some((config, local_settings, remote_cwd, choices))
     }
 

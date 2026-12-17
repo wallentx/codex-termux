@@ -8,12 +8,14 @@ use codex_core::CodexThread;
 use codex_core::ThreadManager;
 use codex_core::config::Config;
 use codex_core::guardian_review::GuardianReviewSession;
+use codex_core::guardian_review::OptionalReviewInputs;
 use codex_core::guardian_review::PreparedGuardianContext;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::IsolatedSessionExtensions;
 use codex_extension_api::SessionIsolation;
 use codex_extension_api::ToolName;
 use codex_extension_api::ToolPolicy;
+use codex_guardian_context::effective_input_token_limit;
 use codex_guardian_reviewer::ReviewerTasks;
 use codex_history::InitialHistory;
 use codex_message_board::AgentMessageBoard;
@@ -32,37 +34,27 @@ pub(super) struct Conversation {
     pub(super) inbox: Arc<ActorInbox>,
     pub(super) delivered: usize,
     policy: TruncationPolicy,
+    window: usize,
     pub(super) runtime: Arc<GuardianReviewSession>,
 }
 
 impl Conversation {
-    pub(super) async fn deliver(
-        &mut self,
-        actor: ThreadId,
-        board: &dyn AgentMessageBoard,
-    ) -> anyhow::Result<()> {
-        self.deliver_through(actor, board, self.inbox.len()).await
-    }
-
-    /// Keep each conversation's progress independent, even when reading the same posts.
-    pub(super) async fn deliver_through(
-        &mut self,
+    pub(super) async fn read_inbox(
+        &self,
         actor: ThreadId,
         board: &dyn AgentMessageBoard,
         through: usize,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<OptionalReviewInputs> {
         if self.delivered >= through {
-            return Ok(());
+            return Ok(OptionalReviewInputs::default());
         }
-        let thread = &self.thread;
         self.inbox
-            .deliver(
+            .read_posts(
                 actor,
                 board,
-                &mut self.delivered,
-                through,
+                self.delivered..through,
                 self.policy,
-                |items| async move { Ok(thread.inject_response_items(items).await?) },
+                self.window,
             )
             .await
     }
@@ -114,14 +106,10 @@ impl Conversation {
             allowed_tools: Some(allowed),
             ..Default::default()
         });
-        options
-            .thread_extension_init
-            .insert(codex_core::guardian_review::reviewer_headers(
-                &options.config,
-            ));
         let stop_guard = stop.clone().drop_guard();
         let until = stop.clone();
         let reset = prepared.history_reset.clone();
+        let settings = options.config.to_models_manager_config();
         let spawned = manager
             .start_thread_until(
                 options,
@@ -134,12 +122,12 @@ impl Conversation {
                 &owner.tasks,
             )
             .await?;
-        let policy = spawned
+        let model = spawned
             .thread
-            .selected_model_info()
-            .await
-            .truncation_policy
-            .into();
+            .model_info(&spawned.session_configured.model, &settings)
+            .await;
+        let window = effective_input_token_limit(&model, settings.model_context_window);
+        let policy = crate::delivery::post_policy(model.truncation_policy.into(), window);
         let runtime = prepared
             .bind_thread(&spawned.thread, key, state, stop)
             .await;
@@ -150,6 +138,7 @@ impl Conversation {
             delivered: 0,
             inbox,
             policy,
+            window,
             runtime: Arc::new(runtime),
         })
     }

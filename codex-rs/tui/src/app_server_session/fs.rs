@@ -1,6 +1,7 @@
 //! Filesystem requests and sidebar previews. Only local snapshots read on the TUI host.
 
 use super::AppServerSession;
+use crate::sidebar_file::LocalFile;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use codex_app_server_client::AppServerPath;
@@ -67,6 +68,16 @@ impl AppServerFileSystem {
     }
 
     pub(crate) async fn preview_workspace(&self, source: ThreadId) -> Result<PathUri> {
+        self.local_preview_workspace(source).await?.ok_or_else(|| {
+            color_eyre::eyre::eyre!("File previews require a workspace on the app-server host")
+        })
+    }
+
+    /// Distinguish a failed thread/read from a workspace that cannot be previewed locally.
+    pub(crate) async fn local_preview_workspace(
+        &self,
+        source: ThreadId,
+    ) -> Result<Option<PathUri>, TypedRequestError> {
         // Read only the environment metadata. Other paths in thread/read may be native
         // to a different operating system from the TUI.
         #[derive(serde::Deserialize)]
@@ -90,7 +101,7 @@ impl AppServerFileSystem {
             .await?;
         // TODO(anp): Carry the file's environment ID into preview requests to select its workspace.
         let environments = response.thread.environments.as_deref();
-        environments
+        Ok(environments
             .filter(|_| {
                 crate::windows_sandbox::host_from_environments(environments)
                     == crate::app::WindowsSandboxHost::Local
@@ -98,10 +109,7 @@ impl AppServerFileSystem {
             .and_then(|envs| match envs {
                 [only] => only.cwd.to_inferred_path_uri(),
                 _ => None,
-            })
-            .ok_or_else(|| {
-                color_eyre::eyre::eyre!("File previews require a workspace on the app-server host")
-            })
+            }))
     }
 
     async fn checked_preview_workspace(
@@ -120,6 +128,35 @@ impl AppServerFileSystem {
             "Workspace changed. Reopen the file to try again."
         );
         Ok(workspace)
+    }
+
+    // A size limit or failed decode still leaves a file that Finder can select.
+    // Reject stale workspaces and replacements, including a symlink to the original.
+    pub(crate) async fn verified_file(
+        &self,
+        source: ThreadId,
+        original: &AppServerPath,
+        path: &PathUri,
+        file: Option<LocalFile>,
+    ) -> Option<LocalFile> {
+        let mut file = file?;
+        let cwd = self.preview_workspace(source).await.ok()?;
+        if !same_document_path(&resolve_preview_path(original, &cwd).ok()?, path) {
+            return None;
+        }
+        if file.viewer == Some(crate::sidebar_file::Viewer::Preview) {
+            let image = tokio::fs::canonicalize(path.to_abs_path().ok()?.as_path())
+                .await
+                .ok()?;
+            let root = tokio::fs::canonicalize(cwd.to_abs_path().ok()?.as_path())
+                .await
+                .ok()?;
+            if !path.starts_with(&cwd) || !image.starts_with(root) {
+                file.viewer = None;
+            }
+        }
+        file.matches(LocalFile::inspect(path).await?)
+            .then_some(file)
     }
 
     pub(crate) async fn read_preview_file(
@@ -188,13 +225,37 @@ async fn read_snapshot_bytes(reader: impl tokio::io::AsyncRead + Unpin) -> Resul
     Ok(bytes)
 }
 
+/// URI equality folds ASCII case for Windows. Two tabs must not share a
+/// target when the directory allows case-sensitive names.
+pub(crate) fn same_document_path(left: &PathUri, right: &PathUri) -> bool {
+    #[cfg(windows)]
+    if left.infer_path_convention() == Some(PathConvention::Windows) {
+        return matches!(
+            (left.to_abs_path(), right.to_abs_path()),
+            (Ok(a), Ok(b)) if a.as_path() == b.as_path()
+        );
+    }
+    left == right
+}
+
+#[cfg(windows)]
+pub(crate) mod windows_preview;
+
 impl AppServerSession {
+    pub(crate) fn can_use_local_desktop(&self) -> bool {
+        !self.uses_remote_workspace()
+            && crate::terminal_capabilities::can_use_local_desktop()
+            && self.request_handle.platform_os() == Some(std::env::consts::OS)
+    }
+
     pub(crate) async fn read_model_snapshot(
         &self,
         source: ThreadId,
         original_path: &AppServerPath,
         resolved_path: &PathUri,
+        local_file: &mut Option<LocalFile>,
     ) -> Result<Vec<u8>> {
+        *local_file = None;
         // Never interpret a remote path on the client. fs/readFile cannot bound a read.
         if self.uses_remote_workspace() {
             return Err(ManualOpen::Remote.into());
@@ -214,6 +275,10 @@ impl AppServerSession {
         let file = options.open(path.as_path()).await?;
         let metadata = file.metadata().await?;
         color_eyre::eyre::ensure!(metadata.is_file(), "File previews require a regular file");
+        #[cfg(not(windows))]
+        if self.can_use_local_desktop() {
+            *local_file = LocalFile::from_metadata(path.as_path(), &metadata);
+        }
         color_eyre::eyre::ensure!(metadata.len() <= MAX_SNAPSHOT_BYTES, ManualOpen::TooLarge);
         let bytes = read_snapshot_bytes(file).await?;
         color_eyre::eyre::ensure!(
@@ -221,6 +286,10 @@ impl AppServerSession {
             "Workspace changed. Reopen the file to try again."
         );
         Ok(bytes)
+    }
+
+    pub(crate) fn supports_local_windows_file_tabs(&self) -> bool {
+        cfg!(windows) && self.can_use_local_desktop()
     }
 
     pub(crate) fn supports_document_previews(&self) -> bool {

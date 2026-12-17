@@ -47,7 +47,7 @@ async fn streaming_output_harness() -> anyhow::Result<StreamingOutputHarness> {
         #[cfg(windows)]
         tty: false,
     });
-    let process = Arc::new(UnifiedExecProcess::from_spawned(spawned, SandboxType::None).await?);
+    let process = Arc::new(UnifiedExecProcess::from_spawned(spawned, SandboxType::None));
     let (session, turn, rx_event) = make_session_and_context_with_rx().await;
     let context = UnifiedExecContext::new(
         session,
@@ -303,6 +303,7 @@ async fn streaming_output_keeps_grace_as_fallback_without_close() -> anyhow::Res
     let exited_at = Instant::now();
     stdout_tx.send(vec![0xc3]).expect("send UTF-8 lead byte");
     exit_tx.send(0).expect("send exit");
+    process.cancellation_token().cancelled().await;
     (&mut drained).await;
     let elapsed = Instant::now().saturating_duration_since(exited_at);
     tokio::time::resume();
@@ -340,13 +341,16 @@ async fn streaming_output_keeps_grace_as_fallback_without_close() -> anyhow::Res
 #[tokio::test]
 async fn exit_watcher_waits_for_late_network_denial_before_classifying_end() -> anyhow::Result<()> {
     let StreamingOutputHarness {
-        process,
+        mut process,
         stdout_tx,
         exit_tx,
         output_buffer,
         mut context,
         rx_event,
     } = streaming_output_harness().await?;
+    Arc::get_mut(&mut process)
+        .expect("unshared test process")
+        .executor_environment_id = Some("at-launch".to_string());
     start_streaming_output(&process, &context);
 
     tokio::time::pause();
@@ -408,6 +412,7 @@ async fn exit_watcher_waits_for_late_network_denial_before_classifying_end() -> 
             Some("LATE_DENIAL")
         )
     );
+    assert_eq!(item.executor_environment_id.as_deref(), Some("at-launch"));
     assert!(
         elapsed >= Duration::from_millis(10) && elapsed < TRAILING_OUTPUT_GRACE,
         "completion should wait for denial without falling back to the output grace: {elapsed:?}"

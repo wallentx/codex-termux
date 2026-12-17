@@ -59,6 +59,21 @@ fn copying_wrapped_text_preserves_only_hard_newlines() {
     view.begin_selection(&cells, /*column*/ 2, /*row*/ 0, /*clicks*/ 1);
     view.extend_selection(/*column*/ 8, /*row*/ 63);
     assert_eq!(view.selected_text(&cells).as_deref(), Some(expected.text()));
+    // A streamed line can span cells without adding a hard line break.
+    use crossterm::event::KeyCode;
+    for (keys, expected) in [("gwY", "alpha   beta"), ("gwyj", "alpha   beta\n")] {
+        let mut view = crate::transcript_view::TranscriptView::default();
+        view.render(area, &mut Buffer::empty(area), &cells);
+        assert!(view.begin_select_mode(&cells));
+        let mut action = None;
+        for key in keys.chars() {
+            action = view.handle_key(KeyCode::Char(key).into(), &cells);
+        }
+        let Some(crate::transcript_view::ViewAction::Copy(text)) = action else {
+            panic!("{keys} should copy the logical line");
+        };
+        assert_eq!(text, expected, "{keys}");
+    }
 }
 
 #[test]
@@ -117,6 +132,45 @@ fn visible_rows_preserve_styles_and_wrapped_hyperlinks() {
         "\x1b]8;;https://example.com/docs\x07d\x1b]8;;\x07",
     );
     assert_eq!(layout.position_at(/*row*/ 1, /*column*/ 0), 5);
+}
+
+#[test]
+fn markdown_colors_keep_find_visible_when_the_heading_uses_all_emphasis() {
+    use crate::history_cell::AgentMarkdownCell;
+    use crate::history_cell::HistoryCell;
+    use crate::render::highlight::resolve_theme_by_name;
+    use crate::render::highlight::set_syntax_theme;
+    use crate::terminal_palette::StdoutColorLevel;
+    use crate::terminal_palette::with_test_palette_for_level;
+
+    set_syntax_theme(resolve_theme_by_name("catppuccin-latte", /*codex_home*/ None).unwrap());
+    with_test_palette_for_level(/*colors*/ None, StdoutColorLevel::Ansi256, || {
+        for (source, query) in [
+            ("# *Build* `make`", "m"),
+            ("# *./script.sh [./script.sh](./script.sh)*", "script.sh"),
+        ] {
+            let reply = AgentMarkdownCell::new(source.into(), &std::env::temp_dir());
+            let area = Rect::new(0, 0, 40, 1);
+            let lines = reply.retained_hyperlink_lines(area.width, /*detailed*/ false);
+            let layout = TextLayout::new(lines, area.width);
+            let mut buf = Buffer::empty(area);
+            layout.render(area, &mut buf, /*start_row*/ 0);
+            let code = layout.column_for_offset(layout.text().rfind(query).unwrap());
+            let cues = Modifier::REVERSED | Modifier::UNDERLINED;
+            assert!(buf[(code, 0)].modifier.contains(cues));
+            for (start, _) in layout.text().match_indices(query) {
+                let mut found = buf.clone();
+                let hit = start..start + query.len();
+                layout.highlight(hit, area, &mut found, /*start_row*/ 0);
+                let x = layout.column_for_offset(start);
+                for column in x..x + query.len() as u16 {
+                    assert_eq!(found[(column, 0)].modifier & cues, Modifier::REVERSED);
+                }
+                let next = x + query.len() as u16;
+                assert_eq!(found[(next, 0)], buf[(next, 0)]);
+            }
+        }
+    });
 }
 
 #[test]

@@ -8,6 +8,7 @@ use super::app_server_event_targets::server_notification_thread_target;
 use super::app_server_event_targets::server_request_thread_id;
 use super::app_server_requests::BufferedServerRequest;
 use super::app_server_requests::ResolvedAppServerRequest;
+use super::dynamic_tool_tasks::DeferredTool;
 use crate::app_command::AppCommand;
 use crate::app_event::AppEvent;
 use crate::app_event::RateLimitRefreshOrigin;
@@ -217,6 +218,7 @@ impl App {
                 );
                 self.chat_widget.finish_mcp_startup_after_lag();
                 let owner = app_server_client.backend_id();
+                self.backend_registry.rex_links.backend_changed(owner);
                 self.note_backend_stream_gap(owner);
                 self.cancel_agents_overview_refresh(owner);
                 self.reset_agents_overview_discovery(owner);
@@ -385,9 +387,22 @@ impl App {
         app_server_client: &AppServerSession,
         mut notification: ServerNotification,
     ) {
+        if let ServerNotification::ThreadSettingsUpdated(settings) = &notification
+            && let Ok(id) = ThreadId::from_string(&settings.thread_id)
+        {
+            let owner = app_server_client.backend_id().thread(id);
+            self.backend_registry.rex_links.retire(|key| key == owner);
+        }
         if let ServerNotification::FsChanged(change) = &notification
             && let Ok(request) = uuid::Uuid::parse_str(&change.watch_id)
         {
+            if self
+                .backend_registry
+                .rex_links
+                .invalidate(request, &change.changed_paths)
+            {
+                self.chat_widget.request_redraw();
+            }
             for doc in self
                 .threads
                 .sidebars
@@ -481,6 +496,11 @@ impl App {
                 .parked_stores
                 .get(&key)
                 .is_some_and(|parked| self.thread_views.owns_parked_view(key, &parked.store))
+                || (self.agents_overview.cloud_rows.preparing(key)
+                    && !self.threads.thread_event_channels.contains_key(&id))
+                || (self.thread_views.current_key() == Some(key)
+                    && self.chat_widget.cloud_connection_pending()
+                    && self.active_thread_id().is_none())
         } else {
             false
         };
@@ -514,6 +534,7 @@ impl App {
 
             return;
         }
+        self.cancel_stale_tools(app_server_client.backend_id(), &notification);
         self.handle_agent_picker_visibility_notification(app_server_client, &notification);
         if let ServerNotificationThreadTarget::Thread(id) = target {
             self.observe_side_chat_notification(
@@ -567,13 +588,6 @@ impl App {
         }
         match &notification {
             ServerNotification::ServerRequestResolved(notification) => {
-                if let Some(task) = self.threads.dynamic_tool_tasks.remove(&(
-                    app_server_client.backend_id(),
-                    notification.request_id.clone(),
-                )) && let Some(job) = task.task
-                {
-                    job.abort();
-                }
                 let notification_thread_id =
                     codex_protocol::ThreadId::from_string(&notification.thread_id).ok();
                 self.startup_events.retain(|event| {
@@ -687,10 +701,17 @@ impl App {
                     .auth_mode
                     .is_some_and(AuthMode::has_chatgpt_account);
                 self.account_email_request_id = None;
+                // Only the active provider will be refreshed in the background.
+                let selected_catalog = self.chat_widget.model_catalog();
+                let retained_provider = selected_catalog.provider().filter(|_| {
+                    notification.reason == Some(AccountUpdateReason::WorkspaceRoutingReady)
+                        && has_chatgpt_account
+                        && self.chat_widget.has_chatgpt_account()
+                });
                 let selected = self.thread_views.current_key();
                 for (key, widget) in self.displayed_backend_editors(owner) {
                     widget.invalidate_security_setup();
-                    widget.clear_account_models();
+                    widget.clear_account_models(retained_provider.filter(|_| key == selected));
                     // The notification describes the connection account. A parked editor
                     // can receive it only if its own provider uses that account.
                     if key == selected
@@ -710,6 +731,14 @@ impl App {
                     }
                 }
                 self.model_catalog = self.chat_widget.model_catalog();
+                // Empty catalogs are already refreshed by update_account_state. Keep
+                // the startup models usable while checking for updated choices.
+                if retained_provider.is_some()
+                    && !self.model_catalog.models().is_empty()
+                    && app_server_client.thread_params_mode() != crate::ThreadParamsMode::Cloud
+                {
+                    self.chat_widget.refresh_account_scoped_models();
+                }
                 if self.chat_widget.has_chatgpt_account() {
                     self.refresh_account_email(app_server_client);
                     crate::security_setup::prefetch(
@@ -954,18 +983,12 @@ impl App {
                     crate::dynamic_tools_mcp::ThreadToolTransport::Mcp(_)
                 );
             let completion_tx = self.saved_openings.tx.clone();
-            let archiving = thread_id
-                .is_some_and(|id| self.threads.overview.pending_archives.contains_key(&id));
             if !tui_tool
                 || requires_mcp
-                || archiving
-                || codex_protocol::ThreadId::from_string(&params.thread_id)
-                    .is_ok_and(|thread_id| self.threads.abandoned_side_threads.contains(&thread_id))
+                || thread_id.is_some_and(|id| self.threads.abandoned_side_threads.contains(&id))
             {
                 let response = crate::dynamic_tools::failure_response(if requires_mcp {
                     "TUI task tools require the approval-gated MCP server"
-                } else if archiving {
-                    "Source task is being archived"
                 } else {
                     "TUI dynamic tools require an active task in the TUI namespace"
                 });
@@ -974,6 +997,7 @@ impl App {
                     key,
                     super::dynamic_tool_tasks::DynamicToolTask {
                         source: params.thread_id.clone(),
+                        deferred: None,
                         generation,
                         reply: buffered_request.reply,
                         task: None,
@@ -1018,16 +1042,27 @@ impl App {
                 .thread_tool_transport()
                 .configure(&mut thread_start_params);
             let features = config.features.get().clone();
+            let overview = &self.threads.overview;
+            let (deferred, ready) = thread_id
+                .filter(|id| overview.archive_blocks_work(backend_id.thread(*id)))
+                .map(|id| DeferredTool::wait_for_archive(app_server_client, id, &params))
+                .unzip();
             let task = tokio::spawn(async move {
-                let response = crate::dynamic_tools::execute(
+                let call = crate::dynamic_tools::execute(
                     request_handle,
                     params,
                     thread_start_params,
                     features,
                     status_updates,
                     Some(&app_event_tx),
-                )
-                .await;
+                );
+                let response = if let Some(wait) = ready
+                    && !wait.await
+                {
+                    crate::dynamic_tools::failure_response("Could not verify a pending tool call")
+                } else {
+                    call.await
+                };
                 if inherits_task_tools
                     && response.success
                     && let [
@@ -1057,9 +1092,10 @@ impl App {
                 (backend_id, task_request_id),
                 super::dynamic_tool_tasks::DynamicToolTask {
                     source: source_thread_id,
+                    deferred,
                     generation,
                     reply: buffered_request.reply,
-                    task: Some(task),
+                    task: Some(AbortOnDropHandle::new(task)),
                 },
             );
             return;

@@ -81,6 +81,7 @@ use codex_protocol::models::ImageReference;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::PermissionProfileSnapshot;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::AsyncCompactionMessages;
 use codex_protocol::openai_models::CodeModeToolMessages;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ReasoningEffort;
@@ -121,6 +122,7 @@ use core_test_support::responses::ev_message_item_added;
 use core_test_support::responses::ev_output_text_delta;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::ev_tool_search_call;
+use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
@@ -1891,15 +1893,26 @@ enabled = true
         })))
         .mount(&server)
         .await;
-    let mock = mount_sse_sequence(
-        &server,
-        vec![sse(vec![
-            ev_response_created("skills-response"),
-            ev_assistant_message("skills", "The calendar agenda skill is available."),
-            ev_completed("skills-response"),
-        ])],
-    )
-    .await;
+    let mut responses = Vec::new();
+    if pathless == Some(true) {
+        responses.push(sse(vec![
+            ev_response_created("list-host"),
+            ev_custom_tool_call(
+                "list-calendar",
+                "exec",
+                r#"const result = await tools.skills__list({authority: {kind: "host"}, plugin: "calendar"});
+text(result.skills.map(skill => skill.package));
+text((await tools.skills__read({package: result.skills[0].package})).contents);"#,
+            ),
+            ev_completed("list-host"),
+        ]));
+    }
+    responses.push(sse(vec![
+        ev_response_created("skills-response"),
+        ev_assistant_message("skills", "The calendar agenda skill is available."),
+        ev_completed("skills-response"),
+    ]));
+    let mock = mount_sse_sequence(&server, responses).await;
     let chatgpt_base_url = server.uri();
     let test = test_codex()
         .with_model("gpt-6-astra")
@@ -1940,6 +1953,17 @@ enabled = true
         .await?;
 
     let requests = mock.requests();
+    if pathless == Some(true) {
+        let output = requests[1].custom_tool_call_output("list-calendar");
+        let items = &output["output"];
+        assert_eq!(items[1]["text"], r#"["calendar:agenda"]"#);
+        assert!(
+            items[2]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("List meetings with dates and attendees.")),
+            "{output}"
+        );
+    }
     insta::assert_snapshot!(
         if pathless == Some(true) {
             "astra_plugin_policy_host_read_pathless"
@@ -4498,10 +4522,6 @@ async fn environment_info_tool_defers_facts_until_lookup() -> Result<()> {
                 config.workspace_roots = vec![config.cwd.clone()];
                 config
                     .features
-                    .enable(Feature::DeferEnvironmentContext)
-                    .unwrap();
-                config
-                    .features
                     .set_enabled(Feature::CodeMode, code_mode)
                     .unwrap();
                 config
@@ -4509,6 +4529,7 @@ async fn environment_info_tool_defers_facts_until_lookup() -> Result<()> {
                     .set_enabled(Feature::CodeModeOnly, code_mode)
                     .unwrap();
             })
+            .with_model_info_override("gpt-5.5", |model| model.defer_environment_context = true)
             .build_with_auto_env(&server)
             .await?;
         let selection = test.executor_environment().selection();
@@ -4608,6 +4629,63 @@ async fn environment_info_tool_defers_facts_until_lookup() -> Result<()> {
         ));
     }
     insta::assert_snapshot!(snapshots.join("\n\n"));
+    Ok(())
+}
+
+/// Switching models appends matching environment facts or a roster without
+/// rewriting earlier turns. Staying on the same model needs no update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_info_follows_model_changes() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let test = test_codex()
+        .with_config(configure_scenario_catalog)
+        .with_model_info_override("deferred-env", |model| {
+            model.defer_environment_context = true
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    let mut history = Vec::new();
+    for (model, deferred, updates) in [
+        ("deferred-env", true, 1),
+        ("gpt-5.5", false, 2),
+        ("deferred-env", true, 3),
+        ("deferred-env", true, 3),
+    ] {
+        let mock = mount_sse_once(&server, sse(vec![ev_completed("done")])).await;
+        test.codex
+            .update_thread_settings(ThreadSettingsOverrides {
+                model: Some(model.to_string()),
+                ..Default::default()
+            })
+            .await?;
+        test.submit_text_turn("Check the workspace.").await?;
+        let request = mock.single_request();
+        let tools = request.body_json();
+        let lookup = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "environment_info");
+        let contexts = request
+            .message_input_texts("user")
+            .into_iter()
+            .filter(|text| text.starts_with("<environment_context>"))
+            .collect::<Vec<_>>();
+        assert_eq!(contexts.len(), updates);
+        assert!(contexts.starts_with(&history));
+        let current = contexts.last().unwrap();
+        assert_eq!(
+            (
+                lookup,
+                current.contains("<cwd>"),
+                current.contains("<shell>")
+            ),
+            (deferred, !deferred, !deferred)
+        );
+        history = contexts;
+    }
     Ok(())
 }
 
@@ -4870,15 +4948,38 @@ async fn async_compaction_image_checks_do_not_block_turn_completion() -> Result<
     Ok(())
 }
 
+const BEFORE_SUFFIX: &str = "The following messages arrived after the summary's cutoff.";
+const AFTER_SUFFIX: &str = "Continue from the latest message, taking the summary into account.";
+
+fn enable_async_framing(config: &mut Config) {
+    let model = config
+        .model_catalog
+        .as_mut()
+        .expect("scenario catalog")
+        .models
+        .iter_mut()
+        .find(|model| model.slug == "gpt-6-astra")
+        .expect("scenario model");
+    model
+        .model_messages
+        .get_or_insert_default()
+        .async_compaction = Some(AsyncCompactionMessages {
+        before_suffix: Some(BEFORE_SUFFIX.into()),
+        after_suffix: Some(AFTER_SUFFIX.into()),
+    });
+}
+
 #[derive(Clone, Copy)]
 enum LiveSuffix {
     User,
+    FramedUser,
     Tool,
     RetainedTool,
     OverBudgetRetainedTool,
 }
 
 #[test_case::test_case(LiveSuffix::User; "newer user")]
+#[test_case::test_case(LiveSuffix::FramedUser; "catalog frames newer work without reasoning")]
 #[test_case::test_case(LiveSuffix::Tool; "only assistant and tools")]
 #[test_case::test_case(LiveSuffix::RetainedTool; "retained standalone output")]
 #[test_case::test_case(LiveSuffix::OverBudgetRetainedTool; "ready adoption still over budget")]
@@ -4894,6 +4995,8 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
 
     skip_if_no_network!(Ok(()));
     let over_budget = matches!(suffix, LiveSuffix::OverBudgetRetainedTool);
+    let framed = matches!(suffix, LiveSuffix::FramedUser);
+    let user_input = matches!(suffix, LiveSuffix::User | LiveSuffix::FramedUser);
     let retained_output = if over_budget {
         format!("delegated work {}", "x ".repeat(12_000))
     } else {
@@ -4924,6 +5027,11 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
                 /*gate*/ None,
                 vec![
                     ev_response_created("team-response"),
+                    core_test_support::responses::ev_reasoning_item(
+                        "team-reasoning",
+                        &["Check the team."],
+                        &[],
+                    ),
                     ev_assistant_message("team-check", "I will check who is available."),
                 ],
             ),
@@ -4963,7 +5071,7 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
     }
     let (streaming, _completions) = start_streaming_sse_server(responses).await;
     let features = match suffix {
-        LiveSuffix::User => vec![Feature::IncrementalTools],
+        LiveSuffix::User | LiveSuffix::FramedUser => vec![Feature::IncrementalTools],
         LiveSuffix::Tool => vec![],
         LiveSuffix::RetainedTool | LiveSuffix::OverBudgetRetainedTool => {
             vec![Feature::RetainClientToolOutputs]
@@ -4973,17 +5081,20 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
         remaining: 400.into(),
     });
     let mut builder = test_codex();
-    if matches!(suffix, LiveSuffix::User) {
+    if user_input {
         let mut extensions = ExtensionRegistryBuilder::new();
         extensions.prompt_contributor(reminders.clone());
         builder = builder.with_extensions(Arc::new(extensions.build()));
     }
-    let (_config_server, test) = async_compaction_test(
+    let (config_server, test) = async_compaction_test(
         builder,
         streaming.uri(),
         features,
         test_env().await?,
         move |config| {
+            if framed {
+                enable_async_framing(config);
+            }
             if over_budget {
                 config.async_compaction_threshold_percent = 1;
                 config.model_auto_compact_token_limit = Some(5_000);
@@ -5005,7 +5116,7 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
     test.submit_text_turn("Draft the launch notes.").await?;
     let timeout = Duration::from_secs(/*secs*/ 20);
     tokio::time::timeout(timeout, streaming.wait_for_request_count(/*count*/ 2)).await?;
-    let next_input = if matches!(suffix, LiveSuffix::User) {
+    let next_input = if user_input {
         reminders
             .remaining
             .store(350, std::sync::atomic::Ordering::SeqCst);
@@ -5125,6 +5236,23 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
             && !baseline.state.contains_key("install_budget")
     )));
     let input = requests[3]["input"].as_array().expect("request input");
+    // The rollout still records what was sampled against the old prefix.
+    assert!(history.iter().any(|item| matches!(item,
+        RolloutItem::ResponseItem(entry) if matches!(entry.item, ResponseItem::Reasoning { .. })
+    )));
+    let checkpoint = history
+        .iter()
+        .find_map(|item| match item {
+            RolloutItem::Compacted(compacted) => compacted.replacement_history.as_ref(),
+            _ => None,
+        })
+        .expect("async compaction checkpoint");
+    assert!(
+        !checkpoint
+            .iter()
+            .any(|entry| matches!(entry.item, ResponseItem::Reasoning { .. }))
+    );
+    assert!(!input.iter().any(|item| item["type"] == "reasoning"));
     // The full snapshot normalizes mode text; check the cutoff and later update explicitly.
     let position = |text: &str| {
         let positions = input
@@ -5139,12 +5267,49 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
     let draft = position("Draft the launch notes.");
     let compaction = position("ASYNC_LAUNCH_CHECKPOINT");
     let plan = position("Plan Mode");
-    if matches!(suffix, LiveSuffix::User) {
+    if user_input {
         let user = position("Check who can finish the notes.");
         assert!(
             draft < compaction && compaction < permissions && permissions < plan && plan < user
         );
         let entries = requests.iter().map(SnapshotEntry::body).collect::<Vec<_>>();
+        if framed {
+            insta::assert_snapshot!(
+                "astra_async_compaction_with_framed_suffix",
+                context_snapshot::format_context_snapshot(
+                    "Catalog instructions bracket the newer user message and completed tool call. Reasoning from the old prefix is omitted.",
+                    &entries[3..],
+                    &ContextSnapshotOptions::default().rewrite_known_segments(),
+                )
+            );
+            // A fresh client without the opt-in should replay the installed suffix verbatim.
+            let mock = mount_sse_once(
+                &config_server,
+                sse(vec![
+                    ev_assistant_message("resumed", "Done."),
+                    ev_completed("resumed"),
+                ]),
+            )
+            .await;
+            let resumed = test_codex()
+                .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+                .with_config(configure_scenario_catalog)
+                .with_model("gpt-6-astra")
+                .restart_with_auto_env(&config_server, &test)
+                .await?;
+            resumed.submit_text_turn("Finish the notes.").await?;
+            let replay = mock.single_request().input();
+            assert!(!replay.iter().any(|item| item["type"] == "reasoning"));
+            let preserved = &input[position(BEFORE_SUFFIX)..=position(AFTER_SUFFIX)];
+            assert_eq!(
+                replay
+                    .windows(preserved.len())
+                    .filter(|slice| *slice == preserved)
+                    .count(),
+                1
+            );
+            return Ok(());
+        }
         insta::assert_snapshot!(
             "astra_async_compaction_with_live_suffix",
             context_snapshot::format_context_snapshot(
@@ -5639,6 +5804,9 @@ async fn async_compaction_reuses_pending_work(
         },
         env,
         move |config| {
+            if manual || !succeeds {
+                enable_async_framing(config);
+            }
             if observe_attempts {
                 config.response_process_mode =
                     codex_config::config_toml::ResponseProcessMode::AfterCompleteResponse;
@@ -5888,7 +6056,13 @@ async fn async_compaction_reuses_pending_work(
         assert_eq!(metadata["compaction"]["reason"], "user_requested");
         assert_eq!(metadata["compaction"]["phase"], "standalone_turn");
     }
-    let summaries: Vec<_> = requests.last().expect("continuation")["input"]
+    let continuation = &requests.last().expect("continuation")["input"];
+    // An empty suffix and a foreground fallback must leave no framing behind.
+    if manual || !succeeds {
+        let text = continuation.to_string();
+        assert!(!text.contains(BEFORE_SUFFIX) && !text.contains(AFTER_SUFFIX));
+    }
+    let summaries: Vec<_> = continuation
         .as_array()
         .expect("foreground input")
         .iter()

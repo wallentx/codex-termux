@@ -10,6 +10,7 @@ use crate::store::PluginStore;
 use crate::store::PluginStoreError;
 use crate::store::error_context_sub_error_type;
 use crate::store::validate_plugin_version_segment;
+use codex_core_plugin_common::installed::MAX_REMOTE_PLUGIN_ID_BYTES;
 use codex_core_plugin_common::plugin_id::PluginId;
 use codex_core_plugin_common::plugin_id::PluginIdError;
 use codex_http_client::HttpResponse;
@@ -32,6 +33,7 @@ use url::Host;
 use url::Url;
 
 use codex_plugin_archive_verification::ArchiveVerificationFailure;
+use codex_plugin_archive_verification::BundleDownloadError;
 pub use codex_plugin_archive_verification::PluginArchiveVerification;
 pub use codex_plugin_archive_verification::PluginInstallTelemetry;
 use codex_plugin_archive_verification::PluginReleaseId;
@@ -93,7 +95,11 @@ pub enum RemotePluginBundleInstallError {
     },
 
     #[error("backend did not return a download URL for remote plugin `{remote_plugin_id}`")]
-    MissingBundleDownloadUrl { remote_plugin_id: String },
+    MissingBundleDownloadUrl {
+        remote_plugin_id: String,
+        reason: Option<BundleDownloadError>,
+        plugin_release_id: Option<PluginReleaseId>,
+    },
 
     #[error(
         "backend returned an invalid download URL for remote plugin `{remote_plugin_id}`: {source}"
@@ -185,6 +191,30 @@ impl RemotePluginBundleInstallError {
         Self::Io { context, source }
     }
 
+    /// Only failures before verification count as archive download failures.
+    pub fn download_failure_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::MissingBundleDownloadUrl { reason, .. } => {
+                Some(reason.map_or("unknown", BundleDownloadError::as_str))
+            }
+            Self::InvalidBundleDownloadUrl { .. }
+            | Self::UnsupportedBundleDownloadUrlScheme { .. }
+            | Self::DownloadRequest { .. }
+            | Self::DownloadStatus { .. }
+            | Self::DownloadBody { .. }
+            | Self::DownloadTooLarge { .. }
+            | Self::UnsupportedBundleDownloadFinalUrl { .. } => Some("download_error"),
+            Self::MissingReleaseVersion { .. }
+            | Self::InvalidReleaseVersion { .. }
+            | Self::InvalidPluginId { .. }
+            | Self::ArchiveVerification { .. }
+            | Self::ExtractedBundleTooLarge { .. }
+            | Self::Io { .. }
+            | Self::InvalidBundle(_)
+            | Self::Store(_) => None,
+        }
+    }
+
     pub fn sub_error_type(&self) -> Option<String> {
         match self {
             Self::ArchiveVerification { source, .. } => Some(source.as_str().to_owned()),
@@ -218,6 +248,11 @@ pub fn validate_remote_plugin_bundle(
     archive_download: &RemotePluginArchiveDownload,
     app_manifest: Option<JsonValue>,
 ) -> Result<ValidatedRemotePluginBundle, RemotePluginBundleInstallError> {
+    if remote_plugin_id.trim().len() > MAX_REMOTE_PLUGIN_ID_BYTES {
+        return Err(
+            PluginStoreError::Invalid("remote plugin ID exceeds its byte limit".into()).into(),
+        );
+    }
     let plugin_id = PluginId::new(plugin_name.to_string(), remote_marketplace_name.to_string())
         .map_err(|source| RemotePluginBundleInstallError::InvalidPluginId {
             remote_plugin_id: remote_plugin_id.to_string(),
@@ -244,6 +279,8 @@ pub fn validate_remote_plugin_bundle(
         .ok_or_else(
             || RemotePluginBundleInstallError::MissingBundleDownloadUrl {
                 remote_plugin_id: remote_plugin_id.to_string(),
+                reason: archive_download.bundle_download_error,
+                plugin_release_id: archive_download.release_id().cloned(),
             },
         )?
         .to_string();
@@ -307,11 +344,12 @@ fn is_loopback_url(url: &Url) -> bool {
 pub async fn download_and_install_remote_plugin_bundle(
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
-    codex_home: PathBuf,
+    writer: &crate::store::RemoteCacheWriter,
     bundle: ValidatedRemotePluginBundle,
 ) -> Result<(PluginInstallResult, PluginArchiveVerification), RemotePluginBundleInstallError> {
     let download = download_remote_plugin_bundle(config, auth, bundle).await?;
-    tokio::task::spawn_blocking(move || download.install(codex_home))
+    writer
+        .spawn_blocking(move |codex_home| download.install(codex_home))
         .await
         .map_err(|err| {
             RemotePluginBundleInstallError::InvalidBundle(format!(
@@ -367,16 +405,11 @@ pub async fn download_remote_plugin_bundle(
         /*max_bytes*/ REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES,
     )
     .await?;
-    let plugin_scope = match bundle.scope {
-        RemotePluginScope::Global => "marketplace",
-        RemotePluginScope::Workspace => "workspace",
-        RemotePluginScope::User => "user",
-    };
     let (bytes, verification) = bundle
         .archive_download
         .verify(
             bytes,
-            plugin_scope,
+            bundle.scope.telemetry_label(),
             &config.chatgpt_base_url,
             &config.signing_key_cache,
             |url| prepare_signing_key_request(config, url, auth),
