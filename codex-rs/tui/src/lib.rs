@@ -279,6 +279,7 @@ pub use update_action::DaemonUpdateSource;
 pub use update_action::UpdateAction;
 #[cfg(not(debug_assertions))]
 pub use update_action::get_update_action;
+mod gateway_organization_notice;
 mod update_prompt;
 mod update_versions;
 mod updates;
@@ -631,11 +632,19 @@ pub(crate) async fn start_app_server_for_picker(
 pub(crate) async fn start_embedded_app_server_for_picker(
     config: &Config,
 ) -> color_eyre::Result<AppServerSession> {
+    start_embedded_app_server_for_test(config, Arg0DispatchPaths::default()).await
+}
+
+#[cfg(test)]
+async fn start_embedded_app_server_for_test(
+    config: &Config,
+    arg0_paths: Arg0DispatchPaths,
+) -> color_eyre::Result<AppServerSession> {
     let mut target = AppServerTarget::Embedded;
     // Keep the shared test fixture's frame independent of embedded startup size.
     let app_server = Box::pin(start_app_server(
         &mut target,
-        Arg0DispatchPaths::default(),
+        arg0_paths,
         config.clone(),
         Vec::new(),
         LoaderOverrides::without_managed_config_for_tests(),
@@ -2070,6 +2079,7 @@ async fn run_ratatui_app(
             onboarding::DirectoryTrustOptions {
                 resumed_thread: resumed_thread.as_ref(),
                 cancel: Some(onboarding::TrustCancelAction::StartupOverview),
+                ..Default::default()
             },
             Some(&mut startup_draft),
         )

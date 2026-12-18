@@ -53,6 +53,10 @@ The name claim is atomic. Child creation and verification each use a fresh
 path lookup, so an external rename can replace a real directory between
 operations. After a lost response, retrying can create a second directory.
 Clients may fall back when the host explicitly rejects the method as unknown.
+An error with `data.directoryClaimAttempted` set to `false` also confirms
+that the server never tried to claim a name. It may have created ancestors.
+Clients can retry in that case if they preserve the required path checks.
+Older servers omit this field. Its absence gives no assurance about the claim.
 
 # Rejoining a running thread
 
@@ -310,6 +314,15 @@ complies, `model/list` returns JSON-RPC error `-32600` asking the client to rest
 and background refreshes skip the old endpoint. Requirement load failures also block these
 operations. Checks apply even when the catalog is cached.
 
+# MCP task progress
+
+While a turn waits for an MCP task, `item/mcpToolCall/progress` carries the latest
+`message`. Match its `threadId`, `turnId`, and `itemId` to the thread, turn, and
+`item.id` in `item/started` and update that item's status in place. Codex skips
+repeated status messages. Clear the item's progress when its result arrives in
+`item/completed`. On `turn/completed`, clear any remaining progress for that
+turn. An interrupted turn can end before an MCP call emits `item/completed`.
+
 # MCP App UI
 
 `mcpToolCall.mcpAppUi` records the invoked descriptor's `resourceUri`
@@ -409,9 +422,11 @@ App-server does not persist this selection.
 
 ## Hosted resource reads
 
-`mcpServer/resource/read` accepts `target: {connectorId, linkId}` for direct hosted app reads without tool discovery. A string `linkId` selects that account; `null` explicitly requests no-auth access subject to backend policy. Do not infer no-auth access from unknown or synthetic links.
+`mcpServer/resource/read` accepts `target: {connectorId, linkId}` for direct hosted app reads without tool discovery. Core forwards a nonblank `linkId` unchanged for Plugin Service to authorize. Only explicit `null` requests no-auth access, subject to backend policy.
 
-`originCallId` with `threadId` takes precedence and retains the originating app/account scope. Requests without `target` retain discovery; `connectorId` continues to restrict reads to that connector. Direct targets require backend support for app/account resource reads.
+Use `originCallId` with `threadId` when the runtime must verify the opening call. It takes precedence over caller routing hints. The runtime checks the URI, current action and account, then sends the verified app and link as a direct target. If the opening call has no link, discovery stays restricted to that app.
+
+For discovery without an originating call, `connectorId` restricts reads to that app.
 
 # Project trust
 
@@ -1321,11 +1336,18 @@ Local provider definitions and `openai_base_url` cannot redirect an allowed
 provider. For ChatGPT routing, put any custom `chatgpt_base_url` in requirements.
 Each provider keeps its own authentication settings.
 
-With a managed `[gateway]`, Codex always includes the enrolled gateway and uses it
-by default. An omitted or empty list allows only that gateway. To offer other
-routes, put their IDs and definitions in the gateway's managed requirements.
-An explicit MDM list takes precedence over the server list. Cloud `config.toml`
-can set a default among approved providers. A required `model_provider` pins one.
+With a managed `[gateway]`, Codex always includes the enrolled gateway first.
+When MDM enrolls the gateway, Codex combines the provider IDs allowed by MDM
+and the gateway's effective managed requirements, in that order, without duplicates.
+An omitted or empty list grants no extra providers from that source. For example,
+MDM `[]` and server `["openai"]` allow both `gateway` and `openai`. If neither
+source adds a provider, only `gateway` is available. To require the gateway
+even when the server adds providers, pin `model_provider = "gateway"` in MDM.
+
+Without a pin, cloud `config.toml` can set a default among approved providers.
+If the user's saved choice is outside the allowlist, Codex uses the enrolled
+gateway without changing the saved choice. Explicit requests and resumed
+threads still require an approved provider.
 Switching providers leaves policy retrieval on the enrolled gateway.
 
 Clients can filter the complete list by `settings.type === "customGateway"`.
@@ -1495,3 +1517,37 @@ Tracestate requirements merge individual fields within each member. For example,
 requiring `otel.tracestate.vendor.tenant` preserves an ordinary `vendor.region`.
 Only required fields and edits to their ancestors are protected; sibling fields
 retain their origins and remain writable.
+
+### Gateway workspace announcements
+
+Codex reads organization announcements from the gateway enrolled in trusted requirements.
+
+```toml
+[gateway]
+base_url = "https://gateway.example.com"
+```
+
+Codex uses the gateway's management OAuth session to read announcements, even
+when inference uses an API key or another approved provider. Application network
+policy must permit `/v1/organization-messages`. A standalone `[config_server]`
+leaves ChatGPT workspace headlines unchanged.
+
+`account/workspaceMessages/read` includes `gateway: { scopeId,
+dismissedMessageId }` for enrolled clients, or `gateway: null` otherwise.
+Announcements are informational: they never block starting or resuming work,
+including when the gateway is slow or unavailable. App-server transports never
+prompt for announcement acknowledgment.
+
+Render the announcement as text and allow it to be closed. Call
+`account/organizationMessages/dismiss` with the displayed `scopeId` and `messageId`
+to remember dismissal in `organization-message-dismissals.json` under the server's
+`CODEX_HOME`. This only writes local state; nothing is uploaded and no gateway
+request is needed. Desktop and CLI sharing that home share dismissal. Separate
+machines/homes have separate state. The scope includes the gateway, workspace and
+authenticated employee. A changed publication has a new ID and appears again.
+Missing or damaged local state may show the current announcement again.
+
+Clients should load notices asynchronously and leave work available on errors.
+Poll only while actively presenting this feature (for example, once per minute
+while the window is visible). Deploy client and app-server versions supporting
+the read and dismiss contract together.

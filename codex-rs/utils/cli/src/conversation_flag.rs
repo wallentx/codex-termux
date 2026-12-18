@@ -24,18 +24,27 @@ macro_rules! conversation_flags {
 impl ConversationFlag {
     conversation_flags! {
         "agents.enabled" => SUBAGENTS("--subagents or --no-subagents"),
-        "approvals_reviewer",
-        "memories.use_memories",
+        "approvals_reviewer" => APPROVALS_REVIEWER("--approvals-reviewer <VALUE>"),
+        "memories.use_memories" => READ_MEMORIES("--read-memories or --no-read-memories"),
         "model",
         "model_reasoning_effort" => EFFORT("--effort <LEVEL>"),
         "model_reasoning_summary" => REASONING_SUMMARY("--reasoning-summary <VALUE>"),
         "model_verbosity" => VERBOSITY("--verbosity <VALUE>"),
-        "service_tier",
-        "web_search",
+        "service_tier" => SERVICE_TIER("--service-tier <TIER>"),
+        "web_search" => WEB_SEARCH("--web-search <MODE>"),
     }
 
     /// Call in supported contexts even when only the legacy override was supplied.
     pub fn apply(self, used: &OverrideUsage, cli: &mut CliConfigOverrides, value: Option<Value>) {
+        let key = self.key;
+        let value = self.select(used, value);
+        if let Some(value) = value {
+            cli.raw_overrides.push(format!("{key}={value}"));
+        }
+    }
+
+    /// Resolve a typed preference without turning it into a config override.
+    pub fn select<T>(self, used: &OverrideUsage, selected: Option<T>) -> Option<T> {
         let Self { key, usage, advice } = self;
         if used.contains(key) {
             let _ = writeln!(
@@ -43,8 +52,6 @@ impl ConversationFlag {
                 "Warning: -c/--config for {key} is deprecated. Use {usage}{advice}."
             );
         }
-        if let Some(value) = value {
-            cli.raw_overrides.push(format!("{key}={value}"));
-        }
+        selected
     }
 }

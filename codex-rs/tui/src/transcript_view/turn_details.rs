@@ -4,7 +4,6 @@
 use super::*;
 use crate::history_cell::AgentMarkdownCell;
 use crate::history_cell::AgentMessageCell;
-use crate::history_cell::DynamicToolCallCell;
 use crate::history_cell::FinalMessageSeparator;
 use crate::history_cell::ReasoningSummaryCell;
 use crate::history_cell::UserHistoryCell;
@@ -39,7 +38,7 @@ impl TurnRow {
     /// Only the first command can share its cell with a separate group control.
     pub(super) fn first_command(&self) -> Option<&String> {
         match self {
-            Self::Tools(group) if group.calls.len() > 1 => group.command.as_ref(),
+            Self::Tools(group) if group.call_count > 1 => group.command.as_ref(),
             _ => None,
         }
     }
@@ -95,8 +94,8 @@ impl TurnRow {
         let arrow = if expanded {
             "▾"
         } else if group
-            .calls
-            .last()
+            .last_call
+            .as_ref()
             .is_some_and(|call| call.starts_with("Search"))
         {
             "⌕"
@@ -114,7 +113,7 @@ pub(super) struct TurnDetails {
     start: usize,
     source: Option<(usize, Option<EntryKey>)>,
     live: (Vec<String>, Vec<String>, bool),
-    pending: Vec<(usize, DynamicToolCallCell)>,
+    pending: Vec<(usize, Vec<String>)>,
     indexed_snapshot: bool,
     // Counts before the mutable tail, which is rebuilt whenever live activity changes.
     prior_activity_counts: std::collections::HashMap<String, usize>,
@@ -132,7 +131,8 @@ pub(crate) struct ToolGroup {
     members: Vec<(usize, usize)>,
     command: Option<String>,
     ids: Vec<String>,
-    calls: Vec<String>,
+    call_count: usize,
+    last_call: Option<String>,
     explored: usize,
     ran: usize,
 }
@@ -153,7 +153,7 @@ fn summary_ids(cell: &dyn HistoryCell) -> Vec<String> {
 
 impl ToolGroup {
     // Walk backwards so completion and phase information are known before folding a row.
-    fn push(&mut self, rows: &mut [Entry], index: usize, ids: Vec<String>, calls: Vec<String>) {
+    fn push(&mut self, rows: &mut [Entry], index: usize, ids: Vec<String>, mut calls: Vec<String>) {
         self.anchor = Some(index);
         self.members.push((index, self.ids.len()));
         let key = rows[index].key;
@@ -163,13 +163,18 @@ impl ToolGroup {
         if key != EntryKey::Live {
             self.ids.push(format!("work:{key:?}"));
         }
-        self.calls.extend(calls.into_iter().rev());
+        // Cells arrive newest first, but each cell's labels are chronological.
+        // Expanded rows read their labels directly from the original cells.
+        self.call_count += calls.len();
+        if self.last_call.is_none() {
+            self.last_call = calls.pop();
+        }
     }
 
     fn finish(&mut self, rows: &mut [Entry], cells: &[Arc<dyn HistoryCell>]) {
         if let Some(anchor) = self.anchor {
             let mut group = std::mem::take(self);
-            if group.calls.len() == 1
+            if group.call_count == 1
                 && cells
                     .get(anchor)
                     .and_then(|cell| cell.as_any().downcast_ref::<WebSearchCell>())
@@ -181,15 +186,14 @@ impl ToolGroup {
             if group.ids.is_empty() {
                 group.ids.push("work:Live".into());
             }
-            group.calls.reverse();
             rows[anchor].row = Some(TurnRow::Tools(Arc::new(group)));
         }
     }
 
     fn label(&self) -> String {
-        let calls = &self.calls;
+        let count = self.call_count;
         let (explored, ran) = (self.explored, self.ran);
-        if calls.len() > 1 && explored + ran == calls.len() {
+        if count > 1 && explored + ran == count {
             let noun = if ran == 1 { "command" } else { "commands" };
             return match (explored, ran) {
                 (0, _) => format!("Ran {ran} {noun}"),
@@ -197,7 +201,7 @@ impl ToolGroup {
                 _ => format!("Explored files · ran {ran} {noun}"),
             };
         }
-        let mut lines = calls.last().into_iter().flat_map(|last| last.lines());
+        let mut lines = self.last_call.as_deref().unwrap_or_default().lines();
         let mut label = lines
             .next()
             .unwrap_or_default()
@@ -205,8 +209,8 @@ impl ToolGroup {
         if lines.next().is_some() {
             label.push_str(" …");
         }
-        if calls.len() > 1 {
-            return format!("{} tool calls · {label}", calls.len());
+        if count > 1 {
+            return format!("{count} tool calls · {label}");
         }
         label
     }
@@ -308,10 +312,8 @@ impl TurnDetails {
                     completion.get_or_insert(done);
                 }
             }
-            if let Some(tool) = any.downcast_ref::<DynamicToolCallCell>()
-                && tool.is_active()
-            {
-                self.pending.push((start + index, tool.clone()));
+            if cell.is_pending_tool() {
+                self.pending.push((start + index, calls.clone()));
             }
             // Keep the patch's inline diff disclosure available for approval.
             if calls.is_empty() || any.is::<crate::history_cell::PatchHistoryCell>() {
@@ -471,15 +473,19 @@ impl TranscriptView {
         let live = active
             .map(|cell| (cell.tool_call_labels(), summary_ids(cell), is_command(cell)))
             .unwrap_or_default();
-        let finished_tool = details.pending.iter().any(|(_, tool)| !tool.is_active());
-        if details.source == Some(source) && details.live == live && !finished_tool {
+        let changed_tool = details.pending.iter().any(|(index, labels)| {
+            cells
+                .get(*index)
+                .is_none_or(|cell| cell.tool_call_labels() != *labels)
+        });
+        if details.source == Some(source) && details.live == live && !changed_tool {
             return;
         }
         if replaced_history.is_none() {
             details.live = live;
         }
         let mut start = details.start;
-        if finished_tool
+        if changed_tool
             || cells.get(start).map(EntryKey::cell)
                 != details.rows.get(start).map(|entry| entry.key)
         {
@@ -537,3 +543,7 @@ impl TranscriptView {
         entry.row.clone()
     }
 }
+
+#[cfg(test)]
+#[path = "turn_details_tests.rs"]
+mod tests;

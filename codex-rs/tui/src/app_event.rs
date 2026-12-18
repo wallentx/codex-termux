@@ -573,6 +573,8 @@ pub(crate) enum AppEvent {
         agent: ThreadId,
     },
     OpenSidebarDocument {
+        /// A failed external open can already be queued when its click is canceled.
+        fallback_for: Option<tokio::task::Id>,
         backend_id: crate::backend_id::BackendId,
         source: ThreadId,
         focused_thread: ThreadId,
@@ -690,6 +692,11 @@ pub(crate) enum AppEvent {
     },
     /// Open retained warnings without changing the draft or transcript position.
     OpenWarnings,
+
+    /// Read the full gateway announcement without dismissing its banner.
+    OpenOrganizationAnnouncement {
+        body: String,
+    },
     /// Copy a diagnostic and acknowledge in the footer, without appending history.
     CopyWarning(String),
     /// Apply the user's decisions for the frozen warning details, in viewer-close order.

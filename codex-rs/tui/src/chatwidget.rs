@@ -230,11 +230,11 @@ use crate::exec_cell::new_active_exec_command;
 use crate::exec_command::split_command_string;
 use crate::exec_command::strip_bash_lc_and_escape;
 use crate::history_cell;
+use crate::history_cell::ActiveMcpCalls;
 use crate::history_cell::HistoryCell;
 use crate::history_cell::HistoryRenderMode;
 use crate::history_cell::HookCell;
 use crate::history_cell::McpInvocation;
-use crate::history_cell::McpToolCallCell;
 use crate::history_cell::PlainHistoryCell;
 use crate::history_cell::WebSearchCell;
 use crate::key_hint;
@@ -345,6 +345,7 @@ pub(crate) use self::permissions_menu::auto_review_available;
 pub(crate) use self::permissions_menu::cyber_model_approval_reviewer;
 mod backend_banners;
 mod compaction;
+mod gateway_organization_notice;
 mod luna_reserve_model;
 mod luna_reserve_return;
 mod security_setup;
@@ -1308,6 +1309,10 @@ impl ChatWidget {
         self.schedule_hook_timer_if_needed();
         self.tick_rate_limit_recovery_prompt(Instant::now());
         self.bottom_pane.pre_draw_tick();
+        // A settings save can close its picker between keypresses.
+        if self.input_queue.wait_for_picker && !self.has_active_modal() {
+            self.maybe_send_next_queued_input();
+        }
         self.flush_realtime_transcript_history();
         self.refresh_realtime_microphone_level();
         self.tick_ambient_pet();
@@ -1347,6 +1352,7 @@ impl ChatWidget {
             cell.as_any()
                 .downcast_ref::<ExecCell>()
                 .is_some_and(|cell| !cell.is_active())
+                || (cell.as_any().is::<ActiveMcpCalls>() && !cell.is_pending_tool())
                 || cell
                     .as_any()
                     .downcast_ref::<history_cell::ComputerActivityCell>()
@@ -1638,8 +1644,6 @@ impl ChatWidget {
             // Insert finalized cell into history and keep grouping consistent.
             if let Some(exec) = cell.as_any_mut().downcast_mut::<ExecCell>() {
                 exec.mark_failed();
-            } else if let Some(tool) = cell.as_any_mut().downcast_mut::<McpToolCallCell>() {
-                tool.mark_failed();
             } else if let Some(computer) = cell
                 .as_any_mut()
                 .downcast_mut::<history_cell::ComputerActivityCell>()
