@@ -812,7 +812,7 @@ pub(crate) async fn inspect_pending_input(
             )
             .await
         }
-        TurnInput::ResponseItem(_) | TurnInput::FunctionCallOutput(_) => HookRuntimeOutcome {
+        TurnInput::ResponseItem(_) | TurnInput::FunctionCallOutput { .. } => HookRuntimeOutcome {
             should_stop: false,
             additional_contexts: Vec::new(),
         },
@@ -823,6 +823,7 @@ pub(crate) async fn inspect_pending_input(
     }
 }
 
+/// Returns the history sequence for an injected response item.
 pub(crate) async fn record_pending_input(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
@@ -830,7 +831,8 @@ pub(crate) async fn record_pending_input(
     pending_input: TurnInput,
     additional_contexts: Vec<codex_hooks::HookContext>,
     persist_context: PersistContext,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<u64>> {
+    let mut response_item_sequence = None;
     match pending_input {
         TurnInput::UserInput {
             content,
@@ -849,10 +851,16 @@ pub(crate) async fn record_pending_input(
         }
         // Raw steers can imitate any context wrapper and have no verified source.
         TurnInput::ResponseItem(item) => {
-            sess.record_input_item(turn_context, model_info, item, InputOrigin::UNKNOWN)
-                .await?;
+            response_item_sequence = Some(
+                sess.record_input_item(turn_context, model_info, item, InputOrigin::UNKNOWN)
+                    .await?,
+            );
         }
-        TurnInput::FunctionCallOutput(item) => {
+        TurnInput::FunctionCallOutput {
+            item,
+            kind,
+            is_steer,
+        } => {
             sess.record_input_item(turn_context, model_info, item.clone(), InputOrigin::UNKNOWN)
                 .await?;
             if let ResponseItem::FunctionCallOutput {
@@ -868,6 +876,8 @@ pub(crate) async fn record_pending_input(
                     name,
                     namespace,
                     output: output.body,
+                    kind,
+                    is_steer,
                 });
                 sess.emit_turn_item_started(turn_context, &item).await;
                 sess.emit_turn_item_completed(turn_context, item).await;
@@ -881,7 +891,7 @@ pub(crate) async fn record_pending_input(
         }
     }
     record_additional_contexts(sess, turn_context, additional_contexts).await;
-    Ok(())
+    Ok(response_item_sequence)
 }
 
 /// Processes finished async hook results at a safe turn boundary.

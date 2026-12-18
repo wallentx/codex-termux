@@ -74,7 +74,9 @@ async fn exercise_cloud_navigation(archived: bool) -> Result<()> {
     let ok = async |_: &codex_app_server_client::CloudRequestHandle| true;
     app.ensure_thread_channel(id); // A notification can arrive before the session.
     app.threads.overview.threads.insert(id, Some(row.clone()));
-    app.agents_overview.view().rendered_threads = vec![key];
+    let view = app.agents_overview_view(vec![row.clone()], Some(id));
+    app.agents_overview.workspace.replace_view(view.clone());
+    app.agents_overview.workspace.focus_center();
 
     let hosts = &mut BackendSessions::new(cloud);
     let slot = hosts.registered_slot(owner);
@@ -94,9 +96,6 @@ async fn exercise_cloud_navigation(archived: bool) -> Result<()> {
     tui.set_owned_screen(/*owned*/ true)?;
     crate::app::test_support::enable_side_retention(&mut app)?;
     app.local_settings.tui.close_command_center_on_chat_switch = true;
-    let view = app.agents_overview_view(vec![row.clone()], Some(id));
-    app.agents_overview.workspace.replace_view(view.clone());
-    app.agents_overview.workspace.focus_center();
     app.handle_workspace_key(tui, server, KeyCode::Enter.into())
         .await;
     let target = loop {
@@ -204,6 +203,7 @@ async fn exercise_cloud_navigation(archived: bool) -> Result<()> {
     app.close_command_center(tui, hosts.session_at(slot)).await;
     let saved = |item: &ThreadItemPayload| event(completed_item(id, "saved-turn", item.clone()));
     use CloudOperation::*;
+    let lookup_pending = |a: &App| a.backend_registry.skill_lookup(owner).is_some();
     for visit in ["initial", "revisit", "retry"] {
         let revisit = visit == "revisit";
         if visit == "retry" {
@@ -234,6 +234,7 @@ async fn exercise_cloud_navigation(archived: bool) -> Result<()> {
 
             // Speculative history stays private until the worker validates the login.
             if visit == "initial" {
+                assert!(!lookup_pending(&app));
                 let details = app.agents_overview_details(&row, &Default::default());
                 assert!(app.transcript_cells.is_empty() && details.last_message.is_none());
             }
@@ -267,6 +268,9 @@ async fn exercise_cloud_navigation(archived: bool) -> Result<()> {
             inbox.send(AppServerEvent::ThreadStreamDisconnected(loss))?;
         }
         finish_row(&mut app, tui, hosts, key).await;
+        if visit == "initial" {
+            assert!(lookup_pending(&app));
+        }
         app.drain_active_thread_events(tui).await?;
         drain_app_events(&mut app, tui, hosts.session_at_mut(slot), &mut events).await?;
         let rendered = app.render_transcript_lines_for_reflow(/*width*/ 80);
@@ -300,6 +304,10 @@ async fn exercise_cloud_navigation(archived: bool) -> Result<()> {
     let error = std::io::ErrorKind::Unsupported.into();
     held.response.send(Err(error)).unwrap();
     finish_row(&mut app, tui, hosts, owner.thread(source_id)).await;
+    app.update_cloud_rows(tui, hosts);
+    app.threads.overview.archived_threads.insert(source_id);
+    assert_eq!(app.archived_cloud_selection(), Some(source));
+    app.threads.overview.archived_threads.remove(&source_id);
     let popup = render_bottom_popup(&app.chat_widget, /*width*/ 80);
     assert!(popup.contains("Try again"), "{popup}");
     app.chat_widget.handle_key_event(KeyCode::Enter.into());

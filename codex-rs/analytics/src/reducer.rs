@@ -174,6 +174,7 @@ use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::items::is_safe_plugin_relative_path;
 use codex_protocol::mcp::is_node_repl_backed_connector;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SkillScope;
 use codex_protocol::protocol::ThreadSource;
@@ -4140,6 +4141,12 @@ fn codex_turn_event_params(
             .map(|value| value.to_string())
             .unwrap_or_else(|| "default".to_string()),
         approval_policy: approval_policy.to_string(),
+        granular_approval_config: match approval_policy {
+            AskForApproval::Granular(config) => Some(config),
+            AskForApproval::UnlessTrusted | AskForApproval::OnRequest | AskForApproval::Never => {
+                None
+            }
+        },
         approvals_reviewer: approvals_reviewer.to_string(),
         guardian_v2_enabled,
         multi_agent_version,
@@ -4330,6 +4337,7 @@ mod tests {
     use codex_protocol::permissions::FileSystemSandboxPolicy;
     use codex_protocol::permissions::NetworkSandboxPolicy;
     use pretty_assertions::assert_eq;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn pending_classifications_evict_oldest_and_clean_up() {
@@ -4508,7 +4516,7 @@ mod tests {
                 text: "ok".to_string(),
             },
             DynamicToolCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image_url: Arc::from("data:image/png;base64,AAA"),
             },
             DynamicToolCallOutputContentItem::InputAudio {
                 audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),

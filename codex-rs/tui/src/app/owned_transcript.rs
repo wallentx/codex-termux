@@ -323,7 +323,6 @@ impl App {
         screen_size: Size,
         preserve_pet: bool,
     ) -> Result<Rect> {
-        self.agents_overview.view().rendered_threads.clear();
         self.transcript_view.image_protocol = self.prepare_frame_images(tui);
         if self.chat_widget.dot_room.is_some() {
             // Dot pixels come from the TUI even with a remote executor.
@@ -569,13 +568,20 @@ impl App {
                             view.image_protocol,
                             view.cell_size,
                         ) = preferences;
-                        panes.paint_companion(
-                            peer,
-                            frame,
-                            &self.local_settings,
-                            &self.keymap,
-                            watch_only,
+                        crate::markdown_render::preferences::with_document_links(
+                            view.document_links,
+                            || {
+                                panes.paint_companion(
+                                    peer,
+                                    frame,
+                                    &self.local_settings,
+                                    &self.keymap,
+                                    watch_only,
+                                );
+                            },
                         );
+                        peer.transcript_view
+                            .paint_document_links(frame.buffer, link_pointer);
                         if let Some(local_workspace) = local_workspace {
                             peer.transcript_view
                                 .request_visible_images(&frames, local_workspace);
@@ -1490,7 +1496,9 @@ impl App {
                     self.can_scroll_without_refresh()
                 }
             };
-            if mouse.kind != MouseEventKind::Moved && !wheel_ready {
+            let view = &self.transcript_view;
+            let painted_press = view.press_uses_painted_rows(*mouse, /*focusing*/ false);
+            if mouse.kind != MouseEventKind::Moved && !wheel_ready && !painted_press {
                 self.refresh_owned_transcript(tui)?;
             }
             if self
@@ -1506,7 +1514,7 @@ impl App {
                 && panes.passive.contains((mouse.column, mouse.row).into())
             {
                 let id = panes.passive_thread;
-                let handled = self.handle_passive_transcript_event(tui, id, event);
+                let handled = self.handle_passive_transcript_event(tui, app_server, id, event);
                 if mouse.kind == MouseEventKind::ScrollUp
                     && app_server.has_older_history(id)
                     && self
@@ -1836,11 +1844,7 @@ impl App {
             } else if let ViewAction::OpenDocument(link) = action
                 && let Some(source) = self.current_displayed_thread_id()
             {
-                self.app_event_tx.send(AppEvent::OpenSidebarDocument {
-                    backend_id: app_server.backend_id(),
-                    source,
-                    link,
-                });
+                self.queue_document_open(app_server, source, link);
             }
         }
         if was_select_mode && !self.transcript_view.is_select_mode() {

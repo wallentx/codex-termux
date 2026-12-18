@@ -1,7 +1,9 @@
 //! Numeric Vim prefixes stay in the textarea and keep counted operators in one undo transaction.
 //! Explicit paste and removing the shell prefix cancel bare counts before starting their edits.
 //! The chat composer is the bottom-pane text input state machine.
-//! Opening an editable Cloud mention query requests a background plugin catalog refresh.
+//! A Cloud editor uses its connection's last skill list immediately. Opening a `$` query
+//! also requests a background refresh, even when the list is empty. A draft-only handoff
+//! defers the picker until the first frame where the user can accept a suggestion.
 //! Rich registers retain original payloads across draft clears and composer replacement;
 //! only the live register transfers, not undo or repeat history. Copies receive fresh IDs and labels
 //! before ordinary attachment pruning, including after each semantic repeat action.
@@ -502,6 +504,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 pub(crate) use vim_register::KillBufferSnapshot;
@@ -705,7 +708,7 @@ pub(crate) struct ChatComposer {
     /// prepare their argument text without also double-recording the full command invocation.
     pending_slash_command_history: Option<HistoryEntry>,
     skills: Option<Vec<SkillMetadata>>,
-    cloud_account_skills: Vec<codex_core_plugins::remote::AccountSkill>,
+    cloud_account_skills: super::CloudSkillList,
     plugins: Option<Vec<PluginCapabilitySummary>>,
     task_mentions: Option<Vec<crate::task_mentions::TaskMention>>,
     connectors_snapshot: Option<ConnectorsSnapshot>,
@@ -750,7 +753,7 @@ pub(crate) struct ComposerDraft {
     pub(super) text: String,
     text_elements: Vec<TextElement>,
     local_image_paths: Vec<PathBuf>,
-    remote_image_urls: Vec<String>,
+    remote_image_urls: Vec<Arc<str>>,
     mention_bindings: Vec<MentionBinding>,
     mention_ranges: Vec<Range<usize>>,
     pending_pastes: Vec<(String, String)>,
@@ -765,7 +768,7 @@ pub(crate) struct ComposerDraftSnapshot {
     pub(crate) cursor: usize,
     pub(crate) text_elements: Vec<TextElement>,
     pub(crate) local_images: Vec<LocalImageAttachment>,
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     pub(crate) mention_bindings: Vec<MentionBinding>,
     pub(crate) pending_pastes: Vec<(String, String)>,
     pub(crate) startup_local_history: Vec<HistoryEntry>,
@@ -870,7 +873,7 @@ impl ChatComposer {
             queue_submissions: false,
             pending_slash_command_history: None,
             skills: None,
-            cloud_account_skills: Vec::new(),
+            cloud_account_skills: Default::default(),
             plugins: None,
             task_mentions: None,
             connectors_snapshot: None,
@@ -953,11 +956,10 @@ impl ChatComposer {
         self.effort_status_line_transition = None;
     }
 
-    pub(super) fn set_cloud_account_skills(
-        &mut self,
-        mut skills: Vec<codex_core_plugins::remote::AccountSkill>,
-    ) {
-        super::skill_popup::prepare_cloud_skills(&mut skills);
+    pub(super) fn set_cloud_account_skills(&mut self, skills: super::CloudSkillList) {
+        if std::sync::Arc::ptr_eq(&self.cloud_account_skills.entries, &skills.entries) {
+            return;
+        }
         self.cloud_account_skills = skills;
         self.sync_popups();
     }
@@ -1567,7 +1569,7 @@ impl ChatComposer {
             .collect();
     }
 
-    pub(crate) fn set_remote_image_urls(&mut self, urls: Vec<String>) {
+    pub(crate) fn set_remote_image_urls(&mut self, urls: Vec<Arc<str>>) {
         if !self.sparkle.history_preview && !urls.is_empty() {
             self.dismiss_sparkle();
         }
@@ -1576,11 +1578,11 @@ impl ChatComposer {
         self.sync_popups();
     }
 
-    pub(crate) fn remote_image_urls(&self) -> Vec<String> {
+    pub(crate) fn remote_image_urls(&self) -> Vec<Arc<str>> {
         self.attachments.remote_image_urls()
     }
 
-    pub(crate) fn take_remote_image_urls(&mut self) -> Vec<String> {
+    pub(crate) fn take_remote_image_urls(&mut self) -> Vec<Arc<str>> {
         let urls = self
             .attachments
             .take_remote_image_urls(&mut self.draft.textarea);
@@ -2798,7 +2800,10 @@ impl ChatComposer {
                 .connectors_snapshot
                 .as_ref()
                 .is_some_and(|snapshot| !snapshot.connectors.is_empty());
-        skills_ready || plugins_ready || connectors_ready || !self.cloud_account_skills.is_empty()
+        skills_ready
+            || plugins_ready
+            || connectors_ready
+            || !self.cloud_account_skills.entries.is_empty()
     }
 
     fn current_prefixed_token(
@@ -2865,7 +2870,12 @@ impl ChatComposer {
     /// bindable mention matches. The query-independent catalog built during that check is carried
     /// forward only when the selected target is also ambiguous.
     fn current_mention_target(&self) -> Option<MentionCompletionTarget> {
-        if !self.mentions_enabled() && !self.popups.refresh_cloud_plugins {
+        if self
+            .popups
+            .restricted_input_mode
+            .is_some_and(RestrictedInputMode::is_handoff)
+            || (!self.mentions_enabled() && !self.popups.refresh_cloud_plugins)
+        {
             return None;
         }
         let mentions: OnceCell<Vec<MentionItem>> = OnceCell::new();
@@ -4409,6 +4419,7 @@ impl ChatComposer {
     fn mention_items(&self) -> Vec<MentionItem> {
         let mut mentions: Vec<_> = self
             .cloud_account_skills
+            .entries
             .iter()
             .filter(|skill| skill.plugin_name.is_none() || self.plugins_command_enabled)
             .map(MentionItem::from)
@@ -5145,7 +5156,7 @@ mod tests {
         crate::terminal_palette::with_test_default_colors(/*colors*/ None, || {
             composer.draft.textarea.insert_str("Explain ");
             composer.draft.textarea.insert_element("@file.rs");
-            composer.set_remote_image_urls(vec!["https://example.com/image.png".to_string()]);
+            composer.set_remote_image_urls(vec![Arc::from("https://example.com/image.png")]);
             let mut buffer = Buffer::empty(area);
             composer.render(area, &mut buffer);
             insta::assert_snapshot!("missing_terminal_palette_composer", format!("{buffer:?}"));
@@ -6684,8 +6695,8 @@ mod tests {
             "Ask Codex to do anything".to_string(),
             /*disable_paste_burst*/ false,
         );
-        let remote_image_url = "https://example.com/one.png".to_string();
-        composer.set_remote_image_urls(vec![remote_image_url.clone()]);
+        let remote_image_url = Arc::from("https://example.com/one.png");
+        composer.set_remote_image_urls(vec![Arc::clone(&remote_image_url)]);
         let text = "[Image #2] draft".to_string();
         let text_elements = vec![TextElement::new(
             (0.."[Image #2]".len()).into(),
@@ -6727,7 +6738,7 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
 
-        let remote_image_url = "https://example.com/one.png".to_string();
+        let remote_image_url = Arc::from("https://example.com/one.png");
         let local_image_path = PathBuf::from("/tmp/local-draft.png");
         composer.apply_history_entry(HistoryEntry::with_pending_and_remote(
             "[Image #2] draft".to_string(),
@@ -6737,7 +6748,7 @@ mod tests {
             )],
             vec![local_image_path.clone()],
             Vec::new(),
-            vec![remote_image_url.clone()],
+            vec![Arc::clone(&remote_image_url)],
         ));
 
         let restored_text = composer.current_text();
@@ -9418,8 +9429,8 @@ mod tests {
             /*enhanced_keys_supported*/ false,
             |composer| {
                 composer.set_remote_image_urls(vec![
-                    "https://example.com/one.png".to_string(),
-                    "https://example.com/two.png".to_string(),
+                    Arc::from("https://example.com/one.png"),
+                    Arc::from("https://example.com/two.png"),
                 ]);
                 composer.set_text_content("describe these".to_string(), Vec::new(), Vec::new());
             },
@@ -9430,8 +9441,8 @@ mod tests {
             /*enhanced_keys_supported*/ false,
             |composer| {
                 composer.set_remote_image_urls(vec![
-                    "https://example.com/one.png".to_string(),
-                    "https://example.com/two.png".to_string(),
+                    Arc::from("https://example.com/one.png"),
+                    Arc::from("https://example.com/two.png"),
                 ]);
                 composer.set_text_content("describe these".to_string(), Vec::new(), Vec::new());
                 composer.draft.textarea.set_cursor(/*pos*/ 0);
@@ -11076,8 +11087,8 @@ mod tests {
             "Ask Codex to do anything".to_string(),
             /*disable_paste_burst*/ false,
         );
-        let remote_image_url = "https://example.com/remote.png".to_string();
-        composer.set_remote_image_urls(vec![remote_image_url.clone()]);
+        let remote_image_url = Arc::from("https://example.com/remote.png");
+        composer.set_remote_image_urls(vec![Arc::clone(&remote_image_url)]);
         let path = PathBuf::from("/tmp/image1.png");
         composer.attach_image(path.clone());
 
@@ -11111,8 +11122,8 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
         let remote_image_urls = vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ];
         composer.set_remote_image_urls(remote_image_urls.clone());
 
@@ -12572,8 +12583,8 @@ mod tests {
         );
 
         composer.set_remote_image_urls(vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ]);
 
         assert_eq!(composer.current_text(), "");
@@ -12593,8 +12604,8 @@ mod tests {
         );
 
         composer.set_remote_image_urls(vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ]);
         composer.attach_image(PathBuf::from("/tmp/local.png"));
 
@@ -12617,7 +12628,7 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
 
-        composer.set_remote_image_urls(vec!["https://example.com/one.png".to_string()]);
+        composer.set_remote_image_urls(vec![Arc::from("https://example.com/one.png")]);
         let base_text = "[Image #2] hello".to_string();
         let base_elements = vec![TextElement::new(
             (0.."[Image #2]".len()).into(),
@@ -12654,7 +12665,7 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
 
-        composer.set_remote_image_urls(vec!["https://example.com/one.png".to_string()]);
+        composer.set_remote_image_urls(vec![Arc::from("https://example.com/one.png")]);
         let (submitted_text, submitted_elements) = composer
             .prepare_submission_text(/*record_history*/ true)
             .expect("remote-only submission should be generated");
@@ -12675,8 +12686,8 @@ mod tests {
         );
 
         composer.set_remote_image_urls(vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ]);
         composer.attach_image(PathBuf::from("/tmp/local.png"));
         composer.draft.textarea.set_cursor(/*pos*/ 0);
@@ -12685,7 +12696,7 @@ mod tests {
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         assert_eq!(
             composer.remote_image_urls(),
-            vec!["https://example.com/one.png".to_string()]
+            vec![Arc::<str>::from("https://example.com/one.png")]
         );
         assert_eq!(composer.current_text(), "[Image #2]");
         assert_eq!(
@@ -12695,7 +12706,7 @@ mod tests {
 
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
-        assert_eq!(composer.remote_image_urls(), Vec::<String>::new());
+        assert!(composer.remote_image_urls().is_empty());
         assert_eq!(composer.current_text(), "[Image #1]");
         assert_eq!(
             composer.attachments.local_images[0].placeholder,

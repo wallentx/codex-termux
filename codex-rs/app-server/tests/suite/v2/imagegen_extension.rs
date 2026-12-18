@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -14,6 +15,7 @@ use codex_app_server_protocol::ImageGenerationInputImage;
 use codex_app_server_protocol::ImageGenerationItem;
 use codex_app_server_protocol::ImageReference as V2ImageReference;
 use codex_app_server_protocol::ItemCompletedNotification;
+use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
@@ -22,6 +24,7 @@ use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::Turn;
+use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::UserInput as V2UserInput;
@@ -208,7 +211,7 @@ async fn standalone_image_generation_returns_saved_path_hint_to_model(
     assert_eq!(
         image,
         GeneratedImageRef::Inline {
-            result: result.to_string(),
+            result: Arc::from(result),
         }
     );
     assert_eq!(transparent_background, Some(false));
@@ -390,7 +393,7 @@ async fn transparent_image_preserves_output_metadata_and_persisted_history(
         .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
-    start_image_generation_turn(&mut mcp, ThreadStartParams::default()).await?;
+    start_image_generation_turn(&mut mcp, image_blob_thread_params()).await?;
 
     let completed = timeout(
         DEFAULT_READ_TIMEOUT,
@@ -402,33 +405,27 @@ async fn transparent_image_preserves_output_metadata_and_persisted_history(
         mcp.read_stream_until_notification_message("turn/completed"),
     )
     .await??;
-    let thread_id = completed.thread_id.clone();
-    let ThreadItemPayload::ImageGeneration(ImageGenerationItem {
-        status,
-        image,
-        transparent_background,
-        input_images,
-        image_metadata,
-        ..
-    }) = completed.item.payload
-    else {
+    let thread_id = completed.thread_id;
+    let ThreadItemPayload::ImageGeneration(generated) = completed.item.payload else {
         panic!("expected completed image-generation item");
     };
-    assert_eq!(status, "completed");
+    assert_eq!(generated.status, "completed");
     assert_eq!(
-        image,
+        generated.image,
         GeneratedImageRef::Inline {
-            result: RESULT.to_string(),
+            result: Arc::from(RESULT),
         }
     );
-    assert_eq!(transparent_background, Some(true));
-    assert_eq!(input_images, expected_inputs);
+    assert_eq!(generated.transparent_background, Some(true));
+    assert_eq!(generated.generation_id.as_deref(), Some("gen-transparent"));
+    assert_eq!(generated.input_images, expected_inputs);
     assert_eq!(
-        image_metadata.get("futureKey"),
+        generated.image_metadata.get("futureKey"),
         Some(&json!({"nestedKey": [0, false, null]}))
     );
 
     drop(mcp);
+    assert_image_blob_in_rollout(codex_home.path(), &thread_id, "item_completed").await?;
     let mut resumed = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&[("OPENAI_API_KEY", None)])
@@ -440,49 +437,30 @@ async fn transparent_image_preserves_output_metadata_and_persisted_history(
             include_turns: true,
         })
         .await?;
-    let ThreadReadResponse { thread, .. } =
+    let read: ThreadReadResponse =
         timeout(DEFAULT_READ_TIMEOUT, resumed.read_response(read_id)).await??;
-    let persisted_image = thread
-        .turns
-        .iter()
-        .flat_map(Turn::item_payloads)
-        .find_map(|item| match item {
-            ThreadItemPayload::ImageGeneration(item) => Some(item),
-            _ => None,
-        })
-        .context("persisted legacy history should contain the generated image")?;
-    assert_eq!(persisted_image.transparent_background, Some(true));
-    assert_eq!(
-        persisted_image.generation_id.as_deref(),
-        Some("gen-transparent")
-    );
-    assert_eq!(persisted_image.input_images, expected_inputs);
-    assert_eq!(persisted_image.image_metadata, image_metadata);
-
     let resume_id = resumed
         .send_thread_resume_request(ThreadResumeParams {
             thread_id,
             ..Default::default()
         })
         .await?;
-    let ThreadResumeResponse { thread, .. } =
+    let resume: ThreadResumeResponse =
         timeout(DEFAULT_READ_TIMEOUT, resumed.read_response(resume_id)).await??;
-    let resumed_image = thread
-        .turns
-        .iter()
-        .flat_map(Turn::item_payloads)
-        .find_map(|item| match item {
-            ThreadItemPayload::ImageGeneration(item) => Some(item),
-            _ => None,
-        })
-        .context("resumed legacy history should contain the generated image")?;
-    assert_eq!(resumed_image.transparent_background, Some(true));
-    assert_eq!(
-        resumed_image.generation_id.as_deref(),
-        Some("gen-transparent")
-    );
-    assert_eq!(resumed_image.input_images, expected_inputs);
-    assert_eq!(resumed_image.image_metadata, image_metadata);
+    for (method, thread) in [
+        ("thread/read", read.thread),
+        ("thread/resume", resume.thread),
+    ] {
+        let image = thread
+            .turns
+            .iter()
+            .flat_map(Turn::item_payloads)
+            .find_map(|item| match item {
+                ThreadItemPayload::ImageGeneration(item) => Some(item),
+                _ => None,
+            });
+        assert_eq!(image, Some(&generated), "unexpected image in {method}");
+    }
 
     Ok(())
 }
@@ -701,7 +679,7 @@ async fn standalone_image_generation_failure_emits_terminal_item(
             status: "failed".to_string(),
             revised_prompt: Some("paint a blue whale".to_string()),
             image: GeneratedImageRef::Inline {
-                result: String::new(),
+                result: Arc::default(),
             },
             transparent_background: None,
             failure: None,
@@ -953,7 +931,7 @@ async fn transparent_image_edit_preserves_metadata_and_recent_pathless_image(
                 },
                 V2UserInput::Image {
                     image: V2ImageReference::Inline {
-                        url: image_url.to_string(),
+                        url: Arc::from(image_url),
                     },
                     detail: None,
                 },
@@ -1082,10 +1060,10 @@ generatedImage(result);
         .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
-    start_image_generation_turn(&mut mcp, ThreadStartParams::default()).await?;
-    timeout(
+    start_image_generation_turn(&mut mcp, image_blob_thread_params()).await?;
+    let completed: TurnCompletedNotification = timeout(
         DEFAULT_READ_TIMEOUT,
-        mcp.read_stream_until_notification_message("turn/completed"),
+        mcp.read_notification("turn/completed"),
     )
     .await??;
 
@@ -1125,7 +1103,13 @@ generatedImage(result);
         })
     );
 
-    Ok(())
+    drop(mcp);
+    assert_image_blob_in_rollout(
+        codex_home.path(),
+        &completed.thread_id,
+        "custom_tool_call_output",
+    )
+    .await
 }
 
 #[cfg(not(windows))]
@@ -1210,7 +1194,7 @@ text(imagegen.description);
                 },
                 V2UserInput::Image {
                     image: V2ImageReference::Inline {
-                        url: TINY_PNG_DATA_URL.to_string(),
+                        url: Arc::from(TINY_PNG_DATA_URL),
                     },
                     detail: None,
                 },
@@ -1234,7 +1218,7 @@ text(imagegen.description);
             status: "completed".to_string(),
             revised_prompt: Some("animate the attached image".to_string()),
             image: GeneratedImageRef::Inline {
-                result: ANIMATED_RESULT.to_string(),
+                result: Arc::from(ANIMATED_RESULT),
             },
             transparent_background: Some(false),
             failure: None,
@@ -1309,6 +1293,38 @@ fn imagegen_arguments(prompt: &str, transparent_background: Option<bool>) -> ser
         arguments["transparent_background"] = json!(transparent_background);
     }
     arguments
+}
+
+fn image_blob_thread_params() -> ThreadStartParams {
+    ThreadStartParams {
+        history_mode: Some(ThreadHistoryMode::Paginated),
+        config: Some(std::collections::HashMap::from([(
+            "features.rollout_image_blobs".to_string(),
+            json!(true),
+        )])),
+        ..Default::default()
+    }
+}
+
+async fn assert_image_blob_in_rollout(
+    codex_home: &Path,
+    thread_id: &str,
+    item_type: &str,
+) -> Result<()> {
+    let path = codex_rollout::find_thread_path_by_id_str(
+        codex_home, thread_id, /*state_db_ctx*/ None,
+    )
+    .await?
+    .context("missing image rollout")?;
+    let rollout = std::fs::read_to_string(path)?;
+    let kind = format!(r#""type":"{item_type}""#);
+    assert!(
+        rollout.lines().any(|line| {
+            line.contains(&kind) && line.contains(r#""pointer":"#) && !line.contains(RESULT)
+        }),
+        "missing image reference in {item_type}"
+    );
+    Ok(())
 }
 
 async fn start_image_generation_turn(

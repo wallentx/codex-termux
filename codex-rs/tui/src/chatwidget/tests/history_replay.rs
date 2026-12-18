@@ -341,6 +341,8 @@ async fn replayed_delegated_tool_output_is_attributed_without_seeding_composer_h
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
 
     let item = AppServerThreadItemPayload::FunctionCallOutput {
+        kind: None,
+        is_steer: false,
         id: "delegation-1".to_string(),
         name: "send_message_to_thread".to_string(),
         namespace: Some("codex_tui".to_string()),
@@ -414,6 +416,112 @@ async fn replayed_delegated_tool_output_is_attributed_without_seeding_composer_h
 }
 
 #[tokio::test]
+async fn replayed_explicit_prompts_render_without_thread_attribution_or_composer_history() {
+    use codex_app_server_protocol::FunctionCallOutputKind::Automation;
+    use codex_app_server_protocol::FunctionCallOutputKind::Delegation;
+    use codex_app_server_protocol::FunctionCallOutputKind::ToolResult;
+
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let assignment = |id: &str, kind, text: &str| AppServerThreadItemPayload::FunctionCallOutput {
+        id: id.to_string(),
+        namespace: Some("tasks".into()),
+        name: "assign".into(),
+        kind,
+        is_steer: false,
+        output: FunctionCallOutputBody::Text(text.into()),
+    };
+    let scheduled = |id: &str, kind, text: &str| AppServerThreadItemPayload::FunctionCallOutput {
+        id: id.to_string(),
+        namespace: Some("agent".into()),
+        name: "automation_run".into(),
+        kind,
+        is_steer: false,
+        output: FunctionCallOutputBody::Text(text.into()),
+    };
+    let items = [
+        assignment("task", Some(Delegation), "Check the build."),
+        assignment(
+            "compact",
+            Some(Delegation),
+            concat!(
+                "<codex_delegation><source_thread_id>source</source_thread_id>",
+                "<source_orbit_id>orbit</source_orbit_id>",
+                "<input>Check `&lt;main&gt;`.</input></codex_delegation>",
+            ),
+        ),
+        AppServerThreadItemPayload::FunctionCallOutput {
+            id: "handoff".into(),
+            namespace: Some("codex_app".into()),
+            name: "handoff_thread".into(),
+            kind: Some(Delegation),
+            is_steer: false,
+            output: FunctionCallOutputBody::Text(
+                concat!(
+                    "<codex_delegation>\n  <source_thread_id>source</source_thread_id>\n",
+                    "  <input>Run tests &amp; report.</input>\n</codex_delegation>",
+                )
+                .into(),
+            ),
+        },
+        assignment("receipt", Some(ToolResult), "Message delivered."),
+        assignment("unmarked", None, "Ordinary output"),
+        assignment("blank", Some(Delegation), "  "),
+        scheduled(
+            "cron",
+            Some(Automation),
+            concat!(
+                "Automation: Daily\nAutomation ID: daily\nAutomation memory: /tmp/memory\n",
+                "Last run: never\n\nReview the build log.",
+            ),
+        ),
+        scheduled(
+            "heartbeat",
+            None,
+            concat!(
+                "<heartbeat><automation_id>a</automation_id>",
+                "<current_time_iso>2026-12-14T12:00:00Z</current_time_iso>",
+                "<instructions>Check for changes.</instructions></heartbeat>",
+            ),
+        ),
+        scheduled("unsupported", Some(Automation), "Scheduled work."),
+        AppServerThreadItemPayload::FunctionCallOutput {
+            id: "follow-up".into(),
+            namespace: Some("tasks".into()),
+            name: "assign".into(),
+            kind: Some(Delegation),
+            is_steer: true,
+            output: FunctionCallOutputBody::Text("Send the report.".into()),
+        },
+    ];
+    for item in &items {
+        chat.replay_thread_item(
+            item.clone(),
+            "turn-1".into(),
+            ReplayKind::ResumeInitialMessages,
+        );
+    }
+    let cells = drain_insert_history(&mut rx);
+    let projected = crate::thread_transcript::thread_items_to_transcript_cells(
+        /*thread_id*/ None,
+        &chat.config.cwd,
+        items,
+        crate::thread_transcript::RawReasoningVisibility::Hidden,
+        /*config*/ None,
+    );
+    let rendered = lines_to_single_string(&cells.concat());
+    // Chat inserts a blank line between messages when it drains history cells.
+    let transcript = projected
+        .iter()
+        .map(|cell| lines_to_single_string(&cell.transcript_lines(/*width*/ 80)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(transcript, rendered);
+    assert_chatwidget_snapshot!("replayed_explicit_prompts", rendered);
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(chat.bottom_pane.composer_text(), "");
+}
+
+#[tokio::test]
 async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     let review_hint = "current changes";
@@ -467,6 +575,7 @@ async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history()
                     ThreadItem::untimed(user_message("review-prompt-1", review_prompt)),
                     ThreadItem::untimed(user_message("review-prompt-2", review_prompt)),
                     ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+                        file_environment: None,
                         moderation: None,
                         id: "review-result".to_string(),
                         text: "review result is retained".to_string(),
@@ -586,7 +695,7 @@ async fn replayed_user_message_preserves_remote_image_urls() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
 
     let message = "replayed with remote image".to_string();
-    let remote_image_urls = vec!["https://example.com/image.png".to_string()];
+    let remote_image_urls: Vec<Arc<str>> = vec![Arc::from("https://example.com/image.png")];
 
     let thread_id = ThreadId::new();
     let rollout_file = NamedTempFile::new().unwrap();
@@ -872,7 +981,7 @@ async fn session_configured_external_sandbox_keeps_external_runtime_policy() {
 async fn replayed_user_message_with_only_remote_images_renders_history_cell() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
 
-    let remote_image_urls = vec!["https://example.com/remote-only.png".to_string()];
+    let remote_image_urls: Vec<Arc<str>> = vec![Arc::from("https://example.com/remote-only.png")];
 
     let thread_id = ThreadId::new();
     let rollout_file = NamedTempFile::new().unwrap();
@@ -1066,6 +1175,7 @@ async fn prompt_edit_stops_streaming_without_submitting_queued_input() {
     let retained_turn = AppServerTurn {
         items: vec![
             ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "retained-response".to_string(),
                 text: "retained response".to_string(),
@@ -1084,6 +1194,7 @@ async fn prompt_edit_stops_streaming_without_submitting_queued_input() {
                 }],
             }),
             ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "private-commentary".to_string(),
                 text: "hidden voice commentary".to_string(),

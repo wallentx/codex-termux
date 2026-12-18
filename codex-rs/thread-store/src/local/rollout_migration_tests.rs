@@ -47,6 +47,8 @@ use codex_protocol::protocol::TurnStartedEvent;
 use codex_protocol::protocol::UserMessageAudioKind;
 use codex_protocol::protocol::UserMessageEvent;
 use codex_protocol::protocol::UserMessageImageKind;
+use codex_protocol::user_input::ByteRange;
+use codex_protocol::user_input::TextElement;
 use codex_protocol::user_input::UserInput;
 use codex_rollout::CompactedItem;
 use codex_rollout::RetainedContextEvent;
@@ -171,6 +173,7 @@ fn user_message(text: &str) -> RolloutItem {
 
 fn agent_message(text: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+        file_environment: None,
         moderation: None,
         message: text.to_string(),
         phase: None,
@@ -337,11 +340,18 @@ async fn list_active_summary_turns(store: &LocalThreadStore, thread_id: ThreadId
 
 #[tokio::test]
 async fn migration_publishes_canonical_projected_history_and_is_idempotent() {
+    assert_migrated_user_message("first question", Vec::new()).await;
+    let element = TextElement::new(ByteRange { start: 0, end: 0 }, Some("selection".into()));
+    assert_migrated_user_message("", vec![element]).await;
+}
+
+async fn assert_migrated_user_message(message: &str, text_elements: Vec<TextElement>) {
     let home = TempDir::new().expect("create Codex home");
     let thread_id = ThreadId::new();
     let user_event = UserMessageEvent {
-        message: "first question".to_string(),
-        images: Some(vec!["https://example.com/image.png".to_string()]),
+        message: message.to_string(),
+        text_elements: text_elements.clone(),
+        images: Some(vec![Arc::from("https://example.com/image.png")]),
         image_details: vec![Some(ImageDetail::Original)],
         file_ids: Some(vec!["file_123".to_string()]),
         file_id_details: vec![Some(ImageDetail::High)],
@@ -409,8 +419,8 @@ async fn migration_publishes_canonical_projected_history_and_is_idempotent() {
     });
     let expected_content = vec![
         UserInput::Text {
-            text: "first question".to_string(),
-            text_elements: Vec::new(),
+            text: message.to_string(),
+            text_elements,
         },
         UserInput::Image {
             image: ImageReference::File {
@@ -420,7 +430,7 @@ async fn migration_publishes_canonical_projected_history_and_is_idempotent() {
         },
         UserInput::Image {
             image: ImageReference::Inline {
-                image_url: "https://example.com/image.png".to_string(),
+                image_url: Arc::from("https://example.com/image.png"),
             },
             detail: Some(ImageDetail::Original),
         },
@@ -528,9 +538,9 @@ async fn migration_projects_explicit_and_implicit_legacy_completed_items() {
     assert_eq!(items.items[0].turn_id, "explicit");
     assert_eq!(items.items[3].turn_id, turns.turns[1].turn_id);
     let command: serde_json::Value =
-        serde_json::from_slice(&items.items[0].item_json).expect("parse projected command");
+        serde_json::to_value(&items.items[0].payload).expect("parse projected command");
     let reasoning: serde_json::Value =
-        serde_json::from_slice(&items.items[3].item_json).expect("parse projected reasoning");
+        serde_json::to_value(&items.items[3].payload).expect("parse projected reasoning");
     assert_eq!(command["type"], "commandExecution");
     let aggregated_output = command["aggregatedOutput"]
         .as_str()
@@ -545,7 +555,7 @@ async fn migration_projects_explicit_and_implicit_legacy_completed_items() {
     for (item, model) in items.items[1..3].iter().zip([None, Some("gpt-5")]) {
         assert_eq!(item.turn_id, "explicit");
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&item.item_json).unwrap(),
+            serde_json::to_value(&item.payload).unwrap(),
             json!({
                 "type": "subAgentActivity",
                 "id": if model.is_some() { "spawn" } else { "old-spawn" },
@@ -568,7 +578,7 @@ async fn migration_preserves_image_generation_failure_metadata() {
         status: "failed".to_string(),
         revised_prompt: Some("paint a blue whale".to_string()),
         image: GeneratedImageRef::Inline {
-            result: String::new(),
+            result: Arc::default(),
         },
         transparent_background: None,
         failure: Some(ImageGenerationFailure::UsageLimitExceeded {
@@ -636,7 +646,7 @@ async fn migration_preserves_image_generation_input_observations() {
         status: "completed".to_string(),
         revised_prompt: Some("paint a blue whale".to_string()),
         image: GeneratedImageRef::Inline {
-            result: "cG5n".to_string(),
+            result: Arc::from("cG5n"),
         },
         transparent_background: None,
         failure: None,

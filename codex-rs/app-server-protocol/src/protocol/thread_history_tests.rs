@@ -8,6 +8,7 @@ use crate::protocol::v2::AsyncUserInputQuestion;
 use crate::protocol::v2::CommandAction;
 use crate::protocol::v2::CommandExecutionSource;
 use crate::protocol::v2::FileUpdateChange;
+use crate::protocol::v2::MessageFileEnvironment;
 use crate::protocol::v2::PatchApplyStatus;
 use crate::protocol::v2::PatchChangeKind;
 use crate::protocol::v2::WebSearchAction;
@@ -16,6 +17,8 @@ use codex_extension_items::image_generation::ImageGenerationInputImage;
 use codex_extension_items::sleep::SleepItem as CoreSleepItem;
 use codex_protocol::ThreadId;
 use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreDynamicToolCallOutputContentItem;
+use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::AgentMessageItem;
 use codex_protocol::items::CommandExecutionItem as CoreCommandExecutionItem;
 use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
 use codex_protocol::items::EnteredReviewModeItem as CoreEnteredReviewModeItem;
@@ -58,10 +61,13 @@ use codex_protocol::protocol::UserMessageEvent;
 use codex_protocol::protocol::WebSearchBeginEvent;
 use codex_protocol::protocol::WebSearchEndEvent;
 use codex_protocol::review_format::REVIEW_FALLBACK_MESSAGE;
+use codex_protocol::user_input::ByteRange;
+use codex_protocol::user_input::TextElement;
 use codex_protocol::user_input::UserInput as CoreUserInput;
 use codex_rollout::CompactedItem;
 use codex_utils_absolute_path::test_support::PathBufExt;
 use codex_utils_absolute_path::test_support::test_path_buf;
+use codex_utils_path_uri::LegacyAppPathString;
 use pretty_assertions::assert_eq;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -154,6 +160,7 @@ fn builds_multiple_turns_with_reasoning_items() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::AgentReasoning(AgentReasoningEvent {
             text: "thinking".into(),
@@ -169,6 +176,7 @@ fn builds_multiple_turns_with_reasoning_items() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -212,6 +220,7 @@ fn builds_multiple_turns_with_reasoning_items() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }
     );
     assert_eq!(
@@ -248,6 +257,7 @@ fn builds_multiple_turns_with_reasoning_items() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }
     );
 }
@@ -359,6 +369,30 @@ fn review_mode_items_replay_without_turn_started() {
             },
         ]
     );
+}
+
+#[test]
+fn legacy_history_preserves_text_elements_on_blank_messages() {
+    let element = TextElement::new(ByteRange { start: 0, end: 0 }, Some("selection".into()));
+    for message in ["", " \t"] {
+        let turns = build_turns_from_rollout_items(&[RolloutItem::EventMsg(
+            EventMsg::UserMessage(UserMessageEvent {
+                message: message.into(),
+                text_elements: vec![element.clone()],
+                ..Default::default()
+            }),
+        )]);
+        let ThreadItemPayload::UserMessage { content, .. } = &turns[0].items[0].payload else {
+            panic!("expected a user message");
+        };
+        assert_eq!(
+            content,
+            &[UserInput::Text {
+                text: message.into(),
+                text_elements: vec![element.clone().into()],
+            }]
+        );
+    }
 }
 
 #[test]
@@ -617,7 +651,7 @@ fn rebuilds_extension_image_generation_item_from_persisted_completion() {
                     status: "completed".to_string(),
                     revised_prompt: Some("A blue square".to_string()),
                     image: GeneratedImageRef::Inline {
-                        result: "cG5n".to_string(),
+                        result: Arc::from("cG5n"),
                     },
                     transparent_background: Some(true),
                     failure: None,
@@ -651,7 +685,7 @@ fn rebuilds_extension_image_generation_item_from_persisted_completion() {
             status: "completed".to_string(),
             revised_prompt: Some("A blue square".to_string()),
             image: GeneratedImageRef::Inline {
-                result: "cG5n".to_string(),
+                result: Arc::from("cG5n"),
             },
             transparent_background: Some(true),
             failure: None,
@@ -849,7 +883,7 @@ fn preserves_user_message_client_id_from_legacy_event() {
 }
 
 #[test]
-fn preserves_agent_message_phase_delivery_and_questions_in_history() {
+fn preserves_agent_message_metadata_in_legacy_history() {
     let questions = vec![
         AsyncUserInputQuestion {
             title: "Which environment?".into(),
@@ -860,16 +894,26 @@ fn preserves_agent_message_phase_delivery_and_questions_in_history() {
             options: None,
         },
     ];
-    let events = vec![EventMsg::AgentMessage(AgentMessageEvent {
+    let environment = MessageFileEnvironment {
+        environment_id: String::from("desktop"),
+        cwd: Some(LegacyAppPathString::from_string("/workspace/repo/src")),
+        workspace_roots: vec![LegacyAppPathString::from_string("/workspace")],
+    };
+    let message = AgentMessageItem {
         moderation: None,
-        message: "Final reply".into(),
+        id: String::from("agent-1"),
+        content: vec![AgentMessageContent::Text {
+            text: String::from("Final reply"),
+        }],
         phase: Some(CoreMessagePhase::FinalAnswer),
         memory_citation: None,
         delivery: Some(AgentMessageDelivery::Async),
         questions: Some(questions.clone()),
-    })];
-
-    let items = events
+        file_environment: Some(environment.clone()),
+    };
+    let wire = serde_json::to_vec(&message.as_legacy_events()).unwrap();
+    let items = serde_json::from_slice::<Vec<EventMsg>>(&wire)
+        .unwrap()
         .into_iter()
         .map(RolloutItem::EventMsg)
         .collect::<Vec<_>>();
@@ -885,6 +929,7 @@ fn preserves_agent_message_phase_delivery_and_questions_in_history() {
             memory_citation: None,
             delivery: Some(AgentMessageDelivery::Async),
             questions: Some(questions),
+            file_environment: Some(environment),
         }
     );
 }
@@ -997,6 +1042,7 @@ fn splits_reasoning_when_interleaved() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::AgentReasoning(AgentReasoningEvent {
             text: "second summary".into(),
@@ -1041,6 +1087,7 @@ fn marks_turn_as_interrupted_when_aborted() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: None,
@@ -1060,6 +1107,7 @@ fn marks_turn_as_interrupted_when_aborted() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -1094,6 +1142,7 @@ fn marks_turn_as_interrupted_when_aborted() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }
     );
 
@@ -1121,6 +1170,7 @@ fn marks_turn_as_interrupted_when_aborted() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }
     );
 }
@@ -1136,6 +1186,7 @@ fn drops_last_turns_on_thread_rollback() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         user_message("Second"),
         EventMsg::AgentMessage(AgentMessageEvent {
@@ -1145,6 +1196,7 @@ fn drops_last_turns_on_thread_rollback() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::ThreadRolledBack(ThreadRolledBackEvent { num_turns: 1 }),
         user_message("Third"),
@@ -1155,6 +1207,7 @@ fn drops_last_turns_on_thread_rollback() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -1188,6 +1241,7 @@ fn drops_last_turns_on_thread_rollback() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                file_environment: None,
             },
         ]
     );
@@ -1210,6 +1264,7 @@ fn drops_last_turns_on_thread_rollback() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                file_environment: None,
             },
         ]
     );
@@ -1226,6 +1281,7 @@ fn thread_rollback_clears_all_turns_when_num_turns_exceeds_history() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         user_message("Two"),
         EventMsg::AgentMessage(AgentMessageEvent {
@@ -1235,6 +1291,7 @@ fn thread_rollback_clears_all_turns_when_num_turns_exceeds_history() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::ThreadRolledBack(ThreadRolledBackEvent { num_turns: 99 }),
     ];
@@ -2171,6 +2228,7 @@ fn late_turn_complete_does_not_close_active_turn() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         turn_completed("turn-b"),
     ];
@@ -2310,6 +2368,7 @@ fn late_turn_aborted_does_not_interrupt_active_turn() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
     ];
 
@@ -2546,6 +2605,7 @@ fn rollback_failed_error_does_not_mark_turn_failed() {
             memory_citation: None,
             delivery: None,
             questions: None,
+            file_environment: None,
         }),
         EventMsg::Error(ErrorEvent {
             misalignment: None,

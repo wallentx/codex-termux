@@ -23,6 +23,7 @@ use codex_rollout::CompactedItem;
 use codex_rollout::RolloutLine;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 use tempfile::tempdir;
 
 fn preview_line(speaker: TranscriptPreviewSpeaker, text: &str) -> TranscriptPreviewLine {
@@ -41,6 +42,7 @@ fn rollout_user_message(text: &str) -> RolloutItem {
 
 fn rollout_agent_message(text: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::AgentMessage(AgentMessageEvent {
+        file_environment: None,
         moderation: None,
         message: text.to_string(),
         phase: None,
@@ -275,6 +277,7 @@ fn legacy_transcript_preview_falls_back_when_scan_budget_is_exhausted() {
 #[test]
 fn transcript_preview_reverse_scan_stops_before_older_items() {
     let newest = ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: String::from("final"),
         text: String::from("one\ntwo\nthree\nfour\nfive\nsix"),
@@ -373,7 +376,7 @@ async fn transcript_preview_for_history_mode(
         } else {
             UserInput::Image {
                 image: ImageReference::Inline {
-                    url: String::from(
+                    url: Arc::from(
                         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
                     ),
                 },

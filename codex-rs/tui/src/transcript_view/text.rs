@@ -485,7 +485,14 @@ impl TextLayout {
             return None;
         };
         let byte = origin.range.start + offset - position;
-        let column = display_width(&origin.text[..byte]) + usize::from(trailing);
+        let column = if display_row.visual.is_some()
+            && let Some(width) = table.rtl_width
+        {
+            // In a mirrored grid, omitted cells occupy the visual left margin.
+            width.checked_sub(usize::from(column) - display_row.first_column + 1)?
+        } else {
+            display_width(&origin.text[..byte]) + usize::from(trailing)
+        };
         let cell = table.cell_at(byte + usize::from(trailing), column)?;
         Some(TableCellHit::new(
             table,
@@ -1368,14 +1375,13 @@ fn layout_line(logical: &LogicalLine, text_start: usize, width: u16) -> Vec<Text
                 Alignment::Right => columns.saturating_sub(text_width),
             };
             let range = text_start + source.start..text_start + source.end;
-            let visual = logical.origin.bidi.as_ref().and_then(|levels| {
-                let start = logical.origin.range.start;
-                bidi::project(
-                    &wrapped,
-                    levels.get(start + source.start..start + source.end)?,
-                    columns,
-                )
-            });
+            let start = logical.origin.range.start;
+            let visual = bidi::project(
+                &wrapped,
+                &logical.origin,
+                start + source.start..start + source.end,
+                columns,
+            );
             TextRow {
                 markdown_reply: crate::style::ReplyColors::new(
                     &logical.origin,

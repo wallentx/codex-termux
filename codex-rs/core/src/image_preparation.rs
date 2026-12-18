@@ -297,7 +297,7 @@ fn replay_image_url<'a>(
             }
             source.prepared_url_digest == digest
         })
-        .map(|source| source.original_data_url.as_str())
+        .map(|source| source.original_data_url.as_ref())
 }
 
 async fn prepare_tool_output(
@@ -475,13 +475,13 @@ async fn prepare_image(
         .await
     {
         Ok(UploadResult::Inline { bytes }) => ImageReference::Inline {
-            image_url: data_url_from_bytes(&prepared.encoded.mime, &bytes),
+            image_url: Arc::from(data_url_from_bytes(&prepared.encoded.mime, &bytes)),
         },
         Ok(UploadResult::File { file_id }) => ImageReference::File { file_id },
         Err(error) => {
             warn!(kind = ?error.kind(), "failed to upload prepared image");
             ImageReference::Inline {
-                image_url: prepared.into_data_url(),
+                image_url: Arc::from(prepared.into_data_url()),
             }
         }
     };
@@ -504,9 +504,11 @@ async fn prepare_image(
             .push(ImageReplaySource {
                 prepared_url_digest: sha1_digest(prepared_url.as_bytes()).to_vec(),
                 detail: *detail,
-                original_data_url: Arc::new(format!(
-                    "{REPLAY_IMAGE_DATA_URL_PREFIX}{source_payload}"
-                )),
+                original_data_url: if image_url.starts_with(REPLAY_IMAGE_DATA_URL_PREFIX) {
+                    Arc::clone(image_url)
+                } else {
+                    Arc::from(format!("{REPLAY_IMAGE_DATA_URL_PREFIX}{source_payload}"))
+                },
             });
     }
     *image = prepared_image;

@@ -63,6 +63,7 @@ use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::OutgoingMessageSender;
 use crate::outgoing_message::QueuedOutgoingMessage;
 use crate::plugin_config_reload::PluginStartupConfig;
+pub use crate::startup_error::LocalStateDbStartupError;
 use crate::transport::CHANNEL_CAPACITY;
 use crate::transport::OutboundConnectionState;
 use crate::transport::route_outgoing_envelope;
@@ -96,6 +97,7 @@ use codex_protocol::protocol::SessionSource;
 pub use codex_rollout::StateDbHandle;
 pub use codex_state::log_db::LogDbLayer;
 use codex_utils_path_uri::PathUri;
+pub use storage::EmbeddedStorage;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -104,6 +106,8 @@ use tracing::warn;
 
 #[path = "in_process_bootstrap.rs"]
 mod bootstrap;
+#[path = "in_process_storage.rs"]
+mod storage;
 
 const IN_PROCESS_CONNECTION_ID: ConnectionId = ConnectionId(0);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -539,7 +543,10 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
     let config_manager = ConfigManager::new(
         args.config.codex_home.to_path_buf(),
         args.cli_overrides,
-        args.loader_overrides,
+        LoaderOverrides {
+            feature_policy: args.config.features.feature_policy(),
+            ..args.loader_overrides
+        },
         args.strict_config,
         args.cloud_config_bundle,
         args.arg0_paths.clone(),
@@ -1320,6 +1327,7 @@ mod tests {
                 "thread-1".to_string(),
                 "turn-1".to_string(),
                 ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "item-1".to_string(),
                     text: "Still working".to_string(),

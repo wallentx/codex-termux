@@ -471,6 +471,8 @@ fn cloud_message(
             tier => tier,
         };
         (params.model.take(), params.effort.take(), tier)
+    } else if turn_trigger.as_deref() == Some("exec") {
+        (None, params.effort.take(), None)
     } else {
         (None, None, None)
     };
@@ -512,7 +514,9 @@ fn cloud_message(
             }
             protocol::UserInput::Image { image, detail } => cloud::UserMessageInput::Image {
                 image: match image {
-                    protocol::ImageReference::Inline { url } => cloud::ImageReference::Url(url),
+                    protocol::ImageReference::Inline { url } => {
+                        cloud::ImageReference::Url(url.to_string())
+                    }
                     protocol::ImageReference::File { file_id } => {
                         cloud::ImageReference::FileId(file_id)
                     }

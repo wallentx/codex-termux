@@ -39,6 +39,8 @@ pub(crate) struct WorkerSelfStop {
 /// Request-scoped state that may change between model sampling requests.
 #[derive(Clone)]
 pub(crate) struct StepContext {
+    /// Response that dispatched this step's tools, pinned for deferred invocations.
+    pub(crate) source_response_id: OnceLock<String>,
     /// Input prefix captured for this normal inference attempt, acknowledged with its output.
     pub(crate) sampled_through_sequence: Option<u64>,
     /// Input origin frozen when sampling begins; unrelated steers cannot retarget an issued tool.
@@ -106,7 +108,8 @@ impl StepContext {
                 AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID => {
                     Some(Feature::IncrementalToolsLegacy)
                 }
-                GCP_PROVIDER_ID => Some(Feature::IncrementalToolsLegacyGcp),
+                // Custom Vertex catalogs can still use regular Responses with tools in history.
+                GCP_PROVIDER_ID => Some(Feature::IncrementalTools),
                 _ => None,
             }
         }

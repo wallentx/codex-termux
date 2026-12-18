@@ -45,7 +45,6 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_approval_presets::ApprovalPreset;
 use codex_utils_path_uri::PathUri;
-use strum_macros::IntoStaticStr;
 use uuid::Uuid;
 
 use crate::app_command::AppCommand;
@@ -344,7 +343,7 @@ impl std::fmt::Debug for OriginRequestHandle {
 }
 
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, IntoStaticStr)]
+#[derive(Debug)]
 pub(crate) enum AppEvent {
     /// The local operating system is entering sleep.
     SystemSleep,
@@ -361,6 +360,7 @@ pub(crate) enum AppEvent {
     StatuslineRead(crate::chatwidget::StatuslineReadEvent),
     Dot(crate::dot::Event),
     AccountEmailLoaded {
+        chatgpt_identity: Option<(String, String)>,
         request_id: uuid::Uuid,
         email: Option<String>,
         workspace: Option<String>,
@@ -575,6 +575,7 @@ pub(crate) enum AppEvent {
     OpenSidebarDocument {
         backend_id: crate::backend_id::BackendId,
         source: ThreadId,
+        focused_thread: ThreadId,
         link: crate::markdown_render::FileLink,
     },
     OpenModelSidebarDocument {
@@ -586,6 +587,7 @@ pub(crate) enum AppEvent {
         backend_id: crate::backend_id::BackendId,
         parent: ThreadId,
         source: ThreadId,
+        focused_thread: ThreadId,
         request: uuid::Uuid,
         original_path: codex_app_server_client::AppServerPath,
         path: std::result::Result<codex_utils_path_uri::PathUri, String>,
@@ -1507,11 +1509,22 @@ pub(crate) enum AppEvent {
         result: Result<SkillsListResponse, String>,
     },
 
+    /// Account loss is connection-wide, even if the requesting editor has since closed.
+    CloudAccountAccessLost {
+        backend: crate::backend_id::BackendId,
+    },
+
+    CloudAccountLoginChecked {
+        backend: crate::backend_id::BackendId,
+        check_id: Uuid,
+        current: bool,
+    },
+
     /// Skill inventory for the native Cloud account.
     CloudAccountSkillsLoaded {
         backend: crate::backend_id::BackendId,
         request_id: Uuid,
-        result: Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>, String>,
+        result: Result<codex_core_plugins::remote::AccountSkillCatalog, String>,
     },
 
     /// Result of the skills refresh issued while replaying a docked conversation.
@@ -2051,12 +2064,14 @@ pub(crate) enum AppEvent {
 
     /// Open the feedback note entry overlay after the user selects a category.
     OpenFeedbackNote {
+        share: Option<FeedbackShareTarget>,
         category: FeedbackCategory,
         consent: FeedbackConsent,
     },
 
     /// Open the attachment consent popup for feedback after selecting a category.
     OpenFeedbackConsent {
+        share: Option<FeedbackShareTarget>,
         category: FeedbackCategory,
     },
 
@@ -2293,9 +2308,16 @@ pub(crate) enum FeedbackCategory {
     Other,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FeedbackShareTarget {
+    pub(crate) thread_id: ThreadId,
+    pub(crate) turn_id: String,
+    pub(crate) share: codex_app_server_protocol::FeedbackModelRequestShare,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FeedbackDestination {
-    OpenAi,
+    OpenAi(Option<FeedbackShareTarget>),
     LocalZip,
 }
 

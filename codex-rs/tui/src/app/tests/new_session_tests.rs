@@ -49,7 +49,7 @@ async fn session_lookup_distinguishes_missing_and_unreadable_rollouts() -> color
         .await
         .expect_err("unreadable session metadata");
     let message = err.to_string().replace(path.to_str().unwrap(), "<rollout>");
-    insta::assert_snapshot!(message, @"thread/read failed: failed to read thread: thread-store internal error: failed to read session metadata <rollout>: thread-store internal error: failed to read session metadata <rollout>: rollout at <rollout> is empty (code -32603)");
+    insta::assert_snapshot!(message, @"thread/read failed: failed to read thread: thread-store internal error: failed to read session metadata <rollout>: rollout at <rollout> is empty (code -32603)");
 
     let current = ThreadId::new();
     app.bind_thread_view(Some(current));
@@ -1157,7 +1157,7 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
                     client_home.path().display().to_string()
                 } else {
                     server_config.cwd.display().to_string()
-                }, "includeLayers": true})],
+                }, "includeLayers": true, "excludeOrigins": null})],
         );
         if explicit.starts_with("shadowed") {
             assert!(starts[0]["config"].get("model_reasoning_effort").is_none());
@@ -2747,7 +2747,7 @@ async fn replacement_preserves_remote_launch_paths_and_older_servers() -> Result
         .await;
         assert_eq!(
             recorded_params(&requests, "config/read"),
-            vec![serde_json::json!({"cwd": ".", "includeLayers": true}),]
+            vec![serde_json::json!({"cwd": ".", "includeLayers": true, "excludeOrigins": null}),]
         );
         let starts = recorded_params(&requests, "thread/start");
         assert_eq!(starts.len(), 1);

@@ -377,7 +377,7 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
     let content_items = vec![
         DynamicToolCallOutputContentItem::InputText { text: text.clone() },
         DynamicToolCallOutputContentItem::InputImage {
-            image_url: data_url_from_bytes("image/png", &png.into_inner()),
+            image_url: Arc::from(data_url_from_bytes("image/png", &png.into_inner())),
         },
     ];
     let response = DynamicToolResponse {
@@ -3109,7 +3109,7 @@ impl ToolLifecycleContributor for SettingsEcho {
                 && input.tool_name.name == "extension_settings"
             {
                 *self.sampling_model.lock().expect("sampling model lock") =
-                    Some(input.sampling_model.to_owned());
+                    Some(input.sampling_model.slug.clone());
             }
         })
     }

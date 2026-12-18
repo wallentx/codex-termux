@@ -431,10 +431,10 @@ impl App {
         session_selection: SessionSelection,
         initial_permission_config: Option<Box<Config>>,
         feedback: codex_feedback::CodexFeedback,
+        tui_log_dir: PathBuf,
         is_first_run: bool,
         should_prompt_windows_sandbox_nux_at_startup: bool,
         app_server_target: AppServerTarget,
-        state_db: Option<StateDbHandle>,
         environment_manager: Arc<EnvironmentManager>,
         startup_elapsed_before_app: Duration,
         startup_bootstrap: Option<AppServerBootstrap>,
@@ -1321,14 +1321,6 @@ impl App {
                 history_cell::StartupWarningsCell::new(vec![warning]),
             )));
         }
-        // Automatic NFS detection is Linux-only; manual migration supports Unix.
-        #[cfg(target_os = "linux")]
-        if !app_server_target.uses_remote_workspace() {
-            tokio::spawn(startup_warnings::warn_about_nfs_migration(
-                config.sqlite_config().clone(),
-                app_event_tx.clone(),
-            ));
-        }
         let file_search =
             FileSearchManager::new(config.cwd.to_path_buf(), chat_widget.event_sender().clone());
         let runtime_keymap = RuntimeKeymap::for_session(
@@ -1373,7 +1365,6 @@ See the Codex keymap documentation for supported actions and examples."
             realtime_call_client: Arc::default(),
             launch_cwd,
             runtime_working_directory_override: None,
-            state_db,
             cli_kv_overrides,
             harness_overrides,
             loader_overrides,
@@ -1394,6 +1385,7 @@ See the Codex keymap documentation for supported actions and examples."
             status_line_invalid_items_warned: status_line_invalid_items_warned.clone(),
             terminal_title_invalid_items_warned: terminal_title_invalid_items_warned.clone(),
             feedback: feedback.clone(),
+            tui_log_dir: Arc::new(tui_log_dir.into()),
             feedback_audience,
             environment_manager,
             app_server_target,
@@ -2372,7 +2364,6 @@ See the Codex keymap documentation for supported actions and examples."
                             None => std::future::pending().await,
                         }
                     }, if !has_pending_app_events => {
-                        crate::session_log::log_commit_tick();
                         app.chat_widget.on_commit_tick();
                         AppRunControl::Continue
                     }

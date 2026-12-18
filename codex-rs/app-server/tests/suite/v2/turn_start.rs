@@ -34,6 +34,7 @@ use codex_app_server_protocol::CyberAccessProgram;
 use codex_app_server_protocol::FileChangeApprovalDecision;
 use codex_app_server_protocol::FileChangePatchUpdatedNotification;
 use codex_app_server_protocol::FileChangeRequestApprovalResponse;
+use codex_app_server_protocol::FunctionCallOutputKind;
 use codex_app_server_protocol::ImageReference as V2ImageReference;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
@@ -58,6 +59,8 @@ use codex_app_server_protocol::ThreadLoadedListParams;
 use codex_app_server_protocol::ThreadLoadedListResponse;
 use codex_app_server_protocol::ThreadMetadataUpdateParams;
 use codex_app_server_protocol::ThreadMetadataUpdateResponse;
+use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
 use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
 use codex_app_server_protocol::ThreadShellCommandParams;
@@ -108,6 +111,7 @@ use serde_json::Value;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::sync::oneshot;
@@ -135,7 +139,7 @@ pub(super) const TINY_PNG_BYTES: &[u8] = &[
     0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 96, 0, 2, 0, 0, 5, 0, 1,
     122, 94, 171, 63, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
-const TINY_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+pub(super) const TINY_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
 fn body_contains(req: &wiremock::Request, text: &str) -> bool {
     String::from_utf8(req.body.clone())
@@ -271,7 +275,7 @@ async fn turn_start_omits_notification_media_without_changing_model_input() -> R
                     },
                     V2UserInput::Image {
                         image: V2ImageReference::Inline {
-                            url: TINY_PNG_DATA_URL.to_string(),
+                            url: Arc::from(TINY_PNG_DATA_URL),
                         },
                         detail: None,
                     },
@@ -814,7 +818,13 @@ async fn each_scheduled_run_has_its_own_prompt_after_restart(view: TurnItemsView
         })
         .await?;
     let mut turn_ids = Vec::new();
-    let text = "Automation: Project report\nAutomation ID: project-report\n\nCheck the project.";
+    let text = concat!(
+        "Automation: Project report\n",
+        "Automation ID: project-report\n",
+        "Automation memory: /automations/project-report/memory.md\n",
+        "Last run: never\n\n",
+        "Check the project.",
+    );
     let context = HashMap::from([
         (
             "automation_run".to_owned(),
@@ -846,6 +856,16 @@ async fn each_scheduled_run_has_its_own_prompt_after_restart(view: TurnItemsView
     }
     assert!(mcp.shutdown_gracefully().await?.success());
     let mut mcp = builder().build_initialized().await?;
+    let read: ThreadReadResponse = mcp
+        .request(|request_id| ClientRequest::ThreadRead {
+            request_id,
+            params: ThreadReadParams {
+                thread_id: thread.id.clone(),
+                include_turns: false,
+            },
+        })
+        .await?;
+    assert_eq!(read.thread.preview, "Check the project.");
     let page_id = mcp
         .send_thread_turns_list_request(ThreadTurnsListParams {
             thread_id: thread.id,
@@ -874,6 +894,8 @@ async fn each_scheduled_run_has_its_own_prompt_after_restart(view: TurnItemsView
                 name: "automation_run".to_owned(),
                 namespace: Some("agent".to_owned()),
                 output: codex_protocol::models::FunctionCallOutputBody::Text(text.to_owned()),
+                kind: Some(FunctionCallOutputKind::Automation),
+                is_steer: false,
             }
         );
         assert!(matches!(
@@ -1648,7 +1670,7 @@ async fn turn_start_tracks_thread_originator_in_analytics() -> Result<()> {
                 client_user_message_id: None,
                 input: vec![V2UserInput::Image {
                     image: V2ImageReference::Inline {
-                        url: TINY_PNG_DATA_URL.to_string(),
+                        url: Arc::from(TINY_PNG_DATA_URL),
                     },
                     detail: None,
                 }],
@@ -2175,6 +2197,61 @@ async fn turn_start_accepts_text_at_limit_with_mention_item() -> Result<()> {
     )
     .await??;
 
+    Ok(())
+}
+
+#[test_case(json!([{"type": "input_text", "text": "Check the build."}]); "text only")]
+#[test_case(json!([
+    {"type": "input_text", "text": "Check the image."},
+    {"type": "input_image", "image_url": TINY_PNG_DATA_URL}
+]); "text and image")]
+#[tokio::test]
+async fn turn_start_rejects_content_arrays_only_for_prompt_kinds(output: Value) -> Result<()> {
+    let model = create_mock_responses_server_sequence_unchecked(vec![
+        create_final_assistant_message_sse_response("Done.")?,
+    ])
+    .await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&model.uri()).write(home.path())?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let thread = server
+        .start_thread(ThreadStartParams::default())
+        .await?
+        .thread;
+    let params = json!({
+        "threadId": thread.id,
+        "input": [],
+        "toolOutput": {
+            "name": "assign",
+            "kind": "toolResult",
+            "output": output
+        }
+    });
+    for kind in ["delegation", "automation"] {
+        let mut invalid = params.clone();
+        invalid["toolOutput"]["kind"] = json!(kind);
+        let request = server.send_raw_request("turn/start", Some(invalid)).await?;
+        let error = timeout(
+            DEFAULT_READ_TIMEOUT,
+            server.read_stream_until_error_message(RequestId::Integer(request)),
+        )
+        .await??;
+        assert_eq!(error.error.code, INVALID_REQUEST_ERROR_CODE);
+        assert!(error.error.message.contains("toolOutput.kind"));
+    }
+
+    let request = server.send_raw_request("turn/start", Some(params)).await?;
+    let started: TurnStartResponse =
+        timeout(DEFAULT_READ_TIMEOUT, server.read_response(request)).await??;
+    assert_eq!(started.turn.status, TurnStatus::InProgress);
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        server.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
     Ok(())
 }
 
