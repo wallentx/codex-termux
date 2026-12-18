@@ -11,9 +11,10 @@
 //! - `hooks` append high-priority event groups first while failing closed on
 //!   active managed-dir conflicts.
 //! - `otel` replaces exact managed values, treats exporters atomically, and
-//!   merges span attributes and fields within each tracestate member by key.
+//!   merges span/resource attributes and fields within each tracestate member by key.
 //! - `permissions.filesystem.deny_read` is a high-priority-first union across
 //!   layers.
+//! - Credential policy retains explicit denials and all file rules at shared and named scopes.
 //! - `auto_review.required_on_models` is a high-priority-first union across layers.
 
 use crate::ConfigRequirementsToml;
@@ -266,6 +267,11 @@ impl RequirementsLayerStack {
                 domain_fields.hooks.clone(),
                 &layer.source,
             )?;
+            if let (Some(existing), Some(incoming)) =
+                (&mut output.permissions, &domain_fields.permissions)
+            {
+                existing.value.constrain_credentials(incoming);
+            }
             deny_read.merge(domain_fields.permissions.clone(), &layer.source);
             auto_review_models.merge(domain_fields.auto_review.clone(), &layer.source);
         }
@@ -342,6 +348,7 @@ fn populate_merged_regular_fields_with_sources(
         enforce_residency,
         network: _,
         application,
+        workload_grants,
         permissions,
         auto_review,
         models,
@@ -404,6 +411,7 @@ fn populate_merged_regular_fields_with_sources(
     set_sourced!(apps, &["apps"]);
     set_sourced!(enforce_residency, &["enforce_residency"]);
     set_sourced!(application, &["application"]);
+    set_sourced!(workload_grants, &["workload_grants"]);
     let permission_sources = |contributes: fn(&toml::Table) -> bool| {
         RequirementSource::composite(
             layers

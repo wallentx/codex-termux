@@ -35,9 +35,11 @@ use codex_protocol::items::CollabAgentTool as CoreCollabAgentTool;
 use codex_protocol::items::CollabAgentToolCallStatus as CoreCollabAgentToolCallStatus;
 use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
 use codex_protocol::items::DynamicToolCallStatus as CoreDynamicToolCallStatus;
+pub use codex_protocol::items::FunctionCallOutputKind;
 pub use codex_protocol::items::McpAppDisplayMode;
 pub use codex_protocol::items::McpAppUi;
 use codex_protocol::items::McpToolCallStatus as CoreMcpToolCallStatus;
+pub use codex_protocol::items::MessageFileEnvironment;
 pub use codex_protocol::items::PromptWellbeingResult;
 use codex_protocol::items::TurnItem as CoreTurnItem;
 use codex_protocol::memory_citation::MemoryCitation as CoreMemoryCitation;
@@ -64,6 +66,7 @@ use serde_with::serde_as;
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -349,6 +352,9 @@ pub enum ThreadItemPayload {
         delivery: Option<AgentMessageDelivery>,
         #[serde(default)]
         questions: Option<Vec<AsyncUserInputQuestion>>,
+        /// File location captured with this message. Older history may lack this information.
+        #[serde(default)]
+        file_environment: Option<MessageFileEnvironment>,
     },
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -356,6 +362,13 @@ pub enum ThreadItemPayload {
         id: String,
         name: String,
         namespace: Option<String>,
+        /// Sender-provided classification. Absent or null for unclassified outputs.
+        #[ts(optional = nullable)]
+        kind: Option<FunctionCallOutputKind>,
+        /// A delivery to an active turn can be a prompt, but cannot open its summary.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<_>", optional)]
+        is_steer: bool,
         output: FunctionCallOutputBody,
     },
     #[serde(rename_all = "camelCase")]
@@ -997,12 +1010,15 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                     memory_citation: agent.memory_citation.map(Into::into),
                     delivery: agent.delivery,
                     questions: agent.questions,
+                    file_environment: agent.file_environment,
                 }
             }
             CoreTurnItem::FunctionCallOutput(output) => Self::FunctionCallOutput {
                 id: output.id,
                 name: output.name,
                 namespace: output.namespace,
+                kind: output.kind,
+                is_steer: output.is_steer,
                 output: output.output,
             },
             CoreTurnItem::Plan(plan) => Self::Plan {
@@ -1842,7 +1858,7 @@ pub enum DynamicToolCallOutputContentItem {
     #[serde(rename_all = "camelCase")]
     InputText { text: String },
     #[serde(rename_all = "camelCase")]
-    InputImage { image_url: String },
+    InputImage { image_url: Arc<str> },
     #[serde(rename_all = "camelCase")]
     InputAudio { audio_url: String },
 }

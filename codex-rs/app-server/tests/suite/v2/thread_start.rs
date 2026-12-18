@@ -107,7 +107,7 @@ async fn start_thread_with_model(
 }
 
 #[tokio::test]
-async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
+async fn thread_start_reports_daybreak_propagation_for_legacy_clients() -> Result<()> {
     #[derive(Debug)]
     enum Policy {
         Enabled,
@@ -137,12 +137,7 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
             .with_env_overrides(&[("CODEX_SQLITE_HOME", None)])
             .build_initialized()
             .await?;
-        let cases: &[(Option<bool>, bool)] = match policy {
-            Policy::Enabled => &[(None, true), (Some(false), false), (Some(true), true)],
-            Policy::Required => &[(Some(false), true)],
-            Policy::Disabled => &[(Some(true), false)],
-        };
-        for &(requested, expected) in cases {
+        for requested in [None, Some(false), Some(true)] {
             let started = server
                 .start_thread(ThreadStartParams {
                     thread_source: Some(ThreadSource::User),
@@ -152,7 +147,7 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
                 .await?;
             assert_eq!(
                 started.thread.daybreak_program_propagation_enrolled,
-                Some(expected),
+                Some(enabled),
                 "policy {policy:?}, requested {requested:?}"
             );
             if !matches!(policy, Policy::Enabled) || requested.is_none() {
@@ -189,7 +184,7 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
             let live: ThreadReadResponse = server.request(read).await?;
             assert_eq!(
                 live.thread.daybreak_program_propagation_enrolled,
-                Some(expected)
+                Some(enabled)
             );
             let updated: ThreadMetadataUpdateResponse = server
                 .request(|request_id| ClientRequest::ThreadMetadataUpdate {
@@ -204,12 +199,12 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
                 .await?;
             assert_eq!(
                 updated.thread.daybreak_program_propagation_enrolled,
-                Some(expected)
+                Some(enabled)
             );
             let resumed: ThreadResumeResponse = server.request(resume).await?;
             assert_eq!(
                 resumed.thread.daybreak_program_propagation_enrolled,
-                Some(expected)
+                Some(enabled)
             );
             let list_id = server
                 .send_raw_request("thread/list", Some(json!({})))
@@ -221,7 +216,7 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
                 .iter()
                 .find(|thread| thread.id == thread_id)
                 .context("started thread absent from list")?;
-            assert_eq!(listed.daybreak_program_propagation_enrolled, Some(expected));
+            assert_eq!(listed.daybreak_program_propagation_enrolled, Some(enabled));
 
             let _: ThreadUnsubscribeResponse = server
                 .request(|request_id| ClientRequest::ThreadUnsubscribe {
@@ -241,7 +236,7 @@ async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
             let cold: ThreadResumeResponse = server.request(resume).await?;
             assert_eq!(
                 cold.thread.daybreak_program_propagation_enrolled,
-                Some(false)
+                Some(enabled)
             );
         }
     }
@@ -507,7 +502,7 @@ async fn thread_start_provider_model_fallback_ignores_dynamic_catalog() -> Resul
 }
 
 #[tokio::test]
-async fn thread_start_defaults_to_manual_review_and_respects_auto_review_override() -> Result<()> {
+async fn thread_start_defaults_to_auto_review_and_respects_manual_override() -> Result<()> {
     let mut server = TestAppServer::builder()
         .without_managed_config()
         .build_initialized()
@@ -517,49 +512,91 @@ async fn thread_start_defaults_to_manual_review_and_respects_auto_review_overrid
         ..Default::default()
     };
     let default = server.start_thread(params.clone()).await?;
-    let auto_review = server
+    let manual = server
         .start_thread(ThreadStartParams {
-            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+            approvals_reviewer: Some(ApprovalsReviewer::User),
             ..params
         })
         .await?;
     assert_eq!(
-        (default.approvals_reviewer, auto_review.approvals_reviewer),
-        (ApprovalsReviewer::User, ApprovalsReviewer::AutoReview)
+        (default.approvals_reviewer, manual.approvals_reviewer),
+        (ApprovalsReviewer::AutoReview, ApprovalsReviewer::User)
     );
-    assert_eq!(default.approval_policy, auto_review.approval_policy);
-    assert_eq!(default.sandbox, auto_review.sandbox);
+    assert_eq!(default.approval_policy, manual.approval_policy);
+    assert_eq!(default.sandbox, manual.sandbox);
     Ok(())
 }
 
 #[tokio::test]
-async fn thread_start_defaults_to_manual_review_without_writable_workspace_roots() -> Result<()> {
+async fn thread_start_defaults_to_review_for_effective_workspace_roots() -> Result<()> {
     let mut server = TestAppServer::builder()
         .without_managed_config()
         .build_initialized()
         .await?;
     let profile = json!({ "filesystem": { ":root": "read", ":workspace_roots": "write" } });
-    // An explicit test environment would supply its own workspace roots.
-    let response: ThreadStartResponse = server
-        .request(|request_id| ClientRequest::ThreadStart {
-            request_id,
-            params: ThreadStartParams {
-                config: Some([("permissions".into(), json!({ "dev": profile }))].into()),
-                permissions: Some("dev".into()),
-                runtime_workspace_roots: Some(Vec::new()),
-                ..Default::default()
-            },
-        })
-        .await?;
+    let mut params = ThreadStartParams {
+        config: Some([("permissions".into(), json!({ "dev": profile }))].into()),
+        permissions: Some("dev".into()),
+        runtime_workspace_roots: Some(Vec::new()),
+        ..Default::default()
+    };
+    // The automatic environment supplies a writable root even when the thread has none.
+    let writable = server.start_thread(params.clone()).await?;
+    assert_eq!(writable.approvals_reviewer, ApprovalsReviewer::AutoReview);
 
-    assert_eq!(
-        (response.sandbox, response.approvals_reviewer),
-        (
-            codex_app_server_protocol::SandboxPolicy::ReadOnly {
-                network_access: false,
-            },
-            ApprovalsReviewer::User,
+    let mut environment = server.auto_env_params()?;
+    environment.runtime_workspace_roots = Some(Vec::new());
+    let read_only_environment = ThreadStartParams {
+        environments: Some(vec![environment]),
+        runtime_workspace_roots: None,
+        ..params.clone()
+    };
+    for params in [params.clone(), read_only_environment] {
+        let response: ThreadStartResponse = server
+            .request(|request_id| ClientRequest::ThreadStart { request_id, params })
+            .await?;
+        assert_eq!(
+            (response.sandbox, response.approvals_reviewer),
+            (
+                codex_app_server_protocol::SandboxPolicy::ReadOnly {
+                    network_access: false,
+                },
+                ApprovalsReviewer::User,
+            )
+        );
+    }
+
+    // A single implicit environment inherits the thread's writable roots.
+    params.runtime_workspace_roots = None;
+    let id = server.send_thread_start_request(params.clone()).await?;
+    let single: ThreadStartResponse = server.read_response(id).await?;
+    assert_eq!(single.approvals_reviewer, ApprovalsReviewer::AutoReview);
+
+    // With two environments, neither supplies default roots, even when selected implicitly.
+    params
+        .config
+        .get_or_insert_default()
+        .insert("features.deferred_executor".into(), json!(true));
+    let id = server
+        .send_raw_request(
+            "environment/add",
+            Some(json!({"environmentId": "other", "execServerUrl": "ws://127.0.0.1:1"})),
         )
+        .await?;
+    let _: codex_app_server_protocol::EnvironmentAddResponse = server.read_response(id).await?;
+    let id = server.send_thread_start_request(params.clone()).await?;
+    let implicit: ThreadStartResponse = server.read_response(id).await?;
+    let environments = implicit
+        .thread
+        .environments
+        .context("missing environments")?;
+    assert_eq!(environments.len(), 2);
+    params.environments = Some(serde_json::from_value(json!(environments))?);
+    let id = server.send_thread_start_request(params).await?;
+    let explicit: ThreadStartResponse = server.read_response(id).await?;
+    assert_eq!(
+        (implicit.approvals_reviewer, explicit.approvals_reviewer),
+        (ApprovalsReviewer::User, ApprovalsReviewer::User)
     );
     Ok(())
 }

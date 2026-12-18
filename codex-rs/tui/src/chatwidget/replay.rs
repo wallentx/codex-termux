@@ -821,6 +821,7 @@ impl ChatWidget {
                 }
             }
             ThreadItemPayload::AgentMessage {
+                file_environment,
                 id,
                 text,
                 phase,
@@ -832,6 +833,7 @@ impl ChatWidget {
                 if self.complete_realtime_delegated_agent_item(
                     &turn_id,
                     &ThreadItemPayload::AgentMessage {
+                        file_environment: file_environment.clone(),
                         moderation: None,
                         id: id.clone(),
                         text: text.clone(),
@@ -846,6 +848,7 @@ impl ChatWidget {
                 }
                 self.on_agent_message_item_completed(
                     AgentMessageItem {
+                        file_environment,
                         moderation: None,
                         id,
                         content: vec![AgentMessageContent::Text { text }],
@@ -936,23 +939,9 @@ impl ChatWidget {
             ThreadItemPayload::ContextCompaction { id } => {
                 self.on_context_compaction_completed(&id, from_replay);
             }
-            ThreadItemPayload::FunctionCallOutput {
-                name,
-                namespace,
-                output,
-                ..
-            } => {
-                if let Some((source_thread_id, prompt)) =
-                    crate::dynamic_tools::parse_delegated_tool_output(
-                        &name,
-                        namespace.as_deref(),
-                        &output,
-                    )
-                {
-                    self.add_to_history(history_cell::DelegatedMessageCell::new(
-                        &source_thread_id,
-                        prompt,
-                    ));
+            ThreadItemPayload::FunctionCallOutput { .. } => {
+                if let Some(cell) = history_cell::DeliveredPromptCell::from_tool_output(&item) {
+                    self.add_to_history(cell);
                 }
             }
             ThreadItemPayload::HookPrompt { .. } => {

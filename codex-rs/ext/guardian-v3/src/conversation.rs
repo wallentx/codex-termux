@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use crate::LiveRetrievalBinding;
 use crate::inbox::ActorInbox;
+use crate::persistent::PostRecipient;
+use crate::persistent::Replies;
 use codex_analytics::GuardianReviewSessionKind;
 use codex_core::CodexThread;
 use codex_core::ThreadManager;
@@ -16,7 +18,6 @@ use codex_extension_api::SessionIsolation;
 use codex_extension_api::ToolName;
 use codex_extension_api::ToolPolicy;
 use codex_guardian_context::effective_input_token_limit;
-use codex_guardian_reviewer::ReviewerTasks;
 use codex_history::InitialHistory;
 use codex_message_board::AgentMessageBoard;
 use codex_protocol::ThreadId;
@@ -30,7 +31,8 @@ pub(super) struct Conversation {
     // A prewarmed thread is still new until its first reusable review.
     pub(super) kind: GuardianReviewSessionKind,
     pub(super) thread: Arc<CodexThread>,
-    _stop: DropGuard,
+    // In-flight persistent reviews retain the old thread if configuration changes.
+    pub(super) stop: Arc<DropGuard>,
     pub(super) inbox: Arc<ActorInbox>,
     pub(super) delivered: usize,
     policy: TruncationPolicy,
@@ -62,7 +64,7 @@ impl Conversation {
     pub(super) async fn start(
         manager: &Arc<ThreadManager>,
         prepared: &PreparedGuardianContext,
-        owner: &ReviewerTasks,
+        owner: &crate::ActorReviewer,
         binding: LiveRetrievalBinding,
         stop: CancellationToken,
         shadow: bool,
@@ -87,11 +89,26 @@ impl Conversation {
         options.initial_history = fork_history.unwrap_or(InitialHistory::New);
         let mut registry = ExtensionRegistryBuilder::<Config>::default();
         crate::install_retrieval_tools(&mut registry);
+        let persistent = owner.is_persistent();
+        if persistent {
+            // Native mail retains the recipient's settings, including its environments.
+            for environment in options.environments.iter_mut().flatten() {
+                codex_guardian_reviewer::restrict_reviewer_environment(&mut environment.config);
+            }
+            options
+                .config
+                .features
+                .enable(codex_features::Feature::DeferMailboxPreemption)?;
+            options
+                .thread_extension_init
+                .insert(Replies::new(&binding.path, stop.clone())?);
+        }
         options
             .thread_extension_init
             .insert(IsolatedSessionExtensions(Arc::new(registry.build())));
         // Code Mode dispatches nested calls through the same reviewer tool policy.
         let allowed = LiveRetrievalBinding::tool_names()
+            .chain(persistent.then(Replies::name))
             .chain(["exec", "wait", "environment_info"].map(ToolName::plain))
             .collect();
         options.thread_source = Some(codex_protocol::protocol::ThreadSource::GuardianReview);
@@ -119,7 +136,7 @@ impl Conversation {
                         _ = reset.cancelled() => until.cancel(),
                     }
                 },
-                &owner.tasks,
+                &owner.lifetime.tasks,
             )
             .await?;
         let model = spawned
@@ -131,10 +148,20 @@ impl Conversation {
         let runtime = prepared
             .bind_thread(&spawned.thread, key, state, stop)
             .await;
+        if let Some(replies) = spawned.thread.thread_extension_data().get::<Replies>() {
+            inbox.bind_recipient(PostRecipient {
+                thread: Arc::downgrade(&spawned.thread),
+                policy,
+            })?;
+            owner
+                .lifetime
+                .tasks
+                .spawn(replies.observe(spawned.thread.clone()));
+        }
         Ok(Self {
             kind,
             thread: spawned.thread,
-            _stop: stop_guard,
+            stop: Arc::new(stop_guard),
             delivered: 0,
             inbox,
             policy,

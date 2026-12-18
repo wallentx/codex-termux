@@ -6,6 +6,7 @@ use crate::task_mentions::apply_task_references;
 use codex_app_server_protocol::ImageReference;
 use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
 use codex_utils_path_uri::LegacyAppPathString;
+use std::sync::Arc;
 
 impl ChatWidget {
     pub(crate) fn set_task_mentions_enabled(&mut self, enabled: bool) {
@@ -402,9 +403,7 @@ impl ChatWidget {
                 .retain(|binding| crate::task_mentions::valid_thread_path(&binding.path).is_none());
         }
 
-        let reply_text = crate::async_question_reply::display_text(&text);
-        let mentions =
-            collect_tool_mentions(reply_text.as_deref().unwrap_or(&text), &HashMap::new());
+        let mentions = collect_tool_mentions(&text, &HashMap::new());
         let bound_names: HashSet<String> = mention_bindings
             .iter()
             .filter(|binding| binding.sigil == '$')
@@ -556,6 +555,7 @@ impl ChatWidget {
             client_id: client_user_message_id.clone(),
             admitted_turn_id: None,
             retry_on_interrupt: false,
+            needs_confirmation: false,
             optimistically_rendered: false,
             user_message: UserMessage {
                 text: text.clone(),
@@ -659,7 +659,7 @@ impl ChatWidget {
             }
         };
         if let Some((text, elements)) = history {
-            let reply_text = crate::async_question_reply::display_text(text);
+            let reply_text = crate::async_question_reply::editable_text(text);
             let (text, elements) = match &reply_text {
                 Some(text) => (text.as_str(), &[][..]),
                 None => (text.as_str(), elements),
@@ -725,7 +725,7 @@ impl ChatWidget {
         text_elements: Vec<TextElement>,
         local_images: Vec<LocalImageAttachment>,
         mention_bindings: Vec<MentionBinding>,
-        remote_image_urls: Vec<String>,
+        remote_image_urls: Vec<Arc<str>>,
     ) {
         // Preserve the user's composed payload so they can retry after changing models.
         self.restore_user_message_to_composer(UserMessage {

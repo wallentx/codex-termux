@@ -11,6 +11,7 @@ use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::ImageReference;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 enum BudgetOutcome {
@@ -158,7 +159,7 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
                     unreachable!("user instruction is a message");
                 };
                 content.push(ContentItem::InputImage {
-                    image: ImageReference::Inline { image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC".to_owned() },
+                    image: ImageReference::Inline { image_url: Arc::from("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC") },
                     detail: None,
                 });
                 (None, vec!["optional old commentary ".repeat(/*n*/ 500)])
@@ -248,7 +249,7 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
         };
         fixture.registry.tool_lifecycle_contributors()[0]
             .on_tool_start(ToolStartInput {
-                sampling_model: "gpt-5.5",
+                sampling_model: sampling_model(thread_store),
                 serving_assessment: None,
                 guardian_probe: None,
                 permissions: Box::pin(async { Some(Default::default()) }),

@@ -1414,6 +1414,15 @@ impl CodexThread {
         for item in &items {
             self.session.validate_injected_response_item(&item.item)?;
         }
+        Self::validate_item_retention(&items)?;
+        let turn_context = self.session.history_injection_context().await?;
+        Ok(self
+            .session
+            .inject_client_response_items(items, &turn_context)
+            .await?)
+    }
+
+    fn validate_item_retention(items: &[InjectedResponseItem]) -> CodexResult<()> {
         let mut indexed_items = items.iter().enumerate();
         while let Some((index, item)) = indexed_items.next() {
             if matches!(
@@ -1435,12 +1444,7 @@ impl CodexThread {
                 )));
             }
         }
-
-        let turn_context = self.session.history_injection_context().await?;
-        Ok(self
-            .session
-            .inject_client_response_items(items, &turn_context)
-            .await?)
+        Ok(())
     }
 
     pub fn rollout_path(&self) -> Option<PathBuf> {
@@ -1468,13 +1472,6 @@ impl CodexThread {
     /// Returns startup metadata without the one-time initial message replay.
     pub fn startup_metadata(&self) -> &ThreadStartupMetadata {
         &self.startup_metadata
-    }
-
-    /// Whether this live thread joined the Daybreak propagation experiment at startup.
-    pub fn daybreak_program_propagation_enrolled(&self) -> bool {
-        self.thread_extension_data()
-            .get::<crate::agent::helper_daybreak::Enrollment>()
-            .is_some()
     }
 
     pub(crate) fn is_running(&self) -> bool {

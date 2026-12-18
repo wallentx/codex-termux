@@ -227,6 +227,7 @@ fn restore_visible_reply(
     } else {
         let mut row = started.cloned().unwrap_or_else(|| {
             ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 id: id.to_owned(),
                 text: String::new(),
                 moderation: None,
@@ -966,6 +967,8 @@ impl App {
             } else {
                 channel.mark_replay_only();
                 self.chat_widget.pause_unavailable_thread();
+                self.chat_widget.pending_cloud_status =
+                    Some(crate::chatwidget::PendingCloudStatus::RecoveryFailed);
                 self.chat_widget.add_error_message(error.to_string());
             }
             return Ok(AppRunControl::Continue);
@@ -1171,6 +1174,7 @@ impl App {
         }
         // An untouched task may have no rollout to resume yet.
         blank.session.thread_name.clone_from(&thread.name);
+        self.revalidate_cloud_account_skills(app_server).await;
         Some(blank)
     }
 
@@ -1207,8 +1211,10 @@ impl App {
                 self.wait_for_opening_task(tui, app_server.commit_cloud_navigation(*candidate))
                     .await
             }
+            Err(error) if error.is::<super::cloud_open::Canceled>() => return Err(error),
             Err(error) => Err(error),
         };
+        self.revalidate_cloud_account_skills(app_server).await;
         let resumed = match resumed {
             Ok(resumed) => resumed,
             Err(error) => {

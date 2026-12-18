@@ -789,7 +789,7 @@ async fn hidden_shell_paste_restored_after_image_rejection_submits_literal_promp
         .input_modalities
         .retain(|modality| *modality != InputModality::Image);
     set_test_model_catalog(&mut chat, models);
-    chat.set_remote_image_urls(vec!["https://example.com/image.png".to_string()]);
+    chat.set_remote_image_urls(vec![Arc::from("https://example.com/image.png")]);
     let payload = paste_hidden_shell_payload(&mut chat);
 
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
@@ -1007,6 +1007,8 @@ async fn parent_owned_thread_preserves_queued_input_before_draining() {
         prepared_images: None,
         action: QueuedInputAction::Plain,
         delivery: MessageDelivery::Unsent,
+        protect_draft_on_recall: false,
+        legacy_steer_turn: None,
         pending_pastes: vec![("[Image 1]".to_string(), "pasted contents".to_string())],
         source: UserMessageSource::Prompt,
     };
@@ -1456,8 +1458,8 @@ async fn submission_with_remote_and_local_images_keeps_local_placeholder_numberi
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
 
     let placeholder = "[Image #2]";
     let text = format!("{placeholder} submit mixed");
@@ -1481,7 +1483,7 @@ async fn submission_with_remote_and_local_images_keeps_local_placeholder_numberi
         items[0],
         UserInput::Image {
             image: ImageReference::Inline {
-                url: remote_url.clone(),
+                url: Arc::clone(&remote_url),
             },
             detail: None,
         }
@@ -1561,8 +1563,8 @@ async fn enter_with_only_remote_images_submits_user_turn() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     assert_eq!(chat.bottom_pane.composer_text(), "");
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1575,7 +1577,7 @@ async fn enter_with_only_remote_images_submits_user_turn() {
         items,
         vec![UserInput::Image {
             image: ImageReference::Inline {
-                url: remote_url.clone(),
+                url: Arc::clone(&remote_url),
             },
             detail: None,
         }]
@@ -1638,8 +1640,8 @@ async fn shift_enter_with_only_remote_images_does_not_submit_user_turn() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     assert_eq!(chat.bottom_pane.composer_text(), "");
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
@@ -1684,8 +1686,8 @@ async fn enter_with_only_remote_images_does_not_submit_when_modal_is_active() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
 
     chat.open_review_popup();
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1730,8 +1732,8 @@ async fn enter_with_only_remote_images_does_not_submit_when_input_disabled() {
     chat.handle_thread_session(configured);
     drain_insert_history(&mut rx);
 
-    let remote_url = "https://example.com/remote-only.png".to_string();
-    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    let remote_url = Arc::from("https://example.com/remote-only.png");
+    chat.set_remote_image_urls(vec![Arc::clone(&remote_url)]);
     chat.bottom_pane.set_composer_input_enabled(
         /*enabled*/ false,
         Some("Input disabled for test.".to_string()),
@@ -2015,7 +2017,7 @@ async fn blocked_image_restore_with_remote_images_keeps_local_placeholder_mappin
             path: PathBuf::from("/tmp/blocked-second.png"),
         },
     ];
-    let remote_image_urls = vec!["https://example.com/blocked-remote.png".to_string()];
+    let remote_image_urls = vec![Arc::from("https://example.com/blocked-remote.png")];
 
     chat.restore_blocked_image_submission(
         text.clone(),
@@ -2395,7 +2397,7 @@ async fn queued_restore_with_remote_images_keeps_local_placeholder_mapping() {
             path: PathBuf::from("/tmp/queued-second.png"),
         },
     ];
-    let remote_image_urls = vec!["https://example.com/queued-remote.png".to_string()];
+    let remote_image_urls = vec![Arc::from("https://example.com/queued-remote.png")];
 
     chat.restore_user_message_to_composer(UserMessage {
         text: text.clone(),
@@ -2534,7 +2536,7 @@ async fn remap_placeholders_uses_attachment_labels() {
         text,
         text_elements: elements,
         local_images: attachments,
-        remote_image_urls: vec!["https://example.com/a.png".to_string()],
+        remote_image_urls: vec![Arc::from("https://example.com/a.png")],
         mention_bindings: Vec::new(),
     };
     let mut next_label = 3usize;
@@ -2569,7 +2571,7 @@ async fn remap_placeholders_uses_attachment_labels() {
     );
     assert_eq!(
         remapped.remote_image_urls,
-        vec!["https://example.com/a.png".to_string()]
+        vec![Arc::<str>::from("https://example.com/a.png")]
     );
 }
 
@@ -2790,6 +2792,55 @@ async fn pending_steer_interrupt_uses_remapped_binding() {
 }
 
 #[tokio::test]
+async fn interrupted_reopened_steer_keeps_its_receipt_while_parked() {
+    for newer in [false, true] {
+        let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        let id = ThreadId::new();
+        chat.thread_id = Some(id);
+        chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
+        handle_turn_started(&mut chat, "turn");
+        chat.input_queue.pending_steers.push_back(PendingSteer {
+            admitted_turn_id: Some("turn".into()),
+            needs_confirmation: true,
+            ..pending_steer("uncertain")
+        });
+        if newer {
+            chat.input_queue.pending_steers.push_back(PendingSteer {
+                client_id: "fresh".into(),
+                admitted_turn_id: Some("turn".into()),
+                ..pending_steer("new steer")
+            });
+        }
+        chat.apply_external_edit("draft".into());
+        chat.handle_key_event(KeyCode::Esc.into());
+        next_interrupt_op(&mut ops);
+        assert_eq!(
+            chat.input_queue.submit_pending_steers_after_interrupt,
+            newer
+        );
+        chat.record_cloud_interrupt("turn");
+        chat.park_view(crate::backend_id::BackendId::new().thread(id));
+        handle_turn_interrupted(&mut chat, "turn");
+        assert_no_submit_op(&mut ops);
+        chat.on_committed_user_message(
+            &[],
+            Some("test-submission"),
+            /*from_replay*/ false,
+            "turn",
+        );
+        chat.view_id().set_parked_key(/*key*/ None);
+        assert_eq!(chat.maybe_send_next_queued_input(), newer);
+        if newer {
+            assert_matches!(next_submit_op(&mut ops), Op::UserTurn { items, .. }
+                if matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "new steer"));
+        }
+        assert_no_submit_op(&mut ops);
+        assert_eq!(chat.composer_text_with_pending(), "draft");
+        assert!(chat.queued_user_message_texts().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn cloud_interrupt_retries_only_the_discarded_steer_after_handoff() {
     for receipt in [
         "absent",
@@ -2980,6 +3031,11 @@ async fn rejected_cloud_follow_up_keeps_the_new_draft_separate() {
     assert!(chat.input_queue.recovered_queue);
     assert!(!chat.maybe_send_next_queued_input());
     assert_no_submit_op(&mut ops);
+
+    // A later stream loss must preserve the rejection's independent review requirement.
+    chat.hold_cloud_input();
+    chat.pause_unavailable_thread();
+    assert!(chat.capture_thread_input_state().unwrap().recovered_queue);
 }
 
 #[tokio::test]
@@ -3387,7 +3443,7 @@ fn user_message_display_from_inputs_matches_flattened_user_message_shape() {
         },
         UserInput::Image {
             image: ImageReference::Inline {
-                url: "https://example.com/remote.png".to_string(),
+                url: Arc::from("https://example.com/remote.png"),
             },
             detail: None,
         },
@@ -3418,7 +3474,7 @@ fn user_message_display_from_inputs_matches_flattened_user_message_shape() {
                 TextElement::new((6..11).into(), Some("planet".to_string())),
             ],
             vec![local_image],
-            vec!["https://example.com/remote.png".to_string()],
+            vec![Arc::from("https://example.com/remote.png")],
         )
     );
 }

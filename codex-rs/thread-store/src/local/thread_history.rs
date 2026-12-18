@@ -14,6 +14,7 @@ use super::LocalThreadStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
+mod images;
 mod page_segments;
 mod read;
 mod realtime;
@@ -23,6 +24,7 @@ mod segment_paging;
 mod turn_lookup;
 pub(super) mod turn_sources;
 
+pub use images::ImageHydration;
 pub(super) use read::list_items;
 pub(super) use read::list_turns;
 pub(super) use read::read_history_head;
@@ -34,11 +36,12 @@ pub(super) use realtime_stream::load_realtime_session_head;
 pub(super) use search::search_thread_occurrences;
 pub(super) use turn_lookup::find_source_turn;
 pub(super) use turn_lookup::find_visible_turn;
-pub(super) use turn_lookup::first_user_preview;
+pub(super) use turn_lookup::first_message_preview;
 
 #[derive(Default)]
 pub(super) struct TurnReadOptions<'a> {
     pub include_sources: bool,
+    pub images: ImageHydration,
     pub turn_id: Option<&'a str>,
 }
 

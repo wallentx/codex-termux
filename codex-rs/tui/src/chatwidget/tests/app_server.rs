@@ -1218,6 +1218,7 @@ async fn live_app_server_turn_completed_clears_working_status_after_answer_item(
     assert_eq!(status.header(), "Working");
 
     let item = AppServerThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "msg-1".to_string(),
         text: "Yes. What do you need?".to_string(),
@@ -1303,6 +1304,7 @@ async fn live_app_server_turn_started_sets_feedback_turn_id() {
     chat.open_feedback_note(
         crate::app_event::FeedbackCategory::Bug,
         crate::app_event::FeedbackConsent::NoteOnly,
+        /*share*/ None,
         crate::bottom_pane::FeedbackAudience::External,
         /*can_save*/ true,
     );
@@ -1315,7 +1317,7 @@ async fn live_app_server_turn_started_sets_feedback_turn_id() {
             reason: None,
             turn_id: Some(turn_id),
             consent: crate::app_event::FeedbackConsent::NoteOnly,
-            destination: crate::app_event::FeedbackDestination::OpenAi,
+            destination: crate::app_event::FeedbackDestination::OpenAi(None),
         }) if turn_id == "turn-1"
     );
 }
@@ -2036,6 +2038,7 @@ async fn live_app_server_turn_completion_repairs_dropped_message_deltas() {
     );
     completed_turn.items_view = codex_app_server_protocol::TurnItemsView::Summary;
     completed_turn.items = vec![ThreadItem::untimed(AppServerThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "msg-1".to_string(),
         text: concat!(

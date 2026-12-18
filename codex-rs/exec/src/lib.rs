@@ -7,6 +7,7 @@
 
 mod approval_warning;
 mod cli;
+mod conversation_options;
 mod daybreak;
 mod event_processor;
 mod event_processor_with_human_output;
@@ -135,6 +136,7 @@ use codex_utils_path_uri::LegacyAppPathString;
 use codex_worktree::CreateWorktree;
 use codex_worktree::WorktreeManager;
 use codex_worktree::WorktreeSettings;
+pub use conversation_options::ConversationOptions;
 use event_processor_with_human_output::EventProcessorWithHumanOutput;
 pub use event_processor_with_jsonl_output::CodexStatus;
 pub use event_processor_with_jsonl_output::CollectedThreadEvents;
@@ -242,6 +244,7 @@ impl RequestIdSequencer {
 }
 
 struct ExecRunArgs {
+    override_saved_summary: bool,
     in_process_start_args: InProcessClientStartArgs,
     state_db: Option<StateDbHandle>,
     command: Option<ExecCommand>,
@@ -293,6 +296,7 @@ fn exec_stderr_env_filter() -> (EnvFilter, Option<mcp_log_filter::McpWorkerFilte
 
 pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result<()> {
     cli.apply_launch_flags()?;
+    cli.apply_conversation_options()?;
     remote::validate_cloud(&cli)?;
     if let Some(endpoint) = codex_app_server_client::resolve_remote_endpoint(
         cli.remote.clone(),
@@ -311,6 +315,7 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
 
     let Cli {
         launch_flags: _,
+        conversation,
         mut command,
         remote: _,
         remote_auth_token_env: _,
@@ -676,6 +681,7 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
         review_model: None,
         approval_policy: dangerously_bypass_approvals_and_sandbox.then_some(AskForApproval::Never),
         approvals_reviewer: None,
+        reviewer_workspace_roots: None,
         sandbox_mode,
         permission_profile: None,
         default_permissions: None,
@@ -770,6 +776,7 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
             turn,
             &config,
             model,
+            conversation.effort,
             cloud.environment,
             loader_overrides,
             strict_config,
@@ -895,6 +902,7 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
         channel_capacity: DEFAULT_IN_PROCESS_CHANNEL_CAPACITY,
     };
     run_exec_session(ExecRunArgs {
+        override_saved_summary: conversation.reasoning_summary.is_some(),
         in_process_start_args,
         state_db,
         command,
@@ -962,6 +970,7 @@ async fn load_bootstrap_config_or_exit(
 
 async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     let ExecRunArgs {
+        override_saved_summary,
         in_process_start_args,
         state_db,
         command,
@@ -1217,11 +1226,19 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         if let Some(thread_id) =
             resolve_resume_thread_id(&client, &config, state_db.as_ref(), args).await?
         {
+            let mut params = thread_resume_params_from_config(&config, thread_id, &overrides)?;
+            // Saved summaries take precedence unless the resume request explicitly selects one.
+            if override_saved_summary && let Some(summary) = config.model_reasoning_summary {
+                params
+                    .config
+                    .get_or_insert_default()
+                    .insert("model_reasoning_summary".into(), summary.to_string().into());
+            }
             let response: ThreadResumeResponse = send_request_with_response(
                 &client,
                 ClientRequest::ThreadResume {
                     request_id: request_ids.next(),
-                    params: thread_resume_params_from_config(&config, thread_id, &overrides)?,
+                    params,
                 },
                 "thread/resume",
             )

@@ -154,6 +154,7 @@ async fn cloud_refreshes_account_skills_without_a_skills_list_rpc() -> Result<()
         crate::ThreadParamsMode::Cloud,
     );
     let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.backend_registry.connect(&server);
     while events.try_recv().is_ok() {}
     for event in [
         AppEvent::CodexOp(refresh),
@@ -183,30 +184,26 @@ async fn cloud_refreshes_account_skills_without_a_skills_list_rpc() -> Result<()
     assert_eq!(backend, server.backend_id());
     app.handle_event(&mut tui, &mut server, AppEvent::RefreshCloudSkillPicker)
         .await?;
-    assert_eq!(
-        app.chat_widget.pending_cloud_skills_refresh,
-        Some(request_id)
-    );
+    assert_eq!(app.backend_registry.skill_lookup(backend), Some(request_id));
     app.handle_event(
         &mut tui,
         &mut server,
         AppEvent::CloudAccountSkillsLoaded {
             backend,
             request_id: uuid::Uuid::new_v4(),
-            result: Ok(None),
+            result: Ok(Default::default()),
         },
     )
     .await?;
-    assert_eq!(
-        app.chat_widget.pending_cloud_skills_refresh,
-        Some(request_id)
-    );
+    assert_eq!(app.backend_registry.skill_lookup(backend), Some(request_id));
 
     app.handle_event(&mut tui, &mut server, result).await?;
-    assert_eq!(app.chat_widget.pending_cloud_skills_refresh, None);
+    // A confirmed empty inventory also survives a new thread. Opening the picker still checks.
+    app.preload_cloud_account_skills(&server);
+    assert_eq!(app.backend_registry.skill_lookup(backend), None);
     app.handle_event(&mut tui, &mut server, AppEvent::RefreshCloudSkillPicker)
         .await?;
-    assert!(app.chat_widget.pending_cloud_skills_refresh.is_some());
+    assert!(app.backend_registry.skill_lookup(backend).is_some());
     assert!(commands.try_recv().is_err());
     Ok(())
 }
@@ -338,6 +335,10 @@ async fn drive_automatic_recovery<F: std::future::Future>(
         tokio::select! {
             value = &mut future => return value,
             Some(command) = commands.recv() => {
+                if matches!(command.operation, codex_app_server_client::CloudOperation::UnsubscribeIfIdle { .. }) {
+                    command.response.send(Ok(Ok(serde_json::Value::Null))).unwrap();
+                    continue;
+                }
                 let codex_app_server_client::CloudOperation::Request(request) = command.operation else {
                     panic!("unexpected submission during automatic recovery");
                 };
@@ -1975,6 +1976,7 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
                 id.to_string(),
                 "active".into(),
                 ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "question".into(),
                     text: title.into(),
@@ -2819,6 +2821,8 @@ async fn cloud_startup_loss_holds_input_and_preserves_event_order() -> Result<()
                 if matches!(case, ProbeDenied) {
                     assert!(refresh.await.is_err());
                     assert!(app.chat_widget.thread_stream_disconnected);
+                    let input = app.chat_widget.capture_thread_input_state().unwrap();
+                    assert!(input.reconnect_pending);
                     assert_eq!(
                         app.chat_widget.queued_user_message_texts(),
                         ["initial", "follow-up", "later"]
@@ -2993,6 +2997,212 @@ async fn cloud_startup_loss_holds_input_and_preserves_event_order() -> Result<()
 }
 
 #[tokio::test]
+async fn reopening_disconnected_cloud_thread_resumes_only_unsent_input() -> Result<()> {
+    use crate::app_command::CloudSubmissionIntent;
+    use crate::app_server_session::user_message_submission::UserMessageAdmission;
+
+    use BeforeLoss::*;
+    enum BeforeLoss {
+        PendingSteer,
+        LocalStop,
+        PlainTab,
+        CheckingIdle,
+    }
+    for (before_loss, status, will_retry, restored) in [
+        (PendingSteer, TurnStatus::Completed, false, "running"),
+        (PendingSteer, TurnStatus::InProgress, false, "running"),
+        (PendingSteer, TurnStatus::InProgress, true, "running"),
+        (PendingSteer, TurnStatus::InProgress, true, "newer"),
+        (LocalStop, TurnStatus::Interrupted, false, "running"),
+        (PlainTab, TurnStatus::Interrupted, false, "running"),
+        (CheckingIdle, TurnStatus::Completed, true, "running"),
+    ] {
+        let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let [original, other] = std::array::from_fn(|_| ThreadId::new());
+        let (client, mut commands, _stream) =
+            codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+        let backend_id = crate::backend_id::BackendId::new();
+        let mut server = AppServerSession::new(
+            backend_id,
+            codex_app_server_client::AppServerClient::Cloud(client),
+            crate::ThreadParamsMode::Cloud,
+        );
+        app.app_server_target = AppServerTarget::Cloud;
+        let session = test_thread_session(original, app.config.cwd.to_path_buf());
+        app.enqueue_primary_thread_session(session, Vec::new())
+            .await?;
+        app.bind_test_backend(backend_id);
+        app.chat_widget.thread_params_mode = crate::ThreadParamsMode::Cloud;
+        let started = turn_started_notification(original, "running");
+        app.chat_widget
+            .handle_server_notification(started, /*replay_kind*/ None);
+        let mut echoed = test_user_message("receipt", "steer");
+        if matches!(before_loss, PendingSteer | LocalStop) {
+            app.chat_widget.apply_external_edit("steer".into());
+            app.chat_widget.handle_key_event(KeyCode::Enter.into());
+            let op = next_user_turn_op(&mut ops);
+            let input = app.chat_widget.capture_thread_input_state().unwrap();
+            let id = &input.pending_steers[0].client_id;
+            let admission = UserMessageAdmission::Steered("running".into());
+            app.chat_widget.user_message_admitted(admission, &op, id);
+            if let ThreadItemPayload::UserMessage { client_id, .. } = &mut echoed {
+                *client_id = Some(id.clone());
+            }
+        }
+        let receipt = completed_item(original, "running", echoed);
+        if matches!(before_loss, CheckingIdle) {
+            app.start_cloud_idle_check(
+                backend_id,
+                server.request_handle(),
+                original,
+                "running".into(),
+            );
+        }
+        app.chat_widget.apply_external_edit("follow-up".into());
+        app.chat_widget.handle_key_event(KeyCode::Tab.into());
+        app.chat_widget.apply_external_edit("draft".into());
+        if matches!(before_loss, LocalStop) {
+            // With the steer confirmed, Esc requests an ordinary stop.
+            app.chat_widget
+                .handle_server_notification(receipt.clone(), /*replay_kind*/ None);
+            app.chat_widget.record_cloud_interrupt("running");
+        }
+        app.handle_app_server_event(&server, cloud_stream_loss(original, will_retry))
+            .await;
+        if will_retry {
+            let command = commands.recv().await.unwrap();
+            assert!(matches!(
+                command.operation,
+                codex_app_server_client::CloudOperation::ResumeDisconnectedThread { .. }
+            ));
+            let error = std::io::Error::other("History unavailable");
+            command.response.send(Err(error)).unwrap();
+            assert!(!finish_cloud_phase(&mut app, &mut tui, &mut server).await?);
+        }
+        assert!(app.chat_widget.thread_stream_disconnected);
+        assert!(!app.chat_widget.maybe_send_next_queued_input());
+        let expected = [(CloudSubmissionIntent::StartIfIdle, text_input("follow-up"))];
+        let mut submissions = || {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    AppEvent::SubmitThreadOp { op, .. } | AppEvent::CodexOp(op) => Some(op),
+                    _ => None,
+                })
+                .chain(std::iter::from_fn(|| ops.try_recv().ok()))
+                .filter_map(|op| match op {
+                    Op::UserTurn {
+                        cloud_submission,
+                        items,
+                        ..
+                    } => Some((cloud_submission, items)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(submissions().is_empty());
+        let running = status == TurnStatus::InProgress;
+        let interrupted = status == TurnStatus::Interrupted;
+        let saved_reply = matches!(before_loss, CheckingIdle);
+        let items = if saved_reply {
+            vec![test_agent_message("reply", "Finished.")]
+        } else {
+            vec![]
+        };
+        for (id, turns) in [
+            (other, vec![]),
+            (original, vec![test_turn(restored, status, items)]),
+        ] {
+            let prepared = super::super::resume_preparation::PreparedResume {
+                backend_id,
+                config: app.config.clone(),
+                local_settings: app.local_settings.clone(),
+                thread: AppServerStartedThread {
+                    session: test_thread_session(id, app.config.cwd.to_path_buf()),
+                    turns,
+                    blocks_direct_input: false,
+                    task_tools_available: true,
+                },
+                restored_blank_session: false,
+                view: ThreadOpenState::default(),
+            };
+            drive_automatic_recovery(
+                app.activate_prepared_session(&mut tui, &mut server, prepared),
+                &mut commands,
+            )
+            .await?;
+            assert_eq!(app.chat_widget.thread_id(), Some(id));
+            if id == other {
+                assert!(submissions().is_empty());
+            }
+        }
+        let chat = &mut app.chat_widget;
+        if saved_reply {
+            assert_eq!(submissions(), expected);
+            assert_eq!(chat.composer_text_with_pending(), "draft");
+            continue;
+        }
+        assert_eq!(submissions(), vec![]);
+        if interrupted {
+            assert_eq!(chat.queued_user_message_texts(), ["follow-up"]);
+            assert_eq!(chat.composer_text_with_pending(), "draft");
+            continue;
+        }
+        if running {
+            let checking = matches!(
+                &chat.pending_cloud_status,
+                Some(crate::chatwidget::PendingCloudStatus::CheckingIdle(id, _)) if id == restored
+            );
+            assert_eq!(checking, will_retry);
+            if will_retry {
+                let legacy =
+                    completed_item(original, "running", test_user_message("legacy", "steer"));
+                chat.handle_server_notification(legacy, /*replay_kind*/ None);
+                assert!(!chat.needs_cloud_receipt_scan());
+            } else {
+                chat.handle_server_notification(receipt.clone(), /*replay_kind*/ None);
+            }
+            assert!(submissions().is_empty());
+            chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+            assert_eq!(chat.composer_text_with_pending(), "draft");
+            if !will_retry {
+                chat.record_cloud_interrupt(restored);
+                chat.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+                assert_eq!(chat.composer_text_with_pending(), "draft");
+            }
+            let completed = turn_completed_notification(original, restored, TurnStatus::Completed);
+            chat.handle_server_notification(completed, /*replay_kind*/ None);
+            if !will_retry {
+                assert_eq!(submissions(), expected);
+                continue;
+            }
+            assert!(submissions().is_empty());
+        }
+        // Even after turn completion, keep both inputs until the exact echo.
+        let frame = render_bottom_popup(chat, /*width*/ 80);
+        let visible = frame
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                line.contains("follow-up") || line.ends_with("steer") || line.ends_with("draft")
+            })
+            .collect::<Vec<_>>();
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(visible.join("\n"), @"
+            • Queued follow-up inputs
+            ↳ steer
+            ↳ follow-up
+            › draft
+            ");
+        }
+        chat.handle_server_notification(receipt, /*replay_kind*/ None);
+        assert_eq!(submissions(), expected);
+        assert_eq!(chat.composer_text_with_pending(), "draft");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cloud_resume_picker_reconciles_admitted_steers() -> Result<()> {
     cloud_resume_picker_case(/*prefix*/ None).await?;
     cloud_resume_picker_case(Some("Live")).await
@@ -3067,6 +3277,7 @@ async fn cloud_resume_picker_case(prefix: Option<&'static str>) -> Result<()> {
             .expect_text()
     };
     let agent_item = |id: &str, text: &str, phase| ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: id.into(),
         text: text.into(),
@@ -3499,6 +3710,9 @@ async fn cloud_resume_picker_case(prefix: Option<&'static str>) -> Result<()> {
     let mut tui = crate::tui::test_support::make_test_tui()?;
     while events.try_recv().is_ok() {}
     for thread_id in [other, original] {
+        // The stub can resume without a verified saved login. Retire the previous lookup.
+        app.refresh_cloud_account_skills(&server);
+        assert!(app.backend_registry.skill_lookup(backend_id).is_some());
         app.apply_resume_picker_selection(
             &mut tui,
             &mut server,
@@ -3511,6 +3725,7 @@ async fn cloud_resume_picker_case(prefix: Option<&'static str>) -> Result<()> {
             }),
         )
         .await?;
+        assert_eq!(app.backend_registry.skill_lookup(backend_id), None);
         drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
         assert_eq!(app.chat_widget.thread_id(), Some(thread_id));
         if thread_id == other {
@@ -4860,9 +5075,6 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
     realtime_behavior: RealtimeRequestBehavior,
     loader_overrides: LoaderOverrides,
 ) -> Result<RecordingAppServer> {
-    let state_db =
-        crate::init_state_db_for_app_server_target(config, &crate::AppServerTarget::Embedded)
-            .await?;
     let mut embedded = crate::start_embedded_app_server(
         codex_arg0::Arg0DispatchPaths::default(),
         config.clone(),
@@ -4871,10 +5083,9 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
         /*strict_config*/ false,
         codex_config::CloudConfigBundleLoader::default(),
         codex_feedback::CodexFeedback::new(),
-        /*log_db*/ None,
-        state_db,
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
         Default::default(),
+        &mut codex_app_server_client::EmbeddedStorage::default(),
     )
     .await?;
     let codex_home = config.codex_home.display().to_string();
@@ -5254,7 +5465,7 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                                 value["thread"]["historyMode"] = serde_json::json!("paginated");
                             }
                             if background {
-                                let terminal = r#"{"data":[{"itemId":"x","processId":"x","command":"x","cwd":"/"}],"nextCursor":null}"#;
+                                let terminal = r#"{"data":[{"itemId":"x","processId":"42","command":"sleep 60","cwd":"/"}],"nextCursor":null}"#;
                                 result = Ok(serde_json::from_str(terminal)?);
                             }
                             match result {
@@ -5559,7 +5770,6 @@ async fn approve_for_me_updates_only_the_initially_resumed_thread() -> Result<()
             &crate::AppServerTarget::Embedded,
             Vec::new(),
             loader,
-            /*state_db*/ None,
             Arc::new(EnvironmentManager::default_for_tests()),
         ))
         .await?;
@@ -6094,9 +6304,9 @@ async fn external_transport_registers_dynamic_tools_and_finds_task_mentions() ->
     app_server
         .thread_inject_items(target_id, vec![side_conversation_boundary()])
         .await?;
-    crate::init_state_db_for_app_server_target(&app.config, &crate::AppServerTarget::Embedded)
-        .await?
-        .expect("state database")
+    codex_rollout::state_db::try_init(&app.config)
+        .await
+        .map_err(|err| color_eyre::eyre::eyre!("{err:#}"))?
         .set_thread_preview_if_empty(target_id, "Review database migration")
         .await
         .expect("seed searchable thread preview");
@@ -7464,6 +7674,7 @@ async fn check_dynamic_tool_requests(
         serde_json::json!({
             "name": "create_thread",
             "namespace": "codex_tui",
+            "kind": "delegation",
             "retain": true,
             "output": format!(
                 "<codex_delegation>\n  <source_thread_id>{creation_source}</source_thread_id>\n  <input>Check &lt;main&gt; &amp; report</input>\n</codex_delegation>"
@@ -7553,6 +7764,7 @@ async fn check_dynamic_tool_requests(
         serde_json::json!({
             "name": "send_message_to_thread",
             "namespace": "codex_tui",
+            "kind": "delegation",
             "retain": true,
             "output": format!(
                 "<codex_delegation>\n  <source_thread_id>{thread_id}</source_thread_id>\n  <input>Follow &lt;up&gt; &amp; report</input>\n</codex_delegation>"
@@ -7644,6 +7856,7 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
     ];
     items.extend((0..97).map(|index| {
         TurnItem::AgentMessage(AgentMessageItem {
+            file_environment: None,
             moderation: None,
             id: format!("review-output-{index}"),
             content: vec![AgentMessageContent::Text {
@@ -7847,6 +8060,7 @@ async fn transcript_alt_beginning_loads_every_older_history_page() -> Result<()>
             thread_id,
             turn_id: "multi-page-turn".to_string(),
             item: TurnItem::AgentMessage(AgentMessageItem {
+                file_environment: None,
                 moderation: None,
                 id: format!("history-item-{index}"),
                 content: vec![AgentMessageContent::Text {
@@ -8268,6 +8482,7 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
             thread_id,
             turn_id: "scrollback-pagination-turn".to_string(),
             item: TurnItem::AgentMessage(AgentMessageItem {
+                file_environment: None,
                 moderation: None,
                 id: format!("scrollback-item-{index}"),
                 content: vec![AgentMessageContent::Text {
@@ -9646,6 +9861,7 @@ async fn change_directory_scenario() -> Result<()> {
     }
     app.config.cwd = current.clone().abs();
     app.configure_test_session_quiet(test_thread_session(ThreadId::new(), current.clone()));
+    let unloaded = create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "Saved agent")?;
     let (no_list, nick, role, runtime, background) = (None, None, None, None, Some("background"));
     let (mut server, requests, proxy) =
         start_recording_app_server(&app.config, no_list, background).await?;
@@ -9721,8 +9937,8 @@ async fn change_directory_scenario() -> Result<()> {
         ("../trusted", "running", "another agent is running"),
         ("../trusted", "active", "another agent is running"),
         ("../trusted", "mcp", "inventory is still loading"),
-        ("../unknown", "main", "background terminals"),
-        ("../unknown", "child", "background terminals"),
+        ("../unknown", "main", "background terminal"),
+        ("../unknown", "child", "background terminal"),
         ("../trusted", "approval", "approval policy override"),
         ("../trusted", "profile", "permission profile override"),
         ("../trusted", "reviewer", "reviewer"),
@@ -9849,6 +10065,11 @@ async fn change_directory_scenario() -> Result<()> {
         let output = history().join("");
         if kind == "mcp" {
             assert_snapshot!(output, @"■ MCP inventory is still loading.");
+        } else if matches!(kind, "main" | "child") {
+            let blocker = if kind == "main" { original } else { child };
+            insta::allow_duplicates! {
+                assert_snapshot!(output.replace(&blocker.to_string(), "<thread>"), @"■ A background terminal (session 42) in thread <thread> prevents changing the working directory.");
+            }
         } else if kind == "restored" {
             assert_snapshot!(output, @"■ Permission profile cannot be preserved by /cd.");
         }
@@ -9918,6 +10139,10 @@ async fn change_directory_scenario() -> Result<()> {
     let archived = recorded_params(&requests, "thread/archive");
     assert_eq!(removed[0]["threadId"], original.to_string());
     assert_eq!(archived[0]["threadId"], removed[1]["threadId"]);
+    // An agent can still be in the picker after its runtime has unloaded.
+    app.agents_mut().upsert(
+        unloaded, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
+    );
     requests.lock().expect("request recorder lock").clear();
     app.handle_event(&mut tui, &mut server, change(original, "../trusted"))
         .await?;
@@ -10015,9 +10240,10 @@ async fn change_directory_scenario() -> Result<()> {
     }
     assert!(rec(req, "thread/metadata/update")[0]["threadId"] == params["threadId"]);
     let removed = recorded_params(&requests, "thread/unsubscribe");
-    assert_eq!(removed.len(), 2);
+    let expected = [original, child, unloaded];
+    assert_eq!(removed.len(), expected.len());
     let found = |id: ThreadId| removed.iter().any(|p| p["threadId"] == id.to_string());
-    assert!([original, child].into_iter().all(found));
+    assert!(expected.into_iter().all(found));
     let retained = server.thread_read(original, /*include_turns*/ false);
     assert_eq!(retained.await?.cwd, current.abs().canonicalize()?.into());
     assert_eq!(app.chat_widget.config_ref().cwd, trusted.clone().abs());
@@ -10830,6 +11056,7 @@ async fn command_center_read_only_open_requests_and_failure_preservation() -> Re
                         thread_id,
                         turn_id: format!("saved-turn-{index}"),
                         item: TurnItem::AgentMessage(AgentMessageItem {
+                            file_environment: None,
                             moderation: None,
                             id: format!("saved-answer-{index}"),
                             content: vec![AgentMessageContent::Text {

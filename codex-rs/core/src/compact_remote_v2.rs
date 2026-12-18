@@ -118,6 +118,8 @@ enum CompactionRequestTransport<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionFallback {
     Foreground,
+    /// Reserve the incoming text when checking the installed history.
+    BeforeInput(i64),
     Skip,
 }
 
@@ -228,11 +230,6 @@ async fn run_remote_compact_task_inner(
         Some(item)
     } else {
         None
-    };
-    let candidate = if candidate.is_none() && fallback == CompactionFallback::Foreground {
-        crate::session::async_compaction::wait_for_pending(sess, step_context).await
-    } else {
-        candidate
     };
     // Box the combined request/install future to keep it off the turn stack.
     let result = Box::pin(run_compaction(
@@ -1384,13 +1381,13 @@ mod tests {
                 },
                 ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,abc".to_string(),
+                        image_url: Arc::from("data:image/png;base64,abc"),
                     },
                     detail: None,
                 },
                 ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,def".to_string(),
+                        image_url: Arc::from("data:image/png;base64,def"),
                     },
                     detail: None,
                 },
@@ -1458,7 +1455,7 @@ mod tests {
                 },
                 ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,abc".to_string(),
+                        image_url: Arc::from("data:image/png;base64,abc"),
                     },
                     detail: None,
                 },
@@ -1472,7 +1469,7 @@ mod tests {
                 },
                 ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,def".to_string(),
+                        image_url: Arc::from("data:image/png;base64,def"),
                     },
                     detail: None,
                 },
@@ -1532,7 +1529,7 @@ mod tests {
                     },
                     ContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: "data:image/png;base64,abc".to_string()
+                            image_url: Arc::from("data:image/png;base64,abc")
                         },
                         detail: None,
                     },
@@ -1543,7 +1540,7 @@ mod tests {
                     },
                     ContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: "data:image/png;base64,def".to_string()
+                            image_url: Arc::from("data:image/png;base64,def")
                         },
                         detail: None,
                     },
@@ -1574,7 +1571,7 @@ mod tests {
             role: "user".to_string(),
             content: vec![ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,abc".to_string(),
+                    image_url: Arc::from("data:image/png;base64,abc"),
                 },
                 detail: None,
             }],
@@ -1602,7 +1599,7 @@ mod tests {
             role: "user".to_string(),
             content: vec![ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,abc".to_string(),
+                    image_url: Arc::from("data:image/png;base64,abc"),
                 },
                 detail: None,
             }],
@@ -1651,6 +1648,7 @@ mod tests {
             )))
         } else {
             Ok(ResponseEvent::Completed {
+                interrupted: false,
                 response_id: "compact".into(),
                 token_usage: Some(usage.clone()),
                 usage_metadata: None,
@@ -1798,6 +1796,7 @@ mod tests {
         });
         let stream = response_stream(vec![SamplingEvent {
             event: Ok(ResponseEvent::Completed {
+                interrupted: false,
                 response_id: "resp-compact".into(),
                 token_usage: provider_usage.clone(),
                 usage_metadata: None,
@@ -1867,6 +1866,7 @@ mod tests {
             ))),
             Ok(ResponseEvent::OutputItemDone(compaction.clone())),
             Ok(ResponseEvent::Completed {
+                interrupted: false,
                 response_id: "resp-compact".to_string(),
                 token_usage: Some(TokenUsage {
                     input_tokens: 123_456,

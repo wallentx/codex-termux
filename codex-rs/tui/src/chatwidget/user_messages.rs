@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::ops::Deref;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::bottom_pane::CommandPrefixHandling;
 use crate::bottom_pane::LocalImageAttachment;
@@ -40,7 +41,7 @@ pub(crate) struct UserMessage {
     ///
     /// Unlike `local_images`, these are not created by TUI image attach/paste
     /// flows. The TUI can restore and remove them while editing/backtracking.
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     pub(crate) text_elements: Vec<TextElement>,
     pub(crate) mention_bindings: Vec<MentionBinding>,
 }
@@ -105,6 +106,10 @@ pub(super) struct QueuedUserMessage {
     pub(super) prepared_images: Option<Vec<UserInput>>,
     pub(super) action: QueuedInputAction,
     pub(super) delivery: MessageDelivery,
+    /// A recovered item must not replace a live draft, even if Esc changes its delivery.
+    pub(super) protect_draft_on_recall: bool,
+    /// Legacy echoes are ambiguous only among steers admitted to the same turn.
+    pub(super) legacy_steer_turn: Option<String>,
     pub(super) pending_pastes: Vec<(String, String)>,
     pub(super) source: UserMessageSource,
 }
@@ -117,6 +122,14 @@ impl QueuedUserMessage {
             QueuedInputAction::ParseSlash
             | QueuedInputAction::PersistentCommand
             | QueuedInputAction::RunShell => false,
+        }
+    }
+
+    pub(super) fn steer_turn_id(&self) -> Option<&str> {
+        match &self.delivery {
+            MessageDelivery::HeldSteer { turn_id, .. }
+            | MessageDelivery::RetrySteer { turn_id, .. } => Some(turn_id),
+            _ => None,
         }
     }
 
@@ -148,6 +161,8 @@ impl QueuedUserMessage {
             prepared_images: None,
             action,
             delivery: MessageDelivery::Unsent,
+            protect_draft_on_recall: false,
+            legacy_steer_turn: None,
             pending_pastes: Vec::new(),
             source: UserMessageSource::Prompt,
         }
@@ -184,7 +199,7 @@ pub(super) struct ThreadComposerState {
     pub(super) command_prefix: CommandPrefixHandling,
     pub(super) disconnected_command: Option<crate::bottom_pane::DisconnectedCommandState>,
     pub(super) local_images: Vec<LocalImageAttachment>,
-    pub(super) remote_image_urls: Vec<String>,
+    pub(super) remote_image_urls: Vec<Arc<str>>,
     pub(super) text_elements: Vec<TextElement>,
     pub(super) mention_bindings: Vec<MentionBinding>,
     pub(super) pending_pastes: Vec<(String, String)>,
@@ -283,6 +298,8 @@ pub(crate) struct PendingSteer {
     /// The admission identifies the turn whose interruption can discard this input.
     pub(super) admitted_turn_id: Option<String>,
     pub(super) retry_on_interrupt: bool,
+    /// After a stream gap, only a matching receipt can release queued follow-ups.
+    pub(super) needs_confirmation: bool,
     pub(super) optimistically_rendered: bool,
     pub(super) user_message: UserMessage,
     pub(super) history_record: UserMessageHistoryRecord,
@@ -560,7 +577,7 @@ pub(super) fn user_message_for_restore(
             ..message
         },
         UserMessageHistoryRecord::Override(_) | UserMessageHistoryRecord::UserMessageText => {
-            if let Some(text) = crate::async_question_reply::display_text(&message.text) {
+            if let Some(text) = crate::async_question_reply::editable_text(&message.text) {
                 message.text = text;
                 message.text_elements.clear();
             }
@@ -658,9 +675,16 @@ pub(crate) struct UserMessageDisplay {
     pub(crate) message: String,
     // Keep distinct replies distinct when their visible question and answer text match.
     pub(super) replies: Vec<crate::async_question_reply::AsyncQuestionReply>,
-    pub(crate) remote_image_urls: Vec<String>,
+    pub(crate) remote_image_urls: Vec<Arc<str>>,
     pub(crate) local_images: Vec<PathBuf>,
     pub(crate) text_elements: Vec<TextElement>,
+}
+
+impl UserMessageDisplay {
+    pub(crate) fn editable_reply_text(&self) -> Option<String> {
+        (!self.replies.is_empty())
+            .then(|| crate::async_question_reply::editable_replies(&self.replies))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -988,7 +1012,7 @@ impl ChatWidget {
         message: String,
         text_elements: Vec<TextElement>,
         local_images: Vec<PathBuf>,
-        remote_image_urls: Vec<String>,
+        remote_image_urls: Vec<Arc<str>>,
     ) -> UserMessageDisplay {
         let replies = crate::async_question_reply::parse(&message);
         let (message, prompt_request_offset) =
@@ -1163,6 +1187,34 @@ pub(super) fn remove_confirmed_queued_messages(
 }
 
 impl ThreadInputState {
+    /// Manual reopen replays history before restoring the queue. Check the turn that
+    /// owned the input, even when another client requested the stop.
+    pub(crate) fn reconcile_reopened_queue<'a>(
+        &mut self,
+        turns: impl DoubleEndedIterator<Item = &'a codex_app_server_protocol::Turn> + Clone,
+    ) {
+        use codex_app_server_protocol::TurnStatus;
+
+        let owner = |id: &str| turns.clone().rfind(|turn| turn.id == id);
+        self.recovered_queue |= self.queued_user_messages.iter().any(|message| {
+            message.protect_draft_on_recall
+                && match &message.delivery {
+                    MessageDelivery::Unsent => self
+                        .input_turn_id
+                        .as_deref()
+                        .and_then(owner)
+                        .is_some_and(|t| t.status == TurnStatus::Interrupted),
+                    // Keep a prior interrupt hold unless history settles every tagged turn.
+                    MessageDelivery::RestoreIfInterrupted(ids) => ids.iter().any(|id| {
+                        owner(id).is_none_or(|t| {
+                            !matches!(t.status, TurnStatus::Completed | TurnStatus::Failed)
+                        })
+                    }),
+                    _ => false,
+                }
+        });
+    }
+
     pub(crate) fn reconcile_confirmed_messages(&mut self, confirmed_ids: &[String]) {
         self.pending_steers
             .retain(|steer| !confirmed_ids.contains(&steer.client_id));

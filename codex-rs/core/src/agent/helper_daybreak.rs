@@ -1,7 +1,9 @@
-//! Account-bound Daybreak intent for native helpers and automatic goal turns.
+//! Account-bound Daybreak intent for native helpers, queued messages and automatic goal turns.
 
+pub(crate) mod queue;
 pub(crate) mod turn;
 
+use crate::config::Config;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use codex_features::Feature;
@@ -9,16 +11,6 @@ use codex_login::AuthOwner;
 use codex_protocol::openai_models::SavedDaybreakChoice;
 use codex_thread_store::PendingDaybreakPreference;
 use codex_thread_store::ThreadStoreError;
-
-/// Enrollment is local to a fresh root or a native child admitted at spawn.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Enrollment {
-    Root,
-    NativeHelper,
-}
-
-/// Request that a speculative root opt out of the propagation experiment.
-pub(crate) struct PreventRootEnrollment;
 
 /// The saved choice and the account under which the choice was observed.
 #[derive(Clone, Debug)]
@@ -36,12 +28,6 @@ pub(crate) fn eligible_owner(session: &Session) -> Option<AuthOwner> {
     manager.auth_owner_for(&credential)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SavedChoiceSource {
-    Goal,
-    Helper,
-}
-
 pub(crate) async fn spawning_intent(
     parent: &Session,
     turn: &TurnContext,
@@ -53,20 +39,19 @@ pub(crate) async fn spawning_intent(
     {
         return None;
     }
-    // Goals and nested helpers already resolved the choice for this turn.
+    // Goals, queued turns and nested helpers already resolved the choice for this turn.
     if let Some(intent) = turn.extension_data.get::<SavedIntent>() {
         return Some(intent.as_ref().clone());
     }
-    if parent
-        .services
-        .thread_extension_data
-        .get::<Enrollment>()
-        .as_deref()
-        != Some(&Enrollment::Root)
+    if turn.session_source.is_non_root_agent()
+        || turn
+            .extension_data
+            .get::<queue::QueuedWithoutChoice>()
+            .is_some()
     {
         return None;
     }
-    let choice = match saved_choice(parent, SavedChoiceSource::Helper).await {
+    let choice = match saved_choice(parent).await {
         Ok(Some(enabled)) => Ok(SavedDaybreakChoice::from(Some(enabled))),
         Ok(None) => return None,
         Err(error) => Err(error),
@@ -77,10 +62,7 @@ pub(crate) async fn spawning_intent(
     })
 }
 
-pub(crate) async fn saved_choice(
-    session: &Session,
-    source: SavedChoiceSource,
-) -> Result<Option<bool>, String> {
+pub(crate) async fn saved_choice(session: &Session) -> Result<Option<bool>, String> {
     let thread_id = session.thread_id();
     let read_error =
         |error| format!("Could not read the Daybreak preference for thread {thread_id}: {error}");
@@ -97,21 +79,7 @@ pub(crate) async fn saved_choice(
         )
         .await
     {
-        Ok(thread) => {
-            if source == SavedChoiceSource::Goal
-                && pending.resolve(thread.daybreak_enabled).is_some()
-                && let Some(auth) = session.services.auth_manager.auth_cached()
-                && (thread
-                    .creator_account_id
-                    .is_some_and(|id| auth.get_account_id().as_ref() != Some(&id))
-                    || thread
-                        .creator_user_id
-                        .is_some_and(|id| auth.get_chatgpt_user_id().as_ref() != Some(&id)))
-            {
-                return Err(turn::ACCOUNT_CHANGED.to_owned());
-            }
-            thread.daybreak_enabled
-        }
+        Ok(thread) => thread.daybreak_enabled,
         // The live handle already selects the thread for a typed not-found response.
         Err(error)
             if matches!(error, ThreadStoreError::ThreadNotFound { .. })
@@ -122,4 +90,12 @@ pub(crate) async fn saved_choice(
         Err(error) => return Err(read_error(error)),
     };
     Ok(pending.resolve(stored))
+}
+
+fn supported_config(config: &Config) -> bool {
+    config.features.enabled(Feature::DaybreakProgramPropagation)
+        && config.model_provider_id == codex_model_provider_info::OPENAI_PROVIDER_ID
+        && config
+            .model_provider
+            .supports_cyber_access_programs(&config.model_provider_id)
 }
