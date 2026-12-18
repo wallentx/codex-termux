@@ -78,6 +78,8 @@ fn base_instruction_override_is_literal_and_preserves_catalog_messages() {
     let token_budget = ModelTokenBudgetConfig {
         enabled: false,
         use_history_notes_extension: false,
+        history_notes_tools_in_code_mode: false,
+        history_notes_api_version: None,
         reminder_threshold_tokens: 128,
         reminder_message_template: "budget reminder".into(),
         guidance_message: "budget guidance".into(),
@@ -101,6 +103,7 @@ fn base_instruction_override_is_literal_and_preserves_catalog_messages() {
         content_filter_guidance: None,
         persistent_instructions: Some(persistent_instructions.into()),
         persistent_turn_budget: None,
+        persistent_cost_budget: None,
         tools: Some(ToolMessages {
             send_user_message_async: Some(ToolMessage {
                 description: Some(async_message_description.into()),

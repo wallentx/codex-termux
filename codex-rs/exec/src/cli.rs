@@ -1,4 +1,5 @@
 use crate::launch_flags::ExecLaunchFlags;
+use crate::launch_flags::PromptOptions;
 use clap::Args;
 use clap::FromArgMatches;
 use clap::Parser;
@@ -17,6 +18,15 @@ use std::path::PathBuf;
     override_usage = "codex exec [OPTIONS] [PROMPT]\n       codex exec [OPTIONS] <COMMAND> [ARGS]"
 )]
 pub struct Cli {
+    #[command(flatten)]
+    pub(crate) prompt_options: Box<PromptOptions>,
+
+    #[command(flatten)]
+    pub(crate) memory: crate::conversation_options::MemoryOptions,
+
+    #[command(flatten)]
+    pub(crate) new_conversation: crate::conversation_options::NewConversationOptions,
+
     #[command(flatten)]
     pub(crate) launch_flags: ExecLaunchFlags,
 
@@ -94,6 +104,10 @@ pub struct Cli {
 
     #[clap(skip)]
     pub config_overrides: CliConfigOverrides,
+
+    /// The root already expanded --approve-for-me. Remember it only for migration advice.
+    #[arg(skip)]
+    pub root_auto_review: bool,
 
     /// Specifies color settings for use in the output.
     #[arg(long = "color", value_enum, default_value_t = Color::Auto)]
@@ -211,17 +225,30 @@ fn mark_exec_global_args(cmd: clap::Command) -> clap::Command {
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
     /// Resume a previous session by id or pick the most recent with --last.
+    #[command(defer(hide_worktree))]
     Resume(ResumeArgs),
 
     /// Fork a previous session by id into a new session.
     Fork(ForkArgs),
 
     /// Run a code review against the current repository.
+    #[command(defer(hide_worktree))]
     Review(ReviewArgs),
+}
+
+// Defer until clap has inherited the global flag. Keep parsing it for the targeted errors.
+fn hide_worktree(cmd: clap::Command) -> clap::Command {
+    cmd.mut_arg("worktree", |arg| arg.hide(true))
 }
 
 #[derive(Args, Debug)]
 pub struct ForkArgs {
+    #[command(flatten)]
+    pub(crate) prompt_options: PromptOptions,
+
+    #[command(flatten)]
+    pub(crate) new_conversation: crate::conversation_options::NewConversationOptions,
+
     /// Conversation/session id (UUID) or thread name to fork.
     #[arg(value_name = "SESSION_ID")]
     pub session_id: String,
@@ -245,6 +272,9 @@ pub struct ForkArgs {
 
 #[derive(Args, Debug)]
 struct ResumeArgsRaw {
+    #[command(flatten)]
+    pub(crate) prompt_options: PromptOptions,
+
     // Note: This is the direct clap shape. We reinterpret the positional when --last is set
     // so "codex resume --last <prompt>" treats the positional as a prompt, not a session id.
     /// Conversation/session id (UUID) or thread name. UUIDs take precedence if it parses.
@@ -279,6 +309,8 @@ struct ResumeArgsRaw {
 
 #[derive(Debug)]
 pub struct ResumeArgs {
+    pub(crate) prompt_options: PromptOptions,
+
     /// Conversation/session id (UUID) or thread name. UUIDs take precedence if it parses.
     /// If omitted, use --last to pick the most recent recorded session.
     pub session_id: Option<String>,
@@ -309,6 +341,7 @@ impl From<ResumeArgsRaw> for ResumeArgs {
         };
         Self {
             session_id,
+            prompt_options: raw.prompt_options,
             last: raw.last,
             all: raw.all,
             images: raw.images,
@@ -340,6 +373,12 @@ impl FromArgMatches for ResumeArgs {
 
 #[derive(Args, Debug)]
 pub struct ReviewArgs {
+    #[command(flatten)]
+    pub(crate) memory: crate::conversation_options::MemoryOptions,
+
+    #[command(flatten)]
+    pub(crate) new_conversation: crate::conversation_options::NewConversationOptions,
+
     /// Review staged, unstaged, and untracked changes.
     #[arg(
         long = "uncommitted",

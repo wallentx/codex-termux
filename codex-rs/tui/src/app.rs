@@ -282,7 +282,6 @@ mod replay_filter;
 mod resize_reflow;
 mod resume_config;
 mod resume_preparation;
-mod rex_links;
 mod right_click_paste;
 mod root_view;
 mod status_line_settings;
@@ -1893,9 +1892,11 @@ impl App {
                 ..Default::default()
             },
         };
-        let chat_widget = self
-            .chat_widget
-            .as_renderable_with_options(options, viewport_width.saturating_sub(width));
+        let chat_widget = self.chat_widget.as_renderable_with_options(
+            options,
+            viewport_width.saturating_sub(width),
+            self.native_history.live_mcp_rows(),
+        );
         render(
             chat_widget.desired_height(viewport_width),
             &chat_widget,

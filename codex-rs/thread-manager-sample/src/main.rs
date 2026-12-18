@@ -399,6 +399,7 @@ async fn new_config(
         use_search_mcp: None,
         experimental_request_user_input_enabled: true,
         update_plan_enabled: true,
+        image_generation_storage: Default::default(),
         tool_registry: Default::default(),
         response_process_mode: Default::default(),
         code_mode: Default::default(),
@@ -416,6 +417,7 @@ async fn new_config(
         runtime_auth_mode: Default::default(),
         features: Default::default(),
         prefer_mxc: false,
+        windows_mxc_opt_out: false,
 
         runtime_feature_defaults: Default::default(),
         suppress_unstable_features_warning: false,
@@ -486,6 +488,7 @@ async fn run_turn(thread: &CodexThread, thread_id: &str, prompt: String) -> anyh
             | EventMsg::PatchApplyUpdated(_)
             | EventMsg::TerminalInteraction(_)
             | EventMsg::ExecCommandBegin(_)
+            | EventMsg::McpToolCallProgress(_)
             | EventMsg::ExecCommandOutputDelta(_)
             | EventMsg::ExecCommandEnd(_) => Some(item_event_to_server_notification(
                 event.msg.clone(),

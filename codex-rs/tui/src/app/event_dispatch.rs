@@ -1773,6 +1773,15 @@ impl App {
             AppEvent::SidebarDiffLoaded { request, text } => {
                 self.finish_sidebar_diff(tui, app_server.backend_id(), request, text).await;
             }
+            AppEvent::OpenOrganizationAnnouncement { body } => {
+                tui.enter_alt_screen()?;
+                self.overlay = Some(Overlay::new_static_with_lines(
+                    body.lines().map(|line| ratatui::text::Line::from(line.to_owned())).collect(),
+                    "Organization announcement".to_string(),
+                    self.keymap.pager.clone(),
+                ));
+                tui.frame_requester().schedule_frame();
+            }
             AppEvent::DiffResult { thread_id, cwd, text } => {
                 if thread_id != self.chat_widget.thread_id() || &cwd != self.chat_widget.session_cwd() {
                     return Ok(AppRunControl::Continue);
@@ -2809,11 +2818,15 @@ impl App {
                             if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud =>
                         {
                             // ICE must start before Cloud can join the existing media call.
-                            owner.accept_realtime_call(call.answer_sdp);
+                            owner.accept_realtime_call(
+                                call.answer_sdp,
+                            );
                             let registration = owner.begin_cloud_realtime_attachment();
                             let mut server = app_server.request_view();
                             self.dispatch_cloud_voice_request(async move {
-                                let start = server.thread_realtime_start(thread_id, call.call_id, call.voice_session_id);
+                                let start = server.thread_realtime_start(
+                                    thread_id, call.call_id, call.voice_session_id,
+                                );
                                 let result = futures::future::Abortable::new(start, registration)
                                     .await
                                     .ok()?;
@@ -2823,9 +2836,13 @@ impl App {
                             Ok(())
                         }
                         Ok(call) => {
-                            owner.accept_realtime_call(call.answer_sdp);
+                            owner.accept_realtime_call(
+                                call.answer_sdp,
+                            );
                             app_server
-                                .thread_realtime_start(thread_id, call.call_id, call.voice_session_id)
+                                .thread_realtime_start(
+                                    thread_id, call.call_id, call.voice_session_id,
+                                )
                                 .await
                         }
                         Err(error) => Err(error),
@@ -4080,8 +4097,11 @@ impl App {
                     }
                 }
             }
-            AppEvent::OpenSidebarDocument { backend_id, source, focused_thread, link } => {
+            AppEvent::OpenSidebarDocument { fallback_for, backend_id, source, focused_thread, link } => {
                 if app_server.backend_id() == backend_id
+                    && fallback_for.is_none_or(|id| self.sidebar()
+                        .and_then(|pane| pane.desktop_click.as_ref())
+                        .is_some_and(|task| task.abort_handle().id() == id))
                     && self.document_request_is_current(tui, app_server, focused_thread, source)
                 {
                     Box::pin(self.open_document(tui, app_server, source, link)).await?;

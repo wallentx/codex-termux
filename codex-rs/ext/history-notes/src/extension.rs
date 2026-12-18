@@ -22,6 +22,7 @@ use codex_protocol::AgentPath;
 use codex_utils_output_truncation::TruncationPolicy;
 use serde_json::json;
 
+use crate::backend::Backend;
 use crate::backend::HttpBackend;
 use crate::backend::HttpContext;
 use crate::tools::Executor;
@@ -29,6 +30,7 @@ use crate::tools::history_notes_tools;
 
 // Bound model context even when note paths are unusually long.
 const MAX_THREAD_HINT_BYTES: usize = 4_000;
+const MAX_NOTE_CONTENT_BYTES: usize = 16_000;
 
 struct HistoryNotesExtension {
     auth_manager: Arc<AuthManager>,
@@ -44,11 +46,7 @@ impl HistoryNotesExtension {
                     runtime_auth: None,
                 })
             });
-        if config
-            .token_budget
-            .as_ref()
-            .is_some_and(|token_budget| token_budget.use_history_notes_extension)
-            && config.model_provider.is_openai()
+        if config.model_provider.is_openai()
             && auth.credentials.current_auth_uses_codex_backend()
             && let Some(context) = thread_store.get::<HttpContext>()
         {
@@ -61,6 +59,15 @@ impl HistoryNotesExtension {
             thread_store.remove::<HttpBackend>();
         }
     }
+}
+
+fn backend_if_enabled(thread: &ExtensionData, step: &ExtensionData) -> Option<HttpBackend> {
+    if !step.get::<Config>()?.history_notes_enabled() {
+        return None;
+    }
+    thread
+        .get::<HttpBackend>()
+        .map(|backend| backend.for_step(step))
 }
 
 impl ThreadLifecycleContributor<Config> for HistoryNotesExtension {
@@ -99,11 +106,16 @@ impl ContextContributor for HistoryNotesExtension {
         &'a self,
         session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
-        _step_store: &'a ExtensionData,
+        step_store: &'a ExtensionData,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
         Box::pin(async move {
-            let Some(backend) = thread_store.get::<HttpBackend>() else {
+            let Some(backend) = backend_if_enabled(thread_store, step_store) else {
                 return Vec::new();
+            };
+            let hint_limit = if backend.uses_harness_contract() {
+                MAX_THREAD_HINT_BYTES + MAX_NOTE_CONTENT_BYTES
+            } else {
+                MAX_THREAD_HINT_BYTES
             };
             let track_status = |status| {
                 if let Some(analytics) = session_store.get::<AnalyticsEventsClient>() {
@@ -118,7 +130,7 @@ impl ContextContributor for HistoryNotesExtension {
                 .call(
                     "alpha/notes/v2/thread_hint",
                     json!({}),
-                    TruncationPolicy::Bytes(MAX_THREAD_HINT_BYTES),
+                    TruncationPolicy::Bytes(hint_limit),
                 )
                 .await
             else {
@@ -129,7 +141,7 @@ impl ContextContributor for HistoryNotesExtension {
                 track_status(ThreadHintStatus::Failed);
                 return Vec::new();
             };
-            if text.len() > MAX_THREAD_HINT_BYTES {
+            if text.len() > hint_limit {
                 track_status(ThreadHintStatus::Failed);
                 return Vec::new();
             }
@@ -148,17 +160,14 @@ impl ContextContributor for HistoryNotesExtension {
 }
 
 impl ToolContributor for HistoryNotesExtension {
-    fn tools(&self, _session: &ExtensionData, thread: &ExtensionData) -> Vec<Executor> {
-        history_notes_tools(thread.get::<HttpBackend>().as_deref(), /*step*/ None)
-    }
-
     fn tools_for_step(
         &self,
         _session: &ExtensionData,
         thread: &ExtensionData,
         step: &ExtensionData,
     ) -> Vec<Executor> {
-        history_notes_tools(thread.get::<HttpBackend>().as_deref(), Some(step))
+        let backend = backend_if_enabled(thread, step);
+        history_notes_tools(backend.as_ref(), Some(step))
     }
 }
 

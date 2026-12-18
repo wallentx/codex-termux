@@ -332,6 +332,133 @@ fn agent_activity_underlines_the_full_wrapped_label() {
 }
 
 #[test]
+fn terminal_file_links_resolve_visible_document_labels_without_reading_files() {
+    use crate::custom_terminal::osc8_hyperlink_parts;
+    use codex_utils_path_uri::PathUri;
+
+    crate::markdown_render::preferences::set_document_links(/*enabled*/ true);
+    let root = if cfg!(windows) {
+        "file:///C:"
+    } else {
+        "file://"
+    };
+    let cwd = PathUri::parse(&format!("{root}/project")).unwrap();
+    let (mut view, cells) = transcript(
+        &format!(
+            "[Report](../Draft%20%231.html) [Source](./lib.rs#L42) [Data]({root}/.cache/no-ext) \
+             [Installer](./setup.command) [Package](./setup.pkg) [Windows](./setup.msix) \
+             [Gzip](./bundle.tgz) [XZ](./bundle.tar.xz) [PDF](./report.pdf)"
+        ),
+        /*width*/ 48,
+    );
+    view.document_links = true;
+    let mut buf = Buffer::empty(view.area);
+    view.render(view.area, &mut buf, &cells);
+    let original = tests::text(&buf);
+    view.paint_terminal_file_links(&mut buf, &cwd, FileLinkHost::Pane);
+    assert_eq!(
+        crate::terminal_hyperlinks::strip_osc8(&tests::text(&buf)),
+        original
+    );
+    let mut links = Vec::<(String, &str)>::new();
+    for cell in &buf.content {
+        if let Some((url, symbol)) = osc8_hyperlink_parts(cell.symbol()) {
+            if let Some((label, last)) = links.last_mut()
+                && *last == url
+            {
+                label.push_str(symbol);
+            } else {
+                links.push((symbol.to_string(), url));
+            }
+        }
+    }
+    let summary = links
+        .into_iter()
+        .map(|(label, url)| format!("{label} → {}", url.strip_prefix(root).unwrap()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!(summary, @"
+    Report → /Draft%20%231.html
+    Source → /project/lib.rs
+    Data → /.cache/no-ext
+    PDF → /project/report.pdf
+    ");
+    #[cfg(unix)]
+    {
+        let mut mux = Buffer::empty(view.area);
+        view.render(view.area, &mut mux, &cells);
+        view.paint_terminal_file_links(&mut mux, &cwd, FileLinkHost::Named("build-host".into()));
+        let first = mux
+            .content
+            .iter()
+            .find_map(|cell| osc8_hyperlink_parts(cell.symbol()));
+        assert_eq!(first, Some(("file://build-host/Draft%20%231.html", "R")));
+    }
+}
+
+#[test]
+fn transcript_file_clicks_use_the_target_and_keep_source_locations_in_the_reader() {
+    use crate::sidebar_file::transcript_action;
+
+    crate::markdown_render::preferences::set_document_links(/*enabled*/ true);
+    let (mut view, cells) = transcript(
+        "[README.md](./Q4%20Report.HTM) [Source](./index.html#L3) [Code](lib.rs) \
+         [Notes](docs.md) [Data](data.csv) [Plot](plot.png) [Demo](demo.gif) \
+         [Movie](clip.mp4) [Slides](slides.pptx) [PDF](file.pdf) [Zip](out.tar.gz) \
+         [Installer](setup.exe) [Package](setup.pkg) [Windows](setup.MSIX) \
+         [Gzip](bundle.tgz) [XZ](bundle.TAR.xz) [Other](file.unknown)",
+        /*width*/ 120,
+    );
+    view.document_links = true;
+    view.render(view.area, &mut Buffer::empty(view.area), &cells);
+    let regions: Vec<_> = view
+        .visible_document_links()
+        .map(|(area, _)| area)
+        .collect();
+    let mut actions = Vec::new();
+    for area in regions {
+        view.handle_mouse(
+            mouse(MouseEventKind::Down(MouseButton::Left), area.x, area.y),
+            &cells,
+        );
+        let Some(ViewAction::OpenDocument(link)) = view.handle_mouse(
+            mouse(MouseEventKind::Up(MouseButton::Left), area.x, area.y),
+            &cells,
+        ) else {
+            panic!("expected a document at {area:?}");
+        };
+        let destination = |images| {
+            transcript_action(&link, images)
+                .map_or_else(|| "Sidebar".to_string(), |action| format!("{action:?}"))
+        };
+        let mut line = format!("{} → {}", link.path, destination(true));
+        if destination(true) != destination(false) {
+            line.push_str(&format!(" ({} without graphics)", destination(false)));
+        }
+        actions.push(line);
+    }
+    insta::assert_snapshot!(actions.join("\n"), @"
+    ./Q4 Report.HTM → OpenBrowser
+    ./index.html → Sidebar
+    lib.rs → Sidebar
+    docs.md → Sidebar
+    data.csv → Sidebar
+    plot.png → Sidebar (OpenDefault without graphics)
+    demo.gif → OpenDefault
+    clip.mp4 → OpenDefault
+    slides.pptx → OpenDefault
+    file.pdf → OpenDefault
+    out.tar.gz → Reveal
+    setup.exe → Reveal
+    setup.pkg → Reveal
+    setup.MSIX → Reveal
+    bundle.tgz → Reveal
+    bundle.TAR.xz → Reveal
+    file.unknown → Sidebar
+    ");
+}
+
+#[test]
 fn workspace_file_links_show_the_title_with_subtle_hover_and_open_the_same_location() {
     use crate::markdown_render::FileLink;
     use crate::markdown_render::SourceLocation;

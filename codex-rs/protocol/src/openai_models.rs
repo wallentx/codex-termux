@@ -642,6 +642,9 @@ pub struct ModelMessages {
     /// Optional time budget for each root Persistent turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_turn_budget: Option<PersistentTurnBudget>,
+    /// Advisory cost units for a root Persistent turn, in place of a deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_cost_budget: Option<PersistentCostBudget>,
     /// Model-owned Apps usage guidance, subject to existing Apps availability and authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apps: Option<AppsMessages>,
@@ -701,6 +704,22 @@ impl PersistentTurnBudget {
     pub fn effective_refresh_interval_seconds(&self) -> Option<u32> {
         self.refresh_interval_seconds.filter(|seconds| *seconds > 0)
     }
+}
+
+/// Prices in the same units as the model's system instructions.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
+pub struct PersistentCostBudget {
+    #[ts(type = "number")]
+    pub initial_budget: serde_json::Number,
+    #[ts(type = "number")]
+    pub cost_per_second: serde_json::Number,
+    #[ts(type = "number")]
+    pub cost_per_prefill_token: serde_json::Number,
+    #[ts(type = "number")]
+    pub cost_per_decode_token: serde_json::Number,
+    /// Renew on the next request after this interval, just like a Persistent deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_interval_seconds: Option<u32>,
 }
 
 /// Literal model-owned Apps guidance inside the existing developer fragment markers.
@@ -916,6 +935,12 @@ pub struct ModelTokenBudgetConfig {
     pub enabled: bool,
     #[serde(default)]
     pub use_history_notes_extension: bool,
+    /// Expose hosted history and notes tools only inside Code Mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_notes_tools_in_code_mode: bool,
+    /// Omission keeps the original hosted history and notes contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_notes_api_version: Option<String>,
     pub reminder_threshold_tokens: i64,
     pub reminder_message_template: CodexCachedStr,
     pub guidance_message: CodexCachedStr,
@@ -1955,6 +1980,7 @@ mod tests {
             plugins: None,
             content_filter_guidance: Some("Offer a permitted alternative.".into()),
             persistent_instructions: Some("Persistent catalog instructions".into()),
+            persistent_cost_budget: None,
             persistent_turn_budget: Some(PersistentTurnBudget {
                 instructions: "Check the report.".into(),
                 deadline_template: "Finish by {{ deadline }}.".into(),

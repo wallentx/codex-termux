@@ -853,12 +853,7 @@ impl Session {
             window_number: Some(window_number),
             context_window_id: Some(context_window_id),
             analytics_enabled: Some(self.services.analytics_events_client.is_enabled()),
-            history_ingest_requested: turn_context
-                .config
-                .token_budget
-                .as_ref()
-                .is_some_and(|config| config.use_history_notes_extension)
-                .then_some(true),
+            history_ingest_requested: turn_context.config.history_notes_enabled().then_some(true),
             forked_from_ordinal_exclusive: self
                 .forked_from_ordinal_exclusive
                 .filter(|_| responses_metadata.forked_from_thread_id.is_some()),
@@ -1799,9 +1794,10 @@ impl Session {
             // Restore a provided effort baseline before startup prewarm can establish a new one.
             if let Some(pin) = thread_extension_data.remove::<ReasoningEffortPin>() {
                 state.reasoning_effort_pin = pin.as_ref().clone();
-            } else if matches!(initial_history, InitialHistory::Forked(_))
-                && (session_configuration.session_source.parent_thread_id().is_some()
-                    || inherited_session_id.is_some())
+            } else if matches!(initial_history, InitialHistory::New | InitialHistory::Cleared)
+                || (matches!(initial_history, InitialHistory::Forked(_))
+                    && (session_configuration.session_source.parent_thread_id().is_some()
+                        || inherited_session_id.is_some()))
             {
                 state.reasoning_effort_pin = ReasoningEffortPin::UseFirstRequest;
             }
