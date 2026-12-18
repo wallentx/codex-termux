@@ -762,7 +762,7 @@ impl ChatWidget {
                 ..
             } => {
                 if !changes.is_empty() {
-                    self.on_patch_apply_begin(file_update_changes_to_display(changes));
+                    self.on_patch_apply_begin(changes);
                 }
             }
             item => {
@@ -933,7 +933,7 @@ impl ChatWidget {
                         .unwrap_or(codex_app_server_protocol::WebSearchAction::Other),
                 );
             }
-            ThreadItemPayload::ImageView { id, path } => {
+            ThreadItemPayload::ImageView { id, path, .. } => {
                 self.on_view_image_tool_call(id, path);
             }
             ThreadItemPayload::ImageGeneration(item) => {

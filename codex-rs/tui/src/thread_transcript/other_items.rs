@@ -4,7 +4,6 @@
 //! patches render as applied changes; other statuses retain their actual outcome.
 
 use super::TranscriptCells;
-use crate::app_server_approval_conversions::file_update_changes_to_display;
 use crate::history_cell;
 use crate::history_cell::PlainHistoryCell;
 use crate::multi_agents;
@@ -25,8 +24,7 @@ pub(super) fn cells(item: ThreadItemPayload, cwd: &Path) -> TranscriptCells {
         } => match status {
             PatchApplyStatus::Completed if !changes.is_empty() => {
                 cells.push(Arc::new(
-                    history_cell::new_patch_event(file_update_changes_to_display(changes), cwd)
-                        .with_activity_id(id),
+                    history_cell::new_patch_event(changes, cwd).with_activity_id(id),
                 ));
             }
             PatchApplyStatus::Completed => {}
@@ -54,7 +52,7 @@ pub(super) fn cells(item: ThreadItemPayload, cwd: &Path) -> TranscriptCells {
                 item.action.unwrap_or(WebSearchAction::Other),
             )))
         }
-        ThreadItemPayload::ImageView { id, path } => {
+        ThreadItemPayload::ImageView { id, path, .. } => {
             cells.push(Arc::new(history_cell::new_view_image_tool_call(id, path)))
         }
         ThreadItemPayload::ImageGeneration(item)
@@ -75,7 +73,9 @@ pub(super) fn cells(item: ThreadItemPayload, cwd: &Path) -> TranscriptCells {
                 item.id,
                 &item.status,
                 item.revised_prompt,
-                item.saved_path,
+                item.saved_path
+                    .as_ref()
+                    .and_then(codex_utils_path_uri::LegacyAppPathString::to_inferred_abs_path),
             )));
         }
         item @ ThreadItemPayload::CollabAgentToolCall { .. } => {

@@ -3434,6 +3434,7 @@ fn append_resume_redaction_history(
             }),
         }),
         EventMsg::ImageGenerationEnd(ImageGenerationEndEvent {
+            saved_path_uri: None,
             call_id: "ig-1".to_string(),
             status: "completed".to_string(),
             revised_prompt: Some("secret revised prompt".to_string()),
@@ -3442,7 +3443,7 @@ fn append_resume_redaction_history(
             },
             transparent_background: None,
             failure: None,
-            saved_path: Some(test_absolute_path("/tmp/ig-1.png")),
+            saved_path: Some(test_absolute_path("/tmp/ig-1.png").into()),
             input_images: Vec::new(),
             generation_id: None,
             image_metadata: Default::default(),
@@ -6579,6 +6580,7 @@ async fn thread_resume_replays_pending_file_change_request_approval() -> Result<
     let expected_file_change = ThreadItemPayload::FileChange {
         id: "patch-call".to_string(),
         changes: vec![codex_app_server_protocol::FileUpdateChange {
+            path_uri: None,
             path: expected_readme_path.to_string_lossy().into_owned(),
             kind: PatchChangeKind::Add,
             diff: "new line\n".to_string(),

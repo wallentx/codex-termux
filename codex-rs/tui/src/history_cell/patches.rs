@@ -1,6 +1,7 @@
 //! Patch summaries and image-tool transcript helpers.
 
 use super::*;
+use crate::diff_render::compact_change_label;
 use crate::line_truncation::truncate_line_with_ellipsis_if_overflow;
 use crate::terminal_hyperlinks::TerminalHyperlink;
 use crate::terminal_hyperlinks::adaptive_wrap_hyperlink_lines;
@@ -14,7 +15,7 @@ mod tests;
 #[derive(Debug)]
 pub(crate) struct PatchHistoryCell {
     activity_id: String,
-    changes: HashMap<PathBuf, FileChange>,
+    changes: Vec<FileUpdateChange>,
     cwd: PathBuf,
 }
 
@@ -27,14 +28,10 @@ impl PatchHistoryCell {
 
 impl HistoryCell for PatchHistoryCell {
     fn tool_call_labels(&self) -> Vec<String> {
-        let mut paths = self.changes.keys();
-        let label = match (paths.next(), paths.next()) {
-            (Some(path), None) => format!(
-                "Edited {}",
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-            ),
+        let label = match self.changes.as_slice() {
+            [change] => {
+                format!("Edited {}", compact_change_label(change, &self.cwd))
+            }
             _ => "Edited files".into(),
         };
         vec![label]
@@ -80,10 +77,7 @@ impl HistoryCell for PatchHistoryCell {
 /// Create a new `PendingPatch` cell that lists the file‑level summary of
 /// a proposed patch. The summary lines should already be formatted (e.g.
 /// "A path/to/file.rs").
-pub(crate) fn new_patch_event(
-    changes: HashMap<PathBuf, FileChange>,
-    cwd: &Path,
-) -> PatchHistoryCell {
+pub(crate) fn new_patch_event(changes: Vec<FileUpdateChange>, cwd: &Path) -> PatchHistoryCell {
     PatchHistoryCell {
         activity_id: format!("patch:{}", uuid::Uuid::new_v4()),
         changes,

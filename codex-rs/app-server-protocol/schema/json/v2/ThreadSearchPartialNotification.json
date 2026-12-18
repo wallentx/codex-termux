@@ -679,6 +679,10 @@
       ],
       "type": "string"
     },
+    "EnvironmentPathUri": {
+      "description": "A registered environment and absolute file path, serialized as `env://<registered-id>/<path>`. The host is the full, lowercase ID. A second leading slash in the path introduces a UNC server and share. Chat aliases are not stable enough to store here.",
+      "type": "string"
+    },
     "FileUpdateChange": {
       "properties": {
         "diff": {
@@ -689,6 +693,17 @@
         },
         "path": {
           "type": "string"
+        },
+        "pathUri": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnvironmentPathUri"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Older servers omit this field."
         }
       },
       "required": [
@@ -950,6 +965,16 @@
       "properties": {
         "path": {
           "$ref": "#/definitions/LegacyAppPathString"
+        },
+        "pathUri": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnvironmentPathUri"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "sha256": {
           "description": "Lowercase SHA-256 of the file bytes read before image normalization.",
@@ -1262,6 +1287,16 @@
         },
         {
           "properties": {
+            "movePathUri": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentPathUri"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "move_path": {
               "type": [
                 "string",
@@ -2484,6 +2519,16 @@
             "path": {
               "$ref": "#/definitions/LegacyAppPathString"
             },
+            "pathUri": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentPathUri"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "type": {
               "enum": [
                 "imageView"
@@ -2600,6 +2645,24 @@
               "anyOf": [
                 {
                   "$ref": "#/definitions/AbsolutePathBuf"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Absolute spelling on the producing machine, which can run another OS."
+            },
+            "savedPathDisplay": {
+              "description": "Original spelling for display only when the file's machine is unknown and the legacy savedPath field cannot represent the path on this OS.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "savedPathUri": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentPathUri"
                 },
                 {
                   "type": "null"
