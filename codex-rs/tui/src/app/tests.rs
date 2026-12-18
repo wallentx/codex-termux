@@ -183,7 +183,6 @@ use assert_matches::assert_matches;
 
 use crate::app_command::AppCommand as Op;
 use crate::app_event::ConsolidationScrollbackReflow;
-use crate::diff_model::FileChange;
 use crate::legacy_core::config::ConfigBuilder;
 use crate::legacy_core::config::ConfigOverrides;
 use crate::legacy_core::config::PermissionProfileSnapshot;
@@ -1120,8 +1119,7 @@ async fn history_lookup_response_is_routed_to_requesting_thread() -> Result<()> 
     codex_message_history::append_entry("local prompt", thread_id, &history_config).await?;
     let (log_id, _) = codex_message_history::history_metadata(&history_config).await;
 
-    app.lookup_message_history_entry(thread_id, /*offset*/ 0, log_id)
-        .await?;
+    app.lookup_message_history_entry(thread_id, /*offset*/ 0, log_id);
 
     let app_event = tokio::time::timeout(Duration::from_secs(1), app_event_rx.recv())
         .await
@@ -1146,8 +1144,7 @@ async fn history_lookup_response_is_routed_to_requesting_thread() -> Result<()> 
     );
 
     let cursor = codex_message_history::HistoryBatchCursor::new(/*end_offset*/ 1);
-    app.lookup_message_history_batch(thread_id, cursor, log_id)
-        .await?;
+    app.lookup_message_history_batch(thread_id, cursor, log_id);
     let app_event = tokio::time::timeout(Duration::from_secs(1), app_event_rx.recv())
         .await
         .expect("history batch lookup should emit an app event")
@@ -7081,10 +7078,20 @@ async fn inactive_thread_exec_approval_splits_shell_wrapped_command() {
     );
 }
 
+fn added_file_change(path: &str, contents: &str) -> FileUpdateChange {
+    FileUpdateChange {
+        path: path.to_string(),
+        path_uri: None,
+        kind: PatchChangeKind::Add,
+        diff: contents.to_string(),
+    }
+}
+
 #[tokio::test]
 async fn inactive_thread_file_change_approval_recovers_buffered_changes() {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let thread_id = ThreadId::new();
+    let changes = vec![added_file_change("README.md", "hello\n")];
     app.enqueue_thread_notification(
         thread_id,
         ServerNotification::ItemStarted(ItemStartedNotification::new(
@@ -7092,11 +7099,7 @@ async fn inactive_thread_file_change_approval_recovers_buffered_changes() {
             "turn-approval".to_string(),
             ThreadItemPayload::FileChange {
                 id: "patch-approval".to_string(),
-                changes: vec![FileUpdateChange {
-                    path: "README.md".to_string(),
-                    kind: PatchChangeKind::Add,
-                    diff: "hello\n".to_string(),
-                }],
+                changes: changes.clone(),
                 status: codex_app_server_protocol::PatchApplyStatus::InProgress,
             },
             /*started_at_ms*/ 0,
@@ -7126,15 +7129,8 @@ async fn inactive_thread_file_change_approval_recovers_buffered_changes() {
     let ThreadInteractiveRequest::Approval(ApprovalRequest::ApplyPatch(approval)) = &request else {
         panic!("expected apply-patch approval request");
     };
-    assert_eq!(
-        &approval.changes,
-        &HashMap::from([(
-            PathBuf::from("README.md"),
-            FileChange::Add {
-                content: "hello\n".to_string(),
-            },
-        )])
-    );
+    assert_eq!(approval.changes, changes);
+    assert_eq!(approval.cwd, None);
     assert_eq!(
         &approval.reason,
         &Some("command failed; retry without sandbox?".to_string())
@@ -7159,6 +7155,9 @@ async fn active_thread_file_change_approval_recovers_buffered_changes() {
     let thread_id = ThreadId::new();
     app.bind_thread_view(Some(thread_id));
     app.bind_task_root(ThreadId::new());
+    let mut session = test_thread_session(thread_id, test_path_buf("/tmp/project"));
+    session.cwd = codex_utils_path_uri::PathUri::parse("file:///C:/work/project").unwrap();
+    app.chat_widget.handle_thread_session_quiet(session);
     app.threads
         .overview
         .dispatched_requests
@@ -7171,11 +7170,7 @@ async fn active_thread_file_change_approval_recovers_buffered_changes() {
             "turn-active-approval".to_string(),
             ThreadItemPayload::FileChange {
                 id: "patch-active-approval".to_string(),
-                changes: vec![FileUpdateChange {
-                    path: "visible-target.md".to_string(),
-                    kind: PatchChangeKind::Add,
-                    diff: "hello\n".to_string(),
-                }],
+                changes: vec![added_file_change("visible-target.md", "hello\n")],
                 status: codex_app_server_protocol::PatchApplyStatus::InProgress,
             },
             /*started_at_ms*/ 0,
@@ -7239,9 +7234,9 @@ async fn active_thread_file_change_approval_recovers_buffered_changes() {
     );
 
     let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 100);
-    let destination = app.chat_widget.config_ref().cwd.join("visible-target.md");
     assert!(rendered.contains("Description: Apply proposed file edits"));
-    assert!(rendered.contains(&format!("Destination: {}", destination.display())));
+    assert!(rendered.contains(r"Chat directory: C:\work\project"));
+    assert!(rendered.contains("Destination: visible-target.md"));
     app_server.shutdown().await.expect("shutdown app server");
 }
 
@@ -7259,11 +7254,7 @@ async fn replayed_file_change_approval_recovers_snapshot_changes() {
                 TurnStatus::InProgress,
                 vec![ThreadItemPayload::FileChange {
                     id: "patch-replayed-approval".to_string(),
-                    changes: vec![FileUpdateChange {
-                        path: "visible-target.md".to_string(),
-                        kind: PatchChangeKind::Add,
-                        diff: "hello\n".to_string(),
-                    }],
+                    changes: vec![added_file_change("visible-target.md", "hello\n")],
                     status: codex_app_server_protocol::PatchApplyStatus::InProgress,
                 }],
             )],
@@ -7286,10 +7277,8 @@ async fn replayed_file_change_approval_recovers_snapshot_changes() {
         /*resume_restored_queue*/ false,
     );
 
-    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 100).replace(
-        &cwd.join("visible-target.md").display().to_string(),
-        "/tmp/project/visible-target.md",
-    );
+    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 100)
+        .replace(&cwd.display().to_string(), "/tmp/project");
     assert_app_snapshot!("replayed_file_change_approval", rendered);
 }
 

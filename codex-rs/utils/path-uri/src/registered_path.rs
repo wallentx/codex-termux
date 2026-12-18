@@ -1,3 +1,4 @@
+use crate::EnvironmentPathUri;
 use crate::PathUri;
 use codex_utils_model_facing_id::RegisteredEnvironmentId;
 use schemars::JsonSchema;
@@ -21,5 +22,17 @@ impl RegisteredPath {
             environment_id: RegisteredEnvironmentId::new(environment_id),
             path,
         }
+    }
+
+    /// Do not turn a directory spelling in a patch into a link to a file.
+    pub fn resolve_uri(&self, path: &str) -> Option<EnvironmentPathUri> {
+        let convention = self.path.infer_path_convention()?;
+        if matches!(convention.path_segments(path).next_back()?, "" | "." | "..") {
+            return None;
+        }
+        let path = self.path.join(path).ok()?;
+        // Keep the filename and diff even when the target isn't safe to open.
+        path.check_file_link_target().ok()?;
+        EnvironmentPathUri::new(self.environment_id.to_string(), path).ok()
     }
 }

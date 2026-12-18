@@ -1483,6 +1483,15 @@ class EnvironmentConnectionNotification(BaseModel):
     thread_id: Annotated[str, Field(alias="threadId")]
 
 
+class EnvironmentPathUri(RootModel[str]):
+    root: Annotated[
+        str,
+        Field(
+            description="A registered environment and absolute file path, serialized as `env://<registered-id>/<path>`. The host is the full, lowercase ID. A second leading slash in the path introduces a UNC server and share. Chat aliases are not stable enough to store here."
+        ),
+    ]
+
+
 class EnvironmentSkillsParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -3535,6 +3544,7 @@ class UpdatePatchChangeKind(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    move_path_uri: Annotated[EnvironmentPathUri | None, Field(alias="movePathUri")] = None
     move_path: str | None = None
     type: Annotated[Literal["update"], Field(title="UpdatePatchChangeKindType")]
 
@@ -6239,6 +6249,7 @@ class ImageViewThreadItem(BaseModel):
     ] = None
     id: str
     path: LegacyAppPathString
+    path_uri: Annotated[EnvironmentPathUri | None, Field(alias="pathUri")] = None
     started_at_ms: Annotated[
         int | None,
         Field(
@@ -7335,6 +7346,7 @@ class GeneratedImageThreadTurnMetadataRecord(BaseModel):
     file_id: Annotated[str | None, Field(alias="fileId")] = None
     has_panorama_prompt: Annotated[bool | None, Field(alias="hasPanoramaPrompt")] = None
     saved_path: Annotated[LegacyAppPathString | None, Field(alias="savedPath")] = None
+    saved_path_uri: Annotated[EnvironmentPathUri | None, Field(alias="savedPathUri")] = None
     status: str
     transparent_background: Annotated[bool | None, Field(alias="transparentBackground")] = None
     type: Annotated[
@@ -9618,6 +9630,10 @@ class FileUpdateChange(BaseModel):
     diff: str
     kind: PatchChangeKind
     path: str
+    path_uri: Annotated[
+        EnvironmentPathUri | None,
+        Field(alias="pathUri", description="Older servers omit this field."),
+    ] = None
 
 
 class InputImageFunctionCallOutputContentItem(BaseModel):
@@ -10024,6 +10040,7 @@ class ImageGenerationInputImage(BaseModel):
         populate_by_name=True,
     )
     path: LegacyAppPathString
+    path_uri: Annotated[EnvironmentPathUri | None, Field(alias="pathUri")] = None
     sha256: Annotated[
         str,
         Field(description="Lowercase SHA-256 of the file bytes read before image normalization."),
@@ -11852,7 +11869,21 @@ class FileIdThreadItem(BaseModel):
         ),
     ] = None
     revised_prompt: Annotated[str | None, Field(alias="revisedPrompt")] = None
-    saved_path: Annotated[AbsolutePathBuf | None, Field(alias="savedPath")] = None
+    saved_path: Annotated[
+        AbsolutePathBuf | None,
+        Field(
+            alias="savedPath",
+            description="Absolute spelling on the producing machine, which can run another OS.",
+        ),
+    ] = None
+    saved_path_display: Annotated[
+        str | None,
+        Field(
+            alias="savedPathDisplay",
+            description="Original spelling for display only when the file's machine is unknown and the legacy savedPath field cannot represent the path on this OS.",
+        ),
+    ] = None
+    saved_path_uri: Annotated[EnvironmentPathUri | None, Field(alias="savedPathUri")] = None
     started_at_ms: Annotated[
         int | None,
         Field(
@@ -11901,7 +11932,21 @@ class ResultThreadItem(BaseModel):
         ),
     ] = None
     revised_prompt: Annotated[str | None, Field(alias="revisedPrompt")] = None
-    saved_path: Annotated[AbsolutePathBuf | None, Field(alias="savedPath")] = None
+    saved_path: Annotated[
+        AbsolutePathBuf | None,
+        Field(
+            alias="savedPath",
+            description="Absolute spelling on the producing machine, which can run another OS.",
+        ),
+    ] = None
+    saved_path_display: Annotated[
+        str | None,
+        Field(
+            alias="savedPathDisplay",
+            description="Original spelling for display only when the file's machine is unknown and the legacy savedPath field cannot represent the path on this OS.",
+        ),
+    ] = None
+    saved_path_uri: Annotated[EnvironmentPathUri | None, Field(alias="savedPathUri")] = None
     started_at_ms: Annotated[
         int | None,
         Field(

@@ -39,9 +39,13 @@ use codex_protocol::review_format::render_review_output_text;
 use codex_secrets::redact_secrets;
 use codex_shell_command::parse_command::parse_command;
 use codex_shell_command::parse_command::shlex_join;
+use codex_utils_path_uri::EnvironmentPathUri;
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
+use codex_utils_path_uri::RegisteredPath;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use tracing::warn;
 
 /// Client-facing command and parsed actions projected from a raw command.
@@ -73,7 +77,7 @@ pub fn build_file_change_approval_request_item(
 ) -> ThreadItemPayload {
     ThreadItemPayload::FileChange {
         id: payload.call_id.clone(),
-        changes: convert_patch_changes(&payload.changes),
+        changes: convert_patch_changes(&payload.changes, payload.environment_cwd.as_ref()),
         status: PatchApplyStatus::InProgress,
     }
 }
@@ -81,7 +85,7 @@ pub fn build_file_change_approval_request_item(
 pub fn build_file_change_begin_item(payload: &PatchApplyBeginEvent) -> ThreadItemPayload {
     ThreadItemPayload::FileChange {
         id: payload.call_id.clone(),
-        changes: convert_patch_changes(&payload.changes),
+        changes: convert_patch_changes(&payload.changes, payload.environment_cwd.as_ref()),
         status: PatchApplyStatus::InProgress,
     }
 }
@@ -89,7 +93,7 @@ pub fn build_file_change_begin_item(payload: &PatchApplyBeginEvent) -> ThreadIte
 pub fn build_file_change_end_item(payload: &PatchApplyEndEvent) -> ThreadItemPayload {
     ThreadItemPayload::FileChange {
         id: payload.call_id.clone(),
-        changes: convert_patch_changes(&payload.changes),
+        changes: convert_patch_changes(&payload.changes, payload.environment_cwd.as_ref()),
         status: (&payload.status).into(),
     }
 }
@@ -347,12 +351,24 @@ pub fn guardian_auto_approval_review_notification(
     }
 }
 
-pub fn convert_patch_changes(changes: &HashMap<PathBuf, FileChange>) -> Vec<FileUpdateChange> {
+pub fn convert_patch_changes(
+    changes: &HashMap<impl AsRef<Path>, FileChange>,
+    environment_cwd: Option<&RegisteredPath>,
+) -> Vec<FileUpdateChange> {
+    let qualify = |path: &Path| environment_cwd?.resolve_uri(path.to_str()?);
     let mut converted: Vec<FileUpdateChange> = changes
         .iter()
         .map(|(path, change)| FileUpdateChange {
-            path: path.to_string_lossy().into_owned(),
-            kind: map_patch_change_kind(change),
+            path: path.as_ref().to_string_lossy().into_owned(),
+            path_uri: qualify(path.as_ref()),
+            kind: match change {
+                FileChange::Add { .. } => PatchChangeKind::Add,
+                FileChange::Delete { .. } => PatchChangeKind::Delete,
+                FileChange::Update { move_path, .. } => PatchChangeKind::Update {
+                    move_path: move_path.clone(),
+                    move_path_uri: move_path.as_deref().and_then(qualify),
+                },
+            },
             diff: format_file_change_diff(change),
         })
         .collect();
@@ -360,13 +376,76 @@ pub fn convert_patch_changes(changes: &HashMap<PathBuf, FileChange>) -> Vec<File
     converted
 }
 
-fn map_patch_change_kind(change: &FileChange) -> PatchChangeKind {
-    match change {
-        FileChange::Add { .. } => PatchChangeKind::Add,
-        FileChange::Delete { .. } => PatchChangeKind::Delete,
-        FileChange::Update { move_path, .. } => PatchChangeKind::Update {
-            move_path: move_path.clone(),
-        },
+// Legacy clients display the destination as part of the diff.
+const MOVE_PREFIX: &str = "\n\nMoved to: ";
+
+impl FileUpdateChange {
+    pub fn move_path(&self) -> Option<&Path> {
+        match &self.kind {
+            PatchChangeKind::Update { move_path, .. } => move_path.as_deref(),
+            PatchChangeKind::Add | PatchChangeKind::Delete => None,
+        }
+    }
+
+    pub fn move_path_uri(&self) -> Option<&EnvironmentPathUri> {
+        match &self.kind {
+            PatchChangeKind::Update { move_path_uri, .. } => move_path_uri.as_ref(),
+            PatchChangeKind::Add | PatchChangeKind::Delete => None,
+        }
+    }
+
+    /// A rename inherits the other end's owner when only one URI is available.
+    pub fn display_paths(&self, cwd: Option<&Path>) -> Vec<String> {
+        let owner = self.path_uri.as_ref().or(self.move_path_uri());
+        let display = |path: &Path, convention| {
+            let shortened = cwd
+                .filter(|_| convention == Some(PathConvention::native()))
+                .and_then(|dir| path.strip_prefix(dir).ok());
+            shortened.unwrap_or(path).display().to_string()
+        };
+        let label = |path: &Path, uri: Option<&EnvironmentPathUri>| {
+            let Some(file) = uri else {
+                return match owner {
+                    Some(owner) => format!("[{}] {}", owner.environment_id(), path.display()),
+                    None => display(
+                        path,
+                        LegacyAppPathString::from_path(path).infer_absolute_path_convention(),
+                    ),
+                };
+            };
+            let uri = file.path();
+            if file.environment_id() == "local"
+                && let Some(name) = LegacyAppPathString::from_inferred_path_uri_exact(uri)
+            {
+                if !uri.to_url().has_host() {
+                    return display(name.as_path(), uri.infer_path_convention());
+                }
+                return name.into_string();
+            }
+            file.to_string()
+        };
+        let mut paths = vec![label(Path::new(&self.path), self.path_uri.as_ref())];
+        if let Some(path) = self.move_path() {
+            paths.push(label(path, self.move_path_uri()));
+        }
+        for path in &mut paths {
+            if path.contains(['→', '"']) || path.contains(char::is_control) {
+                *path = format!("{path:?}");
+            }
+        }
+        paths
+    }
+
+    pub fn display_label(&self, cwd: Option<&Path>) -> String {
+        self.display_paths(cwd).join(" → ")
+    }
+
+    /// Return the patch for clients that display the structured destination.
+    pub fn diff_body(&self) -> &str {
+        self.move_path()
+            .and_then(|path| self.diff.strip_suffix(path.to_string_lossy().as_ref()))
+            .and_then(|diff| diff.strip_suffix(MOVE_PREFIX))
+            .unwrap_or(&self.diff)
     }
 }
 
@@ -379,7 +458,7 @@ fn format_file_change_diff(change: &FileChange) -> String {
             move_path,
         } => {
             if let Some(path) = move_path {
-                format!("{unified_diff}\n\nMoved to: {}", path.display())
+                format!("{unified_diff}{MOVE_PREFIX}{}", path.display())
             } else {
                 unified_diff.clone()
             }
