@@ -104,11 +104,22 @@ impl ChatWidget {
         ) {
             self.dismiss_getting_started();
         }
+        let settings_picker = matches!(
+            &input_result,
+            InputResult::Command(cmd) | InputResult::CommandWithArgs(cmd, ..)
+                if matches!(cmd,
+                    SlashCommand::Keymap | SlashCommand::Theme | SlashCommand::Config
+                    | SlashCommand::Tui | SlashCommand::Experimental
+                    | SlashCommand::Memories | SlashCommand::Pets
+                )
+        );
         let follow_transcript = match &input_result {
             // Opening settings is not a request to leave the current reading anchor.
             // Inline commands still follow so their output (including usage errors) is visible.
+            InputResult::Command(SlashCommand::Goal) if self.persistent_mode_available() => false,
             InputResult::Command(
                 SlashCommand::Model
+                | SlashCommand::Persistent
                 | SlashCommand::Presets
                 | SlashCommand::Keymap
                 | SlashCommand::Memories
@@ -144,7 +155,9 @@ impl ChatWidget {
                 self.app_event_tx.send(AppEvent::FollowTranscript);
                 let should_submit_now = !self.cloud_input_waiting()
                     && self.is_session_configured()
-                    && !self.is_plan_streaming_in_tui()
+                    && (!self.is_plan_streaming_in_tui()
+                        || self.turn_lifecycle.is_persistent_turn())
+                    && (self.is_agent_turn_running() || !self.input_queue.wait_for_picker)
                     && !self.input_queue.submissions_paused()
                     && !self.input_queue.rate_limit_recovery_pending
                     && (!self.input_queue.user_turn_pending_start
@@ -156,18 +169,14 @@ impl ChatWidget {
                         self.queue_user_message(user_message);
                         return;
                     }
-                    // Submitted is emitted when user submits.
-                    // Reset any reasoning header only when we are actually submitting a turn.
-                    self.reasoning_buffer.clear();
-                    self.reasoning_header = None;
-                    self.reasoning_summary_parts.clear();
-                    self.set_status_header(String::from("Working"));
-                    self.submit_user_message_with_history_and_shell_escape_policy(
-                        user_message,
-                        UserMessageHistoryRecord::UserMessageText,
-                        ShellEscapePolicy::Allow,
-                        UserMessageSource::DirectEnter,
-                    );
+                    // A persistent steer continues the current streamed reasoning item.
+                    if !self.turn_lifecycle.is_persistent_turn() {
+                        self.reasoning_buffer.clear();
+                        self.reasoning_header = None;
+                        self.reasoning_summary_parts.clear();
+                        self.set_status_header(String::from("Working"));
+                    }
+                    self.submit_prompt(user_message, UserMessageSource::DirectEnter);
                 } else {
                     self.queue_user_message(user_message);
                 }
@@ -178,7 +187,12 @@ impl ChatWidget {
                 action,
                 pending_pastes,
             } => {
-                let user_message = self.user_message_from_submission(text, text_elements);
+                // Queue just the settings command. Images belong to the next draft.
+                let user_message = if action == QueuedInputAction::PersistentCommand {
+                    UserMessage::from(text)
+                } else {
+                    self.user_message_from_submission(text, text_elements)
+                };
                 if self.queue_user_message_with_options(user_message, action, pending_pastes) {
                     self.app_event_tx.send(AppEvent::FollowTranscript);
                 }
@@ -201,7 +215,13 @@ impl ChatWidget {
             }
             InputResult::None => {}
         }
-        if had_modal_or_popup && self.bottom_pane.no_modal_or_popup_active() {
+        self.input_queue.wait_for_picker |=
+            settings_picker && self.is_user_turn_pending_or_running();
+        let closed_picker =
+            self.input_queue.wait_for_picker && (settings_picker || had_modal_or_popup);
+        if closed_picker && self.bottom_pane.no_modal_or_popup_active() {
+            self.on_modal_or_popup_closed();
+        } else if had_modal_or_popup && self.bottom_pane.no_modal_or_popup_active() {
             self.maybe_send_next_queued_input();
         }
     }
@@ -221,6 +241,11 @@ impl ChatWidget {
         }
         if self.input_queue.suppress_queue_autosend {
             self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+        } else if self.input_queue.wait_for_picker {
+            // Let the selection switch chats or open another picker before input resumes.
+            let hold = Arc::new(());
+            self.input_queue.picker_handoff = Arc::downgrade(&hold);
+            self.app_event_tx.send(AppEvent::ResumeQueuedInput(hold));
         } else {
             self.maybe_send_next_queued_input();
         }
@@ -267,10 +292,14 @@ impl ChatWidget {
         let should_run_now = !self.cloud_input_waiting()
             && self.is_session_configured()
             && !self.is_user_turn_pending_or_running()
+            && !self.input_queue.wait_for_picker
             && !self.input_queue.submissions_paused()
             && !self.input_queue.rate_limit_recovery_pending;
-        if action != QueuedInputAction::ParseSlash {
-            self.dismiss_empty_state();
+        if !matches!(
+            action,
+            QueuedInputAction::ParseSlash | QueuedInputAction::PersistentCommand
+        ) {
+            self.dismiss_turn_welcome(/*replay_kind*/ None);
         }
         if !should_run_now || action != QueuedInputAction::Plain {
             let queued_slash_prompt = action == QueuedInputAction::ParseSlash
@@ -317,6 +346,8 @@ impl ChatWidget {
                     prepared_images: None,
                     action,
                     delivery,
+                    protect_draft_on_recall: false,
+                    legacy_steer_turn: None,
                     pending_pastes,
                     source,
                 });
@@ -344,13 +375,16 @@ impl ChatWidget {
 
     /// If idle and there are queued inputs, submit exactly one to start the next turn.
     pub(crate) fn maybe_send_next_queued_input(&mut self) -> bool {
-        if !self.app_event_tx.view_focused() {
+        self.input_queue.wait_for_picker &=
+            self.has_active_modal() || self.input_queue.picker_handoff.strong_count() > 0;
+        if self.cloud_connection_pending() || !self.app_event_tx.view_focused() {
             return false;
         }
         if self.thread_stream_disconnected
             || self.pending_cloud_status.is_some()
             || !self.is_session_configured()
             || self.fork_in_progress
+            || self.input_queue.wait_for_picker
             || self.has_misalignment_policy_violation()
             || self.input_queue.submissions_paused()
             || self.daybreak_refresh_pending
@@ -464,7 +498,7 @@ impl ChatWidget {
                     }
                     break;
                 }
-                QueuedInputAction::ParseSlash => {
+                QueuedInputAction::ParseSlash | QueuedInputAction::PersistentCommand => {
                     self.dismiss_getting_started();
                     let drain = self.submit_queued_slash_prompt(queued_message);
                     if drain == QueueDrain::Stop {
@@ -509,6 +543,8 @@ impl ChatWidget {
             self.input_queue.recovered_answers = false;
         }
         let has_queued = self.has_queued_follow_up_messages();
+        self.input_queue.recovered_queue &=
+            has_queued || !self.input_queue.pending_steers.is_empty();
         if let Some(questions) = &mut self.bottom_pane.questions {
             questions.has_queued_messages = has_queued;
         }

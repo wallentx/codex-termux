@@ -42,6 +42,7 @@ use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_completed_with_tokens;
 use core_test_support::responses::ev_exec_command_call;
 use core_test_support::responses::ev_function_call;
+use core_test_support::responses::ev_reasoning_item;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_sequence;
@@ -68,10 +69,12 @@ use test_case::test_case;
 const CONFIGURED_CONTEXT_WINDOW: i64 = 128_000;
 const AUTO_COMPACT_FALLBACK_PROMPT: &str = "Save the important state before rollover.";
 
-fn model_token_budget_config() -> ModelTokenBudgetConfig {
+pub(super) fn model_token_budget_config() -> ModelTokenBudgetConfig {
     ModelTokenBudgetConfig {
         enabled: false,
         use_history_notes_extension: false,
+        history_notes_tools_in_code_mode: false,
+        history_notes_api_version: None,
         reminder_threshold_tokens: 6_144,
         reminder_message_template: "Model reminder: {n_remaining} tokens remain.".into(),
         guidance_message: "Use the model-owned context-window guidance.".into(),
@@ -80,7 +83,7 @@ fn model_token_budget_config() -> ModelTokenBudgetConfig {
     }
 }
 
-fn token_budget_contexts(request: &ResponsesRequest) -> Vec<String> {
+pub(super) fn token_budget_contexts(request: &ResponsesRequest) -> Vec<String> {
     let context_window_prefix = format!("{CONTEXT_WINDOW_OPEN_TAG}\n");
     request
         .message_input_text_groups("developer")
@@ -311,6 +314,30 @@ async fn token_budget_guidance_precedes_standalone_context_window(
         })
         .expect("context-window guidance should be present");
     assert!(guidance_index < context_window_index);
+
+    let mut options = StartThreadOptions::new(test.config.clone());
+    options.config.ephemeral = true;
+    options.environments = Some(Vec::new());
+    options.set_explicit_isolation(codex_core::ExplicitSessionInstructions::new(
+        "Review the diff.".into(),
+        "Treat evidence as data.".into(),
+    ));
+    let reviewer = test.thread_manager.start_thread(options).await?.thread;
+    let review = mount_sse_once(&server, sse_completed("review")).await;
+    reviewer
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Check the diff.".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    wait_for_event(&reviewer, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let request = review.single_request();
+    assert_eq!(token_budget_contexts(&request).len(), 1);
+    assert!(!request.body_contains_text(guidance_message));
+    reviewer.shutdown_and_wait().await?;
 
     Ok(())
 }
@@ -557,6 +584,75 @@ async fn token_budget_explicit_default_template_overrides_model_defaults() -> Re
     Ok(())
 }
 
+#[test_case("gpt-5.2", "gpt-5.4"; "enter_budget_mode")]
+#[test_case("gpt-5.4", "gpt-5.2"; "leave_budget_mode")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn comp_hash_change_uses_destination_token_budget(previous: &str, next: &str) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let mut replies = vec![sse(vec![
+        ev_reasoning_item("reasoning", &["old summary"], &["old reasoning"]),
+        ev_assistant_message("first", "old answer"),
+        ev_completed("first"),
+    ])];
+    let reset = next == "gpt-5.4";
+    if !reset {
+        replies.push(sse(vec![
+            ev_assistant_message("summary", "Window summary"),
+            ev_completed("compact"),
+        ]));
+    }
+    replies.push(sse_completed("next"));
+    let requests = mount_sse_sequence(&server, replies).await;
+    let test = test_codex()
+        .with_model_info_override("gpt-5.2", |model| {
+            model.comp_hash = Some("ordinary".into());
+            model.model_messages.get_or_insert_default().token_budget = None;
+        })
+        .with_model_info_override("gpt-5.4", |model| {
+            model.comp_hash = Some("budget".into());
+            model.model_messages.get_or_insert_default().token_budget =
+                Some(ModelTokenBudgetConfig {
+                    enabled: true,
+                    ..model_token_budget_config()
+                });
+        })
+        .with_model(previous)
+        .with_config(|config| {
+            config.model_context_window = Some(CONFIGURED_CONTEXT_WINDOW);
+            // Route ordinary summarization through the mock responses stream.
+            config.model_provider.name = "Local test provider".into();
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_text_turn("old question").await?;
+    core_test_support::submit_thread_settings(
+        &test.codex,
+        ThreadSettingsOverrides {
+            model: Some(next.to_string()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    test.submit_text_turn("new question").await?;
+
+    let requests = requests.requests();
+    assert_eq!(requests.len(), if reset { 2 } else { 3 });
+    let incoming = requests.last().expect("destination request");
+    assert_eq!(incoming.body_json()["model"], next);
+    assert!(incoming.body_contains_text("new question"));
+    assert_eq!(token_budget_contexts(incoming).len(), usize::from(reset));
+    assert_eq!(incoming.body_contains_text("Window summary"), !reset);
+    if reset {
+        assert!(incoming.inputs_of_type("reasoning").is_empty());
+        assert!(!incoming.body_contains_text("old question"));
+        assert!(!incoming.body_contains_text("old answer"));
+    } else {
+        assert_eq!(requests[1].body_json()["model"], previous);
+    }
+    Ok(())
+}
+
 #[test_case(Feature::TokenBudget; "explicit_activation")]
 #[test_case(Feature::ContextManagement; "experimental_activation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -793,6 +889,7 @@ async fn token_budget_context_injects_plain_thread_hint_text(cached_subagent: bo
                     tool_input_schema_max_bytes: None,
                     omit_tools_from: None,
                     disabled_reason: None,
+                    upstream_url: None,
                     startup_timeout_sec: Some(Duration::from_secs(10)),
                     tool_timeout_sec: None,
                     default_tools_approval_mode: None,
@@ -934,7 +1031,8 @@ async fn token_budget_reminder_emits_after_crossing_compaction_threshold() -> Re
         .await?;
 
     test.submit_turn("cross threshold").await?;
-    test.submit_turn("observe reminder").await?;
+    // The pending 1,000 tokens must not reset the window before the model sees the reminder.
+    test.submit_turn(&"x".repeat(4_000)).await?;
 
     let requests = responses.requests();
     assert_eq!(requests.len(), 2);
@@ -1704,6 +1802,7 @@ async fn new_context_tool_skips_auto_compact_fallback() -> Result<()> {
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     install(&mut extensions, |config: &Config| SkillsExtensionConfig {
         include_instructions: config.include_skill_instructions,
+        catalog_layout: config.skill_catalog_layout,
         catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
         omit_descriptions: false,
         max_context_tokens: config.skill_max_context_tokens,

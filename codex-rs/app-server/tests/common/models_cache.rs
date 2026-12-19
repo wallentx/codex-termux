@@ -6,7 +6,6 @@ use codex_protocol::openai_models::ModelMessages;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ModelVisibility;
 use codex_protocol::openai_models::TruncationPolicyConfig;
-use codex_protocol::openai_models::default_input_modalities;
 use std::path::Path;
 
 /// Convert a ModelPreset to ModelInfo for cache storage.
@@ -33,9 +32,11 @@ fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
         model_messages: Some(ModelMessages {
             apps: None,
             plugins: None,
+            async_compaction: None,
             content_filter_guidance: None,
             persistent_instructions: None,
             persistent_turn_budget: None,
+            persistent_cost_budget: None,
             tools: None,
             instructions_template: Some("base instructions".into()),
             approvals: None,
@@ -47,6 +48,9 @@ fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
             confirmation_policies: None,
             guardian_v2: None,
         }),
+        skill_catalog_layout: None,
+        defer_skill_tools: None,
+        short_skill_tool_descriptions: None,
         include_skills_usage_instructions: false,
         include_plugin_usage_instructions: false,
         include_apps_usage_instructions: false,
@@ -65,9 +69,10 @@ fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
         comp_hash: None,
         effective_context_window_percent: 95,
         experimental_supported_tools: Vec::new(),
-        input_modalities: default_input_modalities(),
+        input_modalities: preset.input_modalities.clone(),
         supports_search_tool: false,
         deferred_message_user_tools: false,
+        defer_environment_context: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -82,6 +87,7 @@ fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
         compress_skill_paths: None,
+        pathless_host_skills: None,
     }
 }
 

@@ -44,6 +44,7 @@ pub(super) fn truncate_rejection_message(message: &str) -> String {
 pub(crate) struct ToolEventCtx<'a> {
     pub proposal_started_at_ms: Option<i64>,
     pub sandbox_type: Option<codex_protocol::sandbox::SandboxType>,
+    pub executor_environment_id: Option<&'a str>,
     pub model_context: Option<&'a ModelInvocationContext>,
     pub session: &'a Session,
     pub turn: &'a TurnContext,
@@ -65,6 +66,7 @@ impl<'a> ToolEventCtx<'a> {
             proposal_started_at_ms: None,
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             session,
             turn,
             model_info,
@@ -173,6 +175,7 @@ async fn emit_exec_command_begin(ctx: ToolEventCtx<'_>, exec_input: &ExecCommand
         id: ctx.call_id.to_string(),
         model_context: ctx.model_context.cloned(),
         sandbox_type: ctx.sandbox_type,
+        executor_environment_id: None,
         plugin_id,
         script_path,
         process_id: exec_input.process_id.map(str::to_owned),
@@ -261,6 +264,7 @@ impl ToolEmitter {
                     .emit_turn_item_started(
                         ctx.turn,
                         &TurnItem::FileChange(FileChangeItem {
+                            environment_cwd: None,
                             id: ctx.call_id.to_string(),
                             changes: changes.clone(),
                             status: None,
@@ -580,6 +584,7 @@ async fn emit_exec_end(
                 id: ctx.call_id.to_string(),
                 model_context: ctx.model_context.cloned(),
                 sandbox_type: ctx.sandbox_type,
+                executor_environment_id: ctx.executor_environment_id.map(str::to_owned),
                 plugin_id,
                 script_path,
                 process_id: exec_input.process_id.map(str::to_owned),
@@ -617,6 +622,7 @@ async fn emit_patch_end(
         .emit_turn_item_completed(
             ctx.turn,
             TurnItem::FileChange(FileChangeItem {
+                environment_cwd: None,
                 id: ctx.call_id.to_string(),
                 changes,
                 status: Some(status),

@@ -83,13 +83,18 @@ impl<'a> LineageWalk<'a> {
     /// Opens all remaining ancestors, oldest first in the resulting lineage.
     pub(in crate::local) async fn finish(mut self) -> ThreadStoreResult<RolloutLineage> {
         self.resolve_all().await?;
+        Ok(self.into_resolved_lineage())
+    }
+
+    /// Consume only the visited ranges, without opening older ancestors for an image read.
+    pub(in crate::local) fn into_resolved_lineage(mut self) -> RolloutLineage {
         self.segments.reverse();
-        Ok(RolloutLineage {
+        RolloutLineage {
             segments: self.segments,
             reads: AncestorReads::new(self.ancestor_paths),
             requested_thread_id: self.requested_thread_id,
             mode: self.mode,
-        })
+        }
     }
 
     pub(in crate::local) async fn resolve_all(
@@ -97,6 +102,16 @@ impl<'a> LineageWalk<'a> {
     ) -> ThreadStoreResult<&[RolloutLineageSegment]> {
         while self.next_older().await? {}
         Ok(&self.segments)
+    }
+
+    /// Whether the leaf's item revision covers the entire thread history.
+    pub(in crate::local) fn leaf_covers_history(&self) -> bool {
+        let [leaf] = self.segments.as_slice() else {
+            return false;
+        };
+        // A page can fill before we visit the parent. An attached thread can
+        // also hide its parent and start after the first history ordinal.
+        self.next.is_none() && leaf.start_ordinal == 1
     }
 
     /// Returns the segment at the given depth from the leaf and all newer segments.

@@ -1175,12 +1175,7 @@ async fn send_inter_agent_communication_without_turn_queues_message_without_trig
 
     timeout(Duration::from_secs(5), async {
         loop {
-            if thread
-                .session
-                .input_queue
-                .has_pending_input(&thread.session.active_turn)
-                .await
-            {
+            if thread.session.input_queue.has_pending_mailbox_items().await {
                 break;
             }
             sleep(Duration::from_millis(10)).await;
@@ -1257,6 +1252,7 @@ async fn cancelled_v2_send_finishes_reload_registration() {
             message: AgentMessage::Plaintext(message.to_string()),
             mode: MessageDeliveryMode::TriggerTurn,
             source_tool_call_id: None,
+            source_response_id: None,
         },
         start_options: Default::default(),
     };
@@ -1954,7 +1950,6 @@ async fn cold_resume_with_thread_instructions_preserves_lazy_v2_child_inheritanc
         SendMessageHandler
             .handle(ToolInvocation {
                 session: Arc::clone(session),
-                turn,
                 step_context: issuing_step,
                 cancellation_token: CancellationToken::new(),
                 tracker: Default::default(),
@@ -2121,6 +2116,7 @@ async fn v2_reload_preserves_shared_instructions_after_root_unloads(
                 message: AgentMessage::Plaintext("wake the unloaded target".to_string()),
                 mode: MessageDeliveryMode::QueueOnly,
                 source_tool_call_id: None,
+                source_response_id: None,
             },
             start_options: TurnStartOptions {
                 root_turn_id: sender_turn.turn_metadata_state.root_turn_id(),
@@ -2294,6 +2290,7 @@ async fn v2_spawn_resolves_reported_effort_without_changing_child_selection(
                 message: AgentMessage::Plaintext("child task".to_string()),
                 mode: MessageDeliveryMode::TriggerTurn,
                 source_tool_call_id: None,
+                source_response_id: None,
             },
             source,
             options: SpawnAgentOptions {

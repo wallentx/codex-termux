@@ -295,8 +295,7 @@ impl App {
                     pane.choice = index;
                 }
                 if self
-                    .threads
-                    .agent_navigation
+                    .agents()
                     .visible_threads()
                     .iter()
                     .any(|(id, _)| id == agent)
@@ -363,11 +362,7 @@ impl App {
             // The chooser opens the file. Transcript and reader links carry coordinates.
             link.location = None;
             if let Some(source) = self.current_displayed_thread_id() {
-                self.app_event_tx.send(AppEvent::OpenSidebarDocument {
-                    backend_id: server.backend_id(),
-                    source,
-                    link,
-                });
+                self.queue_document_open(server, source, link);
             }
         } else if matches!(action, ChooserAction::Back)
             && let Some(tab @ (SidebarTab::Document(_) | SidebarTab::Subagents)) =

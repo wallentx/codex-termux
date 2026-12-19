@@ -1,6 +1,7 @@
 //! Cloud catalog reuse, refresh retries, and auth-scoped retention through real Core turns.
 
 use super::*;
+use codex_core::CloudCatalogRefreshPolicy;
 use codex_extension_api::ThreadLifecycleContributor;
 use codex_extension_api::ThreadStartInput;
 use codex_mcp::McpResourceClient;
@@ -156,6 +157,7 @@ async fn explicit_cloud_refresh_publishes_before_admission_and_reuses_catalogs()
         SkillProviders::new().with_cloud_provider(provider.clone()),
         |_config: &Config| SkillsExtensionConfig {
             include_instructions: true,
+            catalog_layout: Default::default(),
             catalog_deltas_enabled: false,
             omit_descriptions: false,
             max_context_tokens: None,
@@ -181,7 +183,9 @@ async fn explicit_cloud_refresh_publishes_before_admission_and_reuses_catalogs()
     for (index, plugin) in ["calendar", "gmail"].into_iter().enumerate() {
         *provider.reply.lock().expect("reply") = Ok(Some((plugin, 1)));
         provider.partial.store(plugin == "gmail", Ordering::SeqCst);
-        test.codex.refresh_cloud_plugins().await?;
+        test.codex
+            .refresh_cloud_plugins(CloudCatalogRefreshPolicy::Standard)
+            .await?;
         assert_eq!(provider.lists.load(Ordering::SeqCst), index + 1);
         test.codex.refresh_codex_apps_tools().await?;
         let current = test.codex.config().await;
@@ -215,7 +219,12 @@ async fn explicit_cloud_refresh_publishes_before_admission_and_reuses_catalogs()
         .clone()
         .expect("accepted catalog should have an Apps resource key");
     *provider.reply.lock().expect("reply") = Err(());
-    assert!(test.codex.refresh_cloud_plugins().await.is_err());
+    assert!(
+        test.codex
+            .refresh_cloud_plugins(CloudCatalogRefreshPolicy::Standard)
+            .await
+            .is_err()
+    );
     assert!(
         provider
             .resource_key
@@ -249,7 +258,10 @@ async fn explicit_cloud_refresh_publishes_before_admission_and_reuses_catalogs()
                 gate.entered.notified().await;
                 let client = resources.0.lock().expect("resources").clone().unwrap();
                 let key = client.server_cache_key(CODEX_APPS_MCP_SERVER_NAME);
-                let mut refresh = Box::pin(test.codex.refresh_cloud_plugins());
+                let mut refresh = Box::pin(
+                    test.codex
+                        .refresh_cloud_plugins(CloudCatalogRefreshPolicy::Standard),
+                );
                 assert!(futures::poll!(&mut refresh).is_pending());
                 drop(refresh);
                 assert!(client.server_cache_key(CODEX_APPS_MCP_SERVER_NAME) == key);
@@ -304,6 +316,7 @@ async fn cloud_skills_reuse_cache_and_invalidate_on_connection_or_auth_change() 
         SkillProviders::new().with_cloud_provider(provider.clone()),
         |_config: &Config| SkillsExtensionConfig {
             include_instructions: true,
+            catalog_layout: Default::default(),
             catalog_deltas_enabled: false,
             omit_descriptions: false,
             max_context_tokens: None,

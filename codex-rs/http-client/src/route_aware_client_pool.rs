@@ -61,7 +61,7 @@ pub struct RouteAwareClientPool {
     http_client_factory: HttpClientFactory,
     route_class: ClientRouteClass,
     pub(crate) client_builder: HttpClientBuilder,
-    default_headers: HeaderMap,
+    pub(super) default_headers: HeaderMap,
     custom_ca_fallback: CustomCaFallback,
     direct_proxy: bool,
     clients: Arc<Mutex<HashMap<OutboundProxyRoute, TransportClient>>>,
@@ -212,6 +212,10 @@ impl RouteAwareRequestError {
 impl RouteAwareClientPool {
     pub(crate) fn request_logging_enabled(&self) -> bool {
         self.client_builder.request_logging_enabled()
+    }
+
+    pub(crate) fn protects_sensitive_headers(&self) -> bool {
+        self.http_client_factory.protects_sensitive_headers()
     }
 
     pub fn outbound_proxy_policy(&self) -> OutboundProxyPolicy {

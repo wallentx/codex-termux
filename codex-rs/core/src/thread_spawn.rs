@@ -7,7 +7,7 @@ use crate::agent::api::SpawnRequest;
 use crate::agent::child_config::SpawnConfigOptions;
 use crate::agent::child_config::SpawnConfigVersion;
 use crate::agent::child_config::prepare_agent_spawn_config;
-use crate::agent::helper_daybreak::turn::explicit_program_for_spawn;
+use crate::agent::helper_daybreak::turn::explicit_program_for_agent;
 use crate::agent::next_thread_spawn_depth;
 use crate::agent::types::AgentMessage;
 use crate::agent::types::LiveAgent;
@@ -123,6 +123,7 @@ pub(crate) async fn spawn(
         input: AgentInput::Message {
             message,
             mode: MessageDeliveryMode::TriggerTurn,
+            source_response_id: step_context.source_response_id.get().cloned(),
             source_tool_call_id: session
                 .services
                 .rollout_thread_trace
@@ -243,7 +244,7 @@ pub(crate) async fn prepare(
                 environments: Some(step_context.inherited_environments.clone()),
                 disabled_plugin_ids: Some(turn.disabled_plugin_ids.clone()),
                 multi_agent_v2_usage_hints,
-                cyber_access_program: explicit_program_for_spawn(turn),
+                cyber_access_program: explicit_program_for_agent(turn),
                 cyber_access_program_source: SpawnProgramSource::ParentTurn,
             },
         },

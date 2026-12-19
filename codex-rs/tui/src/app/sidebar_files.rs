@@ -5,9 +5,12 @@ use super::*;
 use crate::app_server_session::ThreadParamsMode;
 use crate::markdown_render::FileLink;
 use crate::terminal_hyperlinks::ReaderLink;
+use crate::terminal_hyperlinks::preview_uri;
+use crate::terminal_hyperlinks::reader_path;
 use codex_app_server_protocol::PatchApplyStatus;
 use codex_app_server_protocol::PatchChangeKind;
 use codex_app_server_protocol::UserInput;
+use codex_utils_path_uri::EnvironmentPathUri;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use tokio_util::task::AbortOnDropHandle;
@@ -223,6 +226,21 @@ fn is_voice_handoff(item: &ThreadItemPayload) -> bool {
         if crate::chatwidget::realtime_delegation_input(content).is_some())
 }
 
+/// Only legacy paths may be relative to the chat directory.
+fn server_path(path: &Path, registered: Option<&PathUri>) -> Option<String> {
+    let uri = match registered {
+        Some(uri) => uri.clone(),
+        None => {
+            let path = LegacyAppPathString::from_string(path.to_str()?);
+            if path.infer_absolute_path_convention().is_none() {
+                return Some(path.into_string());
+            }
+            path.to_inferred_path_uri()?
+        }
+    };
+    reader_path(&preview_uri(uri)?)
+}
+
 fn item_entries(cwd: Option<&PathUri>, item: &ThreadItemPayload, entries: &mut Vec<FileLink>) {
     let mut found = |entry| entries.extend(resolve(cwd, entry));
     let mut markdown = |text: &str| {
@@ -248,27 +266,37 @@ fn item_entries(cwd: Option<&PathUri>, item: &ThreadItemPayload, entries: &mut V
             ..
         } => {
             for change in changes {
-                let path = match &change.kind {
+                let (path, uri) = match &change.kind {
                     PatchChangeKind::Delete => continue,
                     PatchChangeKind::Update {
                         move_path: Some(path),
-                    } => path.to_str(),
-                    PatchChangeKind::Add | PatchChangeKind::Update { move_path: None } => {
-                        Some(change.path.as_str())
-                    }
+                        move_path_uri,
+                    } => (path.as_path(), move_path_uri.as_ref()),
+                    PatchChangeKind::Add
+                    | PatchChangeKind::Update {
+                        move_path: None, ..
+                    } => (Path::new(&change.path), change.path_uri.as_ref()),
                 };
-                if let Some(path) = path {
+                // A bare rename destination inherits the source's executor.
+                let owner = uri.or(change.path_uri.as_ref());
+                if owner.is_some_and(|file| file.environment_id() != "local") {
+                    continue;
+                }
+                if let Some(path) = server_path(path, uri.map(EnvironmentPathUri::path)) {
                     found(FileLink {
-                        path: path.to_owned(),
+                        path,
                         location: None,
                     });
                 }
             }
         }
         ThreadItemPayload::ImageGeneration(image) if image.status == "completed" => {
-            for path in image.saved_path.iter().filter_map(|path| path.to_str()) {
+            if let Some(uri) = crate::history_cell::saved_image_preview(image)
+                && cwd.is_none_or(|dir| dir.infer_path_convention() == uri.infer_path_convention())
+                && let Some(path) = reader_path(&uri)
+            {
                 found(FileLink {
-                    path: path.to_owned(),
+                    path,
                     location: None,
                 });
             }
@@ -345,6 +373,8 @@ impl App {
             let file_preview_unavailable =
                 if session.windows_sandbox_host != WindowsSandboxHost::Local {
                     Some("Requires workspace on server host")
+                } else if server.supports_local_windows_file_tabs() {
+                    None
                 } else if server.app_server_platform_family() == Some("windows")
                     || (cfg!(windows) && !server.uses_remote_workspace())
                     || cwd.as_ref().and_then(PathUri::infer_path_convention)
@@ -373,7 +403,7 @@ impl App {
                     || cell.is::<crate::history_cell::UserHistoryCell>()
                     || cell.is::<crate::history_cell::ProposedPlanCell>()
                     || cell.is::<crate::history_cell::ProposedPlanStreamCell>()
-                    || cell.is::<crate::history_cell::DelegatedMessageCell>()
+                    || cell.is::<crate::history_cell::DeliveredPromptCell>()
             })
             .flat_map(|cell| cell.transcript_hyperlink_lines(LINK_SCAN_WIDTH))
             .flat_map(|line| line.hyperlinks)

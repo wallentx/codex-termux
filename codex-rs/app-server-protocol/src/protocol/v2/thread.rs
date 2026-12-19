@@ -46,6 +46,7 @@ use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -145,8 +146,7 @@ pub struct ThreadStartParams {
     #[experimental("thread/start.daybreakEnabled")]
     #[ts(optional = nullable)]
     pub daybreak_enabled: Option<bool>,
-    /// False opts this new root out of Daybreak propagation unless managed policy
-    /// requires it. Omitted, null, or true uses the configured enrollment rule.
+    /// Ignored for compatibility with older clients. The configured propagation setting applies.
     #[experimental("thread/start.daybreakProgramPropagationEnrolled")]
     #[ts(optional = nullable)]
     pub daybreak_program_propagation_enrolled: Option<bool>,
@@ -158,6 +158,10 @@ pub struct ThreadStartParams {
     #[experimental("thread/start.environments")]
     #[ts(optional = nullable)]
     pub environments: Option<Vec<TurnEnvironmentParams>>,
+    /// Start a fresh ephemeral thread without inherited instructions, MCP or built-in tools.
+    #[experimental("thread/start.isolatedDynamicTools")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_dynamic_tools: bool,
     #[experimental("thread/start.dynamicTools")]
     #[serde(
         default,
@@ -202,6 +206,10 @@ pub struct MockExperimentalMethodResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadStartResponse {
+    /// True only when the host applied the requested dynamic-only startup policy.
+    #[experimental("thread/start.isolatedDynamicTools")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_dynamic_tools: bool,
     pub thread: Thread,
     pub model: String,
     pub model_provider: String,
@@ -547,6 +555,12 @@ pub struct ThreadResumeResponse {
     /// `sortDirection: "desc"`. The first page includes the item identified by the cursor.
     #[serde(default)]
     pub items_backwards_cursor: Option<String>,
+    /// Opaque revision of the thread's persisted items.
+    ///
+    /// See `thread/turns/list` for when you can reuse item pages across resume.
+    #[serde(default)]
+    #[ts(type = "string | null", optional)]
+    pub items_revision: Option<String>,
 }
 
 impl ThreadResumeResponse {
@@ -2058,6 +2072,21 @@ pub type ThreadTurnsListResponse = ThreadTurnsListPage<Vec<ThreadTurnsListTurn>>
 #[ts(rename = "ThreadTurnsListResponse", export_to = "v2/", concrete(Rows = Rows))]
 pub struct ThreadTurnsListPage<Rows> {
     pub data: Rows,
+    /// Opaque revision of the thread's persisted items. Available on
+    /// `notLoaded` pages and eligible local experimental `summary` pages.
+    ///
+    /// To reuse item pages across `thread/resume`, read this revision before
+    /// fetching the items and again after both the item reads and resume finish.
+    /// All three revisions, including the one returned by `thread/resume`,
+    /// must be non-null and equal.
+    ///
+    /// The same check permits reusing completed turns' summary items and
+    /// saved records. Finish metadata continuations before the last read.
+    /// Use fresh turn headers and cursors, and reuse records only for turns
+    /// that remain completed. Require the same ordered turn IDs and output options.
+    #[serde(default)]
+    #[ts(type = "string | null", optional)]
+    pub items_revision: Option<String>,
     /// Opaque cursor to pass to the next call to continue after the last turn.
     /// if None, there are no more turns to return.
     pub next_cursor: Option<String>,
@@ -2205,14 +2234,21 @@ pub struct ThreadItemsReadParams {
     pub turn_id: String,
     /// Item IDs to retrieve. Supply 1 to 100 IDs.
     pub item_ids: Vec<String>,
+    /// Replace eligible inline images with references. Defaults to false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_images: bool,
+    /// Choose which saved outputs to omit. Leave unset to retrieve the full saved output.
+    #[ts(optional = nullable)]
+    pub defer_output: Option<ThreadItemOutputDeferral>,
 }
 
 /// EXPERIMENTAL - persisted items returned in canonical stored order.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ThreadItemsReadResponse {
-    pub data: Vec<ThreadItemEntry>,
+#[schemars(rename = "ThreadItemsReadResponse")]
+#[ts(export_to = "v2/", concrete(Rows = Rows))]
+pub struct ThreadItemsReadResponse<Rows = Vec<ThreadItemEntry>> {
+    pub data: Rows,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -2236,9 +2272,9 @@ pub struct ThreadImageReadParams {
 #[ts(export_to = "v2/")]
 pub enum ThreadImageReadResponse {
     /// The inline data URL from a user image.
-    Input { url: String },
+    Input { url: Arc<str> },
     /// The inline result from an image generation.
-    Generated { result: String },
+    Generated { result: Arc<str> },
 }
 
 /// EXPERIMENTAL - list ordinary and realtime thread history in rollout order.

@@ -39,6 +39,30 @@ foo = "bar"
 }
 
 #[test]
+fn startup_helpers_report_unknown_overrides_as_json() -> Result<()> {
+    let home = TempDir::new()?;
+    let args = ["-c", "features.future_toggle=true", "app-server"];
+    let print = codex_command(home.path())?
+        .args(args)
+        .arg("--print-startup-config")
+        .assert()
+        .failure();
+    let response: serde_json::Value = serde_json::from_slice(&print.get_output().stdout)?;
+    assert_eq!(response["error"]["data"]["reason"], "configLoad");
+
+    let oauth = codex_command(home.path())?
+        .args(args)
+        .arg("--startup-oauth")
+        .write_stdin(r#"{"id":"probe","method":"configRequirements/read"}"#)
+        .assert()
+        .success();
+    let reply: serde_json::Value = serde_json::from_slice(&oauth.get_output().stdout)?;
+    assert_eq!(reply["id"], "probe");
+    assert_eq!(reply["error"], response["error"]);
+    Ok(())
+}
+
+#[test]
 fn app_server_preserves_config_overrides_across_subcommand() -> Result<()> {
     let home = TempDir::new()?;
     codex_command(home.path())?
@@ -129,6 +153,22 @@ fn agents_reject_inputs_that_cannot_be_applied() -> Result<()> {
 }
 
 #[test]
+fn app_server_respects_nonempty_log_filters_for_migration_warnings() -> Result<()> {
+    let home = TempDir::new()?;
+    for (filter, count) in [("", 1), ("error", 0)] {
+        codex_command(home.path())?
+            .env("RUST_LOG", filter)
+            .current_dir(home.path())
+            .args(["app-server", "-c", "log_dir=logs"])
+            .write_stdin("")
+            .assert()
+            .success()
+            .stderr(contains("Use --log-dir <DIR>.").count(count));
+    }
+    Ok(())
+}
+
+#[test]
 fn app_server_emits_json_info_events() -> Result<()> {
     let codex_home = TempDir::new()?;
     let event = app_server_json_shutdown_event("codex", &["app-server"], codex_home.path())?;
@@ -147,6 +187,151 @@ fn app_server_emits_json_info_events() -> Result<()> {
         })
     );
 
+    Ok(())
+}
+
+#[test]
+fn managed_daemon_rejects_the_server_login_method() -> Result<()> {
+    let home = TempDir::new()?;
+    codex_command(home.path())?
+        .args([
+            "app-server",
+            "--forced-login-method",
+            "api",
+            "daemon",
+            "version",
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("server startup flags require a direct"));
+    Ok(())
+}
+
+#[test]
+fn app_server_log_dir_is_relative_to_the_launch_directory() -> Result<()> {
+    let home = TempDir::new()?;
+    let launch_dir = TempDir::new()?;
+    codex_command(home.path())?
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("RUST_LOG")
+        .env("LOG_FORMAT", "json")
+        .current_dir(launch_dir.path())
+        .args([
+            "app-server",
+            "--log-dir",
+            "server's logs",
+            "-c",
+            "log_dir=legacy",
+        ])
+        .write_stdin("")
+        .assert()
+        .success()
+        .stderr(contains(
+            r#""message":"-c/--config for log_dir is deprecated. Use --log-dir <DIR>.""#,
+        ));
+    assert!(
+        launch_dir
+            .path()
+            .join("server's logs/logs_2.sqlite")
+            .is_file()
+    );
+    Ok(())
+}
+
+#[test]
+fn app_server_warns_when_explicit_log_dir_is_a_file() -> Result<()> {
+    let home = TempDir::new()?;
+    let file = home.path().join("blocked");
+    std::fs::write(&file, "not a directory")?;
+    codex_command(home.path())?
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("RUST_LOG")
+        .env("LOG_FORMAT", "json")
+        .args(["app-server", "--log-dir"])
+        .arg(&file)
+        .write_stdin("")
+        .assert()
+        .success()
+        .stderr(contains(r#""event.name":"diagnostic_database_unavailable""#).count(1));
+    Ok(())
+}
+
+#[test]
+fn tui_without_daemon_explains_log_dir_paths_without_a_restart() -> Result<()> {
+    for (provider, flags) in [
+        ("ollama", &["--no-daemon"][..]),
+        ("ollama", &["--oss", "--local-provider", "custom"]),
+        ("custom", &["--oss"]),
+    ] {
+        let home = TempDir::new()?;
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!(
+                r#"
+oss_provider = "{provider}"
+[model_providers.custom]
+name = "Custom"
+base_url = "http://127.0.0.1:1/v1"
+"#
+            ),
+        )?;
+        codex_command(home.path())?
+            .env("TERM", "xterm-256color")
+            .env_remove("CODEX_EXEC_SERVER_URL")
+            .env_remove("CODEX_OSS_BASE_URL")
+            .env_remove("CODEX_OSS_PORT")
+            .args(flags)
+            .args(["-c", "log_dir=logs", "--model", "example"])
+            .current_dir(home.path())
+            .assert()
+            .stderr(contains("-c/--config is deprecated for log_dir."))
+            .stderr(contains("Save defaults in config.toml"))
+            .stderr(contains("Use an absolute path for log_dir.").count(1))
+            .stderr(contains(
+                "Relative paths start in the folder containing config.toml.",
+            ))
+            .stderr(contains("restart the Codex background server").count(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn tui_groups_model_and_file_guidance_into_one_warning() -> Result<()> {
+    let home = TempDir::new()?;
+    let output = codex_command(home.path())?
+        .env("TERM", "xterm-256color")
+        .env_remove("CODEX_EXEC_SERVER_URL")
+        .args(["--config", "model=private-model", "-c", "log_dir=logs"])
+        .current_dir(home.path())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let hints = stderr
+        .lines()
+        .filter(|line| line.contains("-c/--config") && line.contains("deprecated"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Elevated Windows launches always use an embedded server.
+    #[cfg(windows)]
+    let elevated = codex_app_server_daemon::is_elevated()?;
+    #[cfg(not(windows))]
+    let elevated = false;
+    let without_restart =
+        hints.strip_suffix(" If logs stay in the old folder, restart the Codex background server.");
+    assert_eq!(without_restart.is_some(), !elevated);
+    insta::assert_snapshot!(without_restart.unwrap_or(&hints), @"Warning: -c/--config is deprecated for model, log_dir. Use --model <MODEL> for new conversations. Save defaults in config.toml. Use an absolute path for log_dir. Relative paths start in the folder containing config.toml.");
+    Ok(())
+}
+
+#[test]
+fn exec_explains_how_to_keep_the_same_log_dir() -> Result<()> {
+    let home = TempDir::new()?;
+    codex_command(home.path())?
+        .args(["exec", "--config", "log_dir=logs"])
+        .write_stdin("")
+        .current_dir(home.path())
+        .assert()
+        .stderr(contains("Use an absolute path to keep the same location."))
+        .stderr(contains("directory containing config.toml"));
     Ok(())
 }
 

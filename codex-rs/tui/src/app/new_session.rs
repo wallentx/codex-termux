@@ -87,19 +87,23 @@ impl App {
         &self,
         config: &mut Config,
         server: &AppServerSession,
-        defaults: Option<&codex_app_server_protocol::Config>,
+        local_settings: &LocalSettings,
+        response: Option<&crate::config_update::EffectiveConfig>,
     ) -> StartupLaunchChoices {
+        let defaults = response.map(|d| &d.config);
         let mut choices = StartupLaunchChoices::from_launch(
             &self.cli_kv_overrides,
             &self.harness_overrides,
             &self.loader_overrides,
             &config.config_layer_stack,
         );
-        choices.apply_configured_reviewer(
-            &config.config_layer_stack,
-            self.runtime_approvals_reviewer_override
-                .or(self.harness_overrides.approvals_reviewer),
-        );
+        if server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+            && self.loader_overrides.user_config_profile.is_some()
+            && !self.has_model_flag()
+        {
+            // On a switch from Local, validate profile defaults against the Cloud catalog too.
+            choices.model = None;
+        }
         let managed = server.managed_new_thread_defaults();
         choices.apply_model_defaults(managed);
         choices.apply_tier_defaults(managed, defaults);
@@ -150,7 +154,82 @@ impl App {
         if let Some(defaults) = defaults {
             overlay_model_providers(config, defaults);
         }
+        self.stage_new_model(server, config, &mut choices, local_settings, response);
+        choices.persistent_available = server.persistent_available_for_new_chat(
+            config,
+            &config.model_provider_id,
+            config.model.as_deref(),
+            Some(&self.model_catalog),
+        ) && !self
+            .provider_writes
+            .get(&server.backend_id())
+            .is_some_and(|write| write.try_lock().map_or(true, |changed| *changed))
+            && !(self.model_catalog.backend == Some(server.backend_id())
+                && (self.chat_widget.restrict_model_picker_to_luna_reserve()
+                    || self.chat_widget.waiting_for_luna_reserve()));
         choices
+    }
+
+    pub(super) fn stage_new_model(
+        &self,
+        server: &AppServerSession,
+        config: &mut Config,
+        choices: &mut StartupLaunchChoices,
+        settings: &LocalSettings,
+        response: Option<&crate::config_update::EffectiveConfig>,
+    ) {
+        let widget = &self.chat_widget;
+        if self.harness_overrides.model.is_none()
+            && !server.model_upgrades_blocked
+            && response.is_some_and(super::ModelWelcome::can_promote)
+            && server.thread_params_mode() == crate::ThreadParamsMode::Embedded
+            && self.loader_overrides.user_config_profile.is_none()
+            && server.backend_id() == self.selected_backend_id()
+            && widget.has_chatgpt_account()
+            && widget.config_ref().model_provider_id == config.model_provider_id
+            && let Some(models) = widget.welcome_models()
+        {
+            use super::model_welcome::launch;
+            launch::new_thread(config, choices, settings, models, widget.account_plan);
+        }
+    }
+
+    pub(super) fn new_session_permission_selection(&self) -> Option<PermissionProfileSelection> {
+        let overview = &self.threads.overview;
+        let viewing = self.chat_widget.is_external_writer_view();
+        let selected = if let Some(thread_id) = self.chat_widget.thread_id()
+            && !viewing
+        {
+            if let Some(selection) = overview.requested_permission_profiles.get(&thread_id) {
+                return Some(selection.clone());
+            }
+            overview.selected_permission_profiles.get(&thread_id)?
+        } else {
+            let profile = self.runtime_permission_profile_override.as_ref()?;
+            if profile.turn_override != RuntimePermissionProfileTurnOverride::LegacySandbox {
+                return None;
+            }
+            &profile.active_permission_profile.as_ref()?.id
+        };
+        // The viewed task's settings belong to its writer. Only carry our own explicit choices.
+        if viewing {
+            return Some(PermissionProfileSelection {
+                profile_id: selected.clone(),
+                approval_policy: self
+                    .runtime_approval_policy_override
+                    .map(RuntimeApprovalPolicyOverride::policy),
+                approvals_reviewer: self.runtime_approvals_reviewer_override,
+                display_label: selected.clone(),
+            });
+        }
+        let source = self.chat_widget.config_ref();
+        let active = source.permissions.active_permission_profile()?;
+        (selected == &active.id).then(|| PermissionProfileSelection {
+            profile_id: active.id.clone(),
+            approval_policy: Some(source.permissions.approval_policy.value().into()),
+            approvals_reviewer: Some(source.approvals_reviewer),
+            display_label: active.id,
+        })
     }
 
     pub(super) async fn load_new_session_config(
@@ -169,7 +248,7 @@ impl App {
         app_server: &AppServerSession,
         settings: &BackendSettings,
         cwd: PathBuf,
-        mut cloud_switch: Option<&mut tui::Tui>,
+        cloud_switch: Option<&mut tui::Tui>,
     ) -> Result<Option<(Config, LocalSettings, StartupLaunchChoices)>> {
         let defaults_cwd = match app_server.thread_params_mode() {
             crate::app_server_session::ThreadParamsMode::Embedded => cwd.as_path(),
@@ -192,7 +271,7 @@ impl App {
             .await?;
             Ok::<_, color_eyre::eyre::Report>((defaults, refresh.await))
         };
-        let Some((defaults, refreshed_config)) = if let Some(tui) = cloud_switch.as_deref_mut() {
+        let Some((defaults, refreshed_config)) = if let Some(tui) = cloud_switch {
             let events = tui.event_stream();
             super::cloud_switch_wait::wait_for_cloud_switch(
                 self,
@@ -221,37 +300,37 @@ impl App {
                 (settings.config.clone(), settings.local_settings.clone())
             }
         };
-        if let Some(defaults) = defaults.as_ref() {
+        let projectless = if let Some(defaults) = defaults.as_ref() {
             crate::projectless::apply_defaults(
                 &mut config,
                 &self.harness_overrides,
                 app_server,
                 &self.environment_manager,
                 defaults,
-            );
-        }
-        if let Err(error) = self.apply_runtime_policy_overrides_from(
-            &mut config,
-            RuntimePolicyOverrideScope::ExplicitOnly,
-            settings.config.approvals_reviewer,
-            &settings.runtime,
-        ) {
-            if let Some(tui) = cloud_switch {
-                let events = tui.event_stream();
-                if super::cloud_switch_wait::finish_failed_cloud_switch(self, tui, events)
-                    .await
-                    .is_break()
-                {
-                    return Ok(None);
-                }
-            }
-            return Err(error);
-        }
-        let choices = self.new_session_execution(
-            &mut config,
-            app_server,
-            defaults.as_ref().map(|d| &d.config),
-        );
+            )
+        } else {
+            crate::projectless::AppliedDefaults::default()
+        };
+        let mut choices =
+            self.new_session_execution(&mut config, app_server, &local_settings, defaults.as_ref());
+        apply_new_session_permissions(&mut choices, projectless, &settings.runtime);
         Ok(Some((config, local_settings, choices)))
     }
+}
+
+pub(super) fn apply_new_session_permissions(
+    choices: &mut StartupLaunchChoices,
+    projectless: crate::projectless::AppliedDefaults,
+    runtime: &super::resume_preparation::RuntimeOverrides,
+) {
+    use crate::app_server_session::StartupApprovalPolicy;
+    use crate::app_server_session::StartupApprovalsReviewer;
+
+    if let Some(RuntimeApprovalPolicyOverride::Explicit(policy)) = runtime.approval_policy {
+        choices.approval_policy = StartupApprovalPolicy::Invocation(Some(policy));
+    }
+    if let Some(reviewer) = runtime.approvals_reviewer {
+        choices.approvals_reviewer = StartupApprovalsReviewer::Invocation(Some(reviewer.into()));
+    }
+    choices.select_startup_permissions(/*preset*/ None, &projectless, /*bootstrap*/ None);
 }

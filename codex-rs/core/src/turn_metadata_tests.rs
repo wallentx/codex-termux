@@ -184,7 +184,7 @@ async fn detached_memory_responses_metadata_starts_an_independent_root_turn() {
     let turn_id = parsed["turn_id"].as_str().expect("memory turn ID");
     uuid::Uuid::parse_str(turn_id).expect("memory turn ID is a UUID");
     assert_eq!(parsed[ROOT_TURN_ID_KEY], parsed["turn_id"]);
-    let client_metadata = metadata.client_metadata(/*include_internal*/ true);
+    let client_metadata = metadata.client_metadata("test", /*include_internal*/ true);
     assert_eq!(
         client_metadata.get("turn_id").map(String::as_str),
         Some(turn_id)
@@ -767,7 +767,7 @@ async fn guardian_affinity_requires_the_captured_parent_and_stays_out_of_metadat
                 .contains("private-parent-pin")
         );
         assert!(
-            !serde_json::to_string(&metadata.client_metadata(/*include_internal*/ true))
+            !serde_json::to_string(&metadata.client_metadata("test", /*include_internal*/ true))
                 .unwrap()
                 .contains("private-parent-pin")
         );
@@ -976,6 +976,112 @@ fn turn_metadata_state_ignores_client_reserved_metadata_before_start() {
         Some(false)
     );
     assert_eq!(json[NODE_REPL_DISABLED_KEY].as_bool(), Some(false));
+}
+
+#[test]
+fn client_session_attribution_belongs_to_the_turn_submitter() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let new_turn = |turn_id: &str| {
+        TurnMetadataState::new(
+            "codex-session".to_string(),
+            "codex-thread".to_string(),
+            /*forked_from_thread_id*/ None,
+            /*parent_thread_id*/ None,
+            &SessionSource::Exec,
+            /*thread_source*/ None,
+            turn_id.to_string(),
+            temp_dir.path().abs(),
+            &PermissionProfile::read_only(),
+            WindowsSandboxLevel::Disabled,
+            /*enforce_managed_network*/ false,
+            /*auto_review_enabled*/ false,
+            &model_info_from_slug("gpt-5.4"),
+        )
+    };
+    let first_pair = r#"{"client_session_start_ts": 1760000000000, "client_session_id": "C0FAC621-ea30-4527-9E43-97AAD54EBBB0"}"#;
+    let first_pair_at_limit = format!("{first_pair:<MAX_EXTRA_METADATA_VALUE_BYTES$}");
+    // Responses is responsible for rejecting invalid values.
+    let second_value = "not JSON";
+    let first_turn = new_turn("turn-a");
+    first_turn.apply_start_responsesapi_client_metadata(ResponsesApiClientMetadataUpdate {
+        replacement: Some(HashMap::from([(
+            CLIENT_SESSION_VIRTUAL_HEADER.to_string(),
+            first_pair_at_limit.clone(),
+        )])),
+        patch: None,
+    });
+    first_turn.update_responsesapi_client_metadata(ResponsesApiClientMetadataUpdate {
+        replacement: Some(HashMap::from([(
+            CLIENT_SESSION_VIRTUAL_HEADER.to_string(),
+            second_value.to_string(),
+        )])),
+        patch: None,
+    });
+
+    let first_metadata = test_turn_responses_metadata(&first_turn, "window-a");
+    assert_eq!(
+        first_metadata.client_session.as_deref(),
+        Some(first_pair_at_limit.as_str()),
+    );
+    assert_eq!(first_metadata.session_id, "codex-session");
+    assert_eq!(first_metadata.thread_id, "codex-thread");
+    assert!(
+        !first_turn
+            .client_metadata_for_child()
+            .contains_key(CLIENT_SESSION_VIRTUAL_HEADER)
+    );
+    assert!(
+        !first_metadata
+            .turn_metadata_json()
+            .unwrap()
+            .contains("client_session")
+    );
+
+    let configured_turn = new_turn("turn-configured");
+    configured_turn.set_responses_api_metadata(BTreeMap::from([(
+        CLIENT_SESSION_VIRTUAL_HEADER.to_string(),
+        first_pair.to_string(),
+    )]));
+    let configured_metadata = test_turn_responses_metadata(&configured_turn, "window-a");
+    assert_eq!(configured_metadata.client_session, None);
+    let turn_metadata: Value = serde_json::from_str(
+        &configured_metadata
+            .turn_metadata_json()
+            .expect("turn metadata"),
+    )
+    .expect("valid turn metadata");
+    let configured_value = turn_metadata[CLIENT_SESSION_VIRTUAL_HEADER].as_str();
+    assert_eq!(configured_value, Some(first_pair));
+
+    let second_turn = new_turn("turn-b");
+    second_turn.apply_start_responsesapi_client_metadata(ResponsesApiClientMetadataUpdate {
+        replacement: Some(HashMap::from([(
+            CLIENT_SESSION_VIRTUAL_HEADER.to_string(),
+            second_value.to_string(),
+        )])),
+        patch: None,
+    });
+    assert_eq!(
+        test_turn_responses_metadata(&second_turn, "window-a").client_session,
+        Some(second_value.to_string()),
+    );
+
+    for (case, value) in [
+        ("missing value", None),
+        ("over size cap", Some(format!("{first_pair_at_limit} "))),
+    ] {
+        let turn = new_turn("turn-c");
+        turn.apply_start_responsesapi_client_metadata(ResponsesApiClientMetadataUpdate {
+            replacement: value
+                .map(|value| HashMap::from([(CLIENT_SESSION_VIRTUAL_HEADER.to_string(), value)])),
+            patch: None,
+        });
+        assert_eq!(
+            test_turn_responses_metadata(&turn, "window-a").client_session,
+            None,
+            "{case}",
+        );
+    }
 }
 
 #[test]

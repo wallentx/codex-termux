@@ -4,6 +4,7 @@ use super::*;
 use crate::app_event::AppEvent;
 use crate::branch_summary::PullRequestLookup;
 use crate::chatwidget::rate_limits::RATE_LIMIT_SWITCH_PROMPT_VIEW_ID;
+use codex_protocol::openai_models::ModelAccessPrograms;
 
 impl ChatWidget {
     pub(crate) fn set_daybreak_enabled(&mut self, enabled: bool) {
@@ -62,7 +63,7 @@ impl ChatWidget {
             .iter()
             .find(|entry| entry.model == model)
             .and_then(|entry| entry.available_access_programs.as_ref())
-            .is_some_and(|programs| programs.standard().is_none() && programs.daybreak().is_some())
+            .is_some_and(ModelAccessPrograms::requires_daybreak)
     }
 
     pub(crate) fn daybreak_enabled_for_model(&self, model: &str) -> bool {
@@ -300,6 +301,13 @@ impl ChatWidget {
         self.plugin_install_apps_needing_auth.clear();
         self.bottom_pane
             .dismiss_view_by_id(super::plugins::PLUGINS_SELECTION_VIEW_ID);
+        if self
+            .bottom_pane
+            .dismiss_view_by_id(super::plugins::PLUGINS_CHECK_VIEW_ID)
+            && self.no_modal_or_popup_active()
+        {
+            self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+        }
     }
 
     pub(crate) fn invalidate_account_state(&mut self) {
@@ -310,6 +318,7 @@ impl ChatWidget {
         self.permission_discovery = None;
         self.invalidate_plugin_inventory();
         self.clear_pending_rate_limit_reset_requests();
+        self.rate_limit_snapshots_by_limit_id.clear();
         self.clear_backend_banner();
         self.luna_reserve_notice_account_id = None;
         self.automatic_model_switch_state = backend_banners::AutomaticModelSwitchState::default();
@@ -358,8 +367,7 @@ impl ChatWidget {
         self.bottom_pane
             .set_connectors_enabled(self.connectors_enabled());
         self.refresh_connector_mentions(/*force_refresh*/ false);
-        self.bottom_pane
-            .set_token_activity_command_enabled(has_codex_backend_auth);
+        self.sync_usage_command_enabled();
         self.refresh_status_surfaces();
     }
 
@@ -523,7 +531,7 @@ impl ChatWidget {
         Some(mask)
     }
 
-    pub(super) fn active_mode_kind(&self) -> ModeKind {
+    pub(crate) fn active_mode_kind(&self) -> ModeKind {
         self.active_collaboration_mask
             .as_ref()
             .and_then(|mask| mask.mode)
@@ -560,7 +568,7 @@ impl ChatWidget {
             .set_daybreak_command_description(self.daybreak_command_description());
         // Keep composer paste affordances aligned with the currently effective model.
         self.sync_image_paste_enabled();
-        self.sync_service_tier_commands();
+        self.sync_model_commands();
         self.refresh_terminal_title();
         let effort = self.effective_reasoning_effort();
         self.bottom_pane
@@ -636,11 +644,19 @@ impl ChatWidget {
             self.config.cwd = local;
             self.permission_discovery = None;
         }
-        crate::session_state::retarget_workspace_root(
-            &mut self.current_workspace_roots,
-            &self.current_cwd,
-            &cwd,
-        );
+        if replay_kind.is_none()
+            && let Some(envs) = settings.environments.as_deref()
+            && !matches!(envs, [env] if env.environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID)
+            && let Some(confirmed) = &self.confirmed_permissions
+        {
+            self.current_workspace_roots.clone_from(&confirmed.roots);
+        } else {
+            crate::session_state::retarget_workspace_root(
+                &mut self.current_workspace_roots,
+                &self.current_cwd,
+                &cwd,
+            );
+        }
         crate::session_state::sync_local_workspace_roots(
             &mut self.config,
             &self.current_workspace_roots,
@@ -710,7 +726,7 @@ impl ChatWidget {
         self.set_effective_collaboration_mode(settings.collaboration_mode);
         self.refresh_effective_service_tier();
         self.refresh_status_surfaces();
-        self.sync_service_tier_commands();
+        self.sync_model_commands();
         if cwd_changed {
             #[cfg(target_os = "windows")]
             if self.windows_sandbox_local_server
@@ -806,12 +822,30 @@ impl ChatWidget {
     }
 
     fn goal_status_indicator(&self, now: Instant) -> Option<GoalStatusIndicator> {
-        if !self.config.features.enabled(Feature::Goals) {
+        if self.config.features.enabled(Feature::Goals)
+            && let Some(state) = &self.current_goal_status
+            && let Some(indicator) =
+                state.indicator(now, self.turn_lifecycle.goal_status_active_turn_started_at)
+        {
+            return Some(indicator);
+        }
+        if !self.turn_lifecycle.agent_turn_running {
+            return (self.selected_model_and_effort().1 == Some(ReasoningEffortConfig::Persistent))
+                .then_some(GoalStatusIndicator::Persistent { elapsed_secs: None });
+        }
+        if !self.turn_lifecycle.persistent_turn {
             return None;
         }
-        self.current_goal_status.as_ref().and_then(|state| {
-            state.indicator(now, self.turn_lifecycle.goal_status_active_turn_started_at)
-        })
+        if self.turn_lifecycle.sleep_item_id.is_some() {
+            return Some(GoalStatusIndicator::Sleeping);
+        }
+        self.frame_requester
+            .schedule_frame_in(Duration::from_secs(/*secs*/ 1));
+        let elapsed_secs = self
+            .bottom_pane
+            .status_elapsed()
+            .map(|elapsed| elapsed.as_secs());
+        Some(GoalStatusIndicator::Persistent { elapsed_secs })
     }
 
     pub(super) fn on_thread_goal_updated(&mut self, goal: AppThreadGoal, turn_id: Option<String>) {

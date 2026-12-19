@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
@@ -7,12 +8,14 @@ use codex_app_server_protocol::PatchApplyStatus;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadTokenUsage;
+use codex_app_server_protocol::TurnError;
 use codex_app_server_protocol::TurnStatus;
 use codex_core::config::Config;
 use codex_exec_server::BoundOutput;
 use codex_model_provider_info::WireApi;
 use codex_protocol::num_format::format_with_separators;
 use codex_protocol::protocol::SessionConfiguredEvent;
+use codex_utils_cli::sanitize_terminal_text;
 use codex_utils_path_uri::PathUri;
 use codex_utils_sandbox_summary::summarize_permission_profile;
 use owo_colors::OwoColorize;
@@ -39,6 +42,7 @@ pub(crate) struct EventProcessorWithHumanOutput {
     emit_final_message_on_shutdown: bool,
     last_total_token_usage: Option<ThreadTokenUsage>,
     last_turn_diff: String,
+    running_mcp_calls: HashMap<String, (String, String)>,
 }
 
 impl EventProcessorWithHumanOutput {
@@ -66,7 +70,16 @@ impl EventProcessorWithHumanOutput {
             emit_final_message_on_shutdown: false,
             last_total_token_usage: None,
             last_turn_diff: String::new(),
+            running_mcp_calls: HashMap::new(),
         }
+    }
+
+    fn render_turn_error(&mut self, error: &TurnError) {
+        self.output.stderr(format_args!(
+            "{} {}",
+            "ERROR:".style(self.red).style(self.bold),
+            sanitize_terminal_text(error.message.as_str().into())
+        ));
     }
 
     fn render_item_started(&mut self, item: &ThreadItemPayload) {
@@ -78,13 +91,18 @@ impl EventProcessorWithHumanOutput {
                     command.style(self.bold),
                 ));
             }
-            ThreadItemPayload::McpToolCall { server, tool, .. } => {
+            ThreadItemPayload::McpToolCall {
+                id, server, tool, ..
+            } => {
+                let label = format!("{server}/{tool}");
                 self.output.stderr(format_args!(
                     "{} {} {}",
                     "mcp:".style(self.bold),
-                    format!("{server}/{tool}").style(self.cyan),
+                    label.style(self.cyan),
                     "started".style(self.dimmed)
                 ));
+                self.running_mcp_calls
+                    .insert(id.clone(), (label, String::new()));
             }
             ThreadItemPayload::WebSearch(item) => {
                 self.output.stderr(format_args!(
@@ -105,14 +123,18 @@ impl EventProcessorWithHumanOutput {
         }
     }
 
+    fn render_agent_message(&mut self, text: &str) {
+        self.output.stderr(format_args!(
+            "{}\n{}",
+            "codex".style(self.italic).style(self.magenta),
+            text
+        ));
+    }
+
     fn render_item_completed(&mut self, item: ThreadItemPayload) {
         match item {
             ThreadItemPayload::AgentMessage { text, .. } => {
-                self.output.stderr(format_args!(
-                    "{}\n{}",
-                    "codex".style(self.italic).style(self.magenta),
-                    text
-                ));
+                self.render_agent_message(&text);
                 self.final_message = Some(text);
                 self.final_message_rendered = true;
             }
@@ -187,17 +209,20 @@ impl EventProcessorWithHumanOutput {
                     status_text
                 ));
                 for change in changes {
+                    let path = change.display_label(/*cwd*/ None);
                     self.output
-                        .stderr(format_args!("{}", change.path.style(self.dimmed)));
+                        .stderr(format_args!("{}", path.style(self.dimmed)));
                 }
             }
             ThreadItemPayload::McpToolCall {
+                id,
                 server,
                 tool,
                 status,
                 error,
                 ..
             } => {
+                self.running_mcp_calls.remove(&id);
                 let status_text = match status {
                     McpToolCallStatus::Completed => "completed".style(self.green),
                     McpToolCallStatus::Failed => "failed".style(self.red),
@@ -289,11 +314,7 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                 CodexStatus::Running
             }
             ServerNotification::Error(notification) => {
-                self.output.stderr(format_args!(
-                    "{} {}",
-                    "ERROR:".style(self.red).style(self.bold),
-                    notification.error
-                ));
+                self.render_turn_error(&notification.error);
                 CodexStatus::Running
             }
             ServerNotification::DeprecationNotice(notification) => {
@@ -327,6 +348,24 @@ impl EventProcessor for EventProcessorWithHumanOutput {
             }
             ServerNotification::ItemStarted(notification) => {
                 self.render_item_started(&notification.item.payload);
+                CodexStatus::Running
+            }
+            ServerNotification::McpToolCallProgress(progress) => {
+                let message =
+                    sanitize_terminal_text(progress.message.into()).replace(['\n', '\t'], " ");
+                if let Some((label, last_message)) =
+                    self.running_mcp_calls.get_mut(&progress.item_id)
+                    && !message.trim().is_empty()
+                    && *last_message != message
+                {
+                    *last_message = message;
+                    self.output.stderr(format_args!(
+                        "{} {} {}",
+                        "mcp:".style(self.bold),
+                        label.style(self.cyan),
+                        last_message.style(self.dimmed)
+                    ));
+                }
                 CodexStatus::Running
             }
             ServerNotification::ItemCompleted(notification) => {
@@ -368,11 +407,7 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                     self.final_message_rendered = false;
                     self.emit_final_message_on_shutdown = false;
                     if let Some(error) = notification.turn.error {
-                        self.output.stderr(format_args!(
-                            "{} {}",
-                            "ERROR:".style(self.red).style(self.bold),
-                            error
-                        ));
+                        self.render_turn_error(&error);
                     }
                     CodexStatus::InitiateShutdown
                 }
@@ -428,6 +463,14 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                 CodexStatus::Running
             }
             ServerNotification::TurnStarted(_) => {
+                // A continuation skips shutdown, where recovered messages normally print.
+                if let Some(message) = self.final_message.take()
+                    && !self.final_message_rendered
+                {
+                    self.render_agent_message(&message);
+                }
+                self.final_message_rendered = false;
+                self.running_mcp_calls.clear();
                 self.last_turn_diff.clear();
                 CodexStatus::Running
             }
@@ -521,8 +564,8 @@ fn config_summary_entries(
     if config.model_provider.wire_api == WireApi::Responses {
         entries.push((
             "reasoning effort",
-            config
-                .model_reasoning_effort
+            session_configured_event
+                .reasoning_effort
                 .as_ref()
                 .map(std::string::ToString::to_string)
                 .unwrap_or_else(|| "none".to_string()),

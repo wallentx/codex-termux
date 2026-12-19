@@ -1,5 +1,6 @@
 use super::ApprovalsReviewer;
 use super::AskForApproval;
+use super::FunctionCallOutputKind;
 use super::SandboxPolicy;
 use super::Turn;
 use crate::JsonSchema;
@@ -27,6 +28,7 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +170,10 @@ pub struct TurnToolOutput {
     pub name: String,
     pub namespace: Option<String>,
     pub output: FunctionCallOutputBody,
+    /// Delegation and automation prompts require string output. Only an opening
+    /// prompt can appear in a turn summary. Omit or pass null for legacy detection.
+    #[ts(optional = nullable)]
+    pub kind: Option<FunctionCallOutputKind>,
     /// Requests retention of this output in the thread's model history.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retain: bool,
@@ -211,16 +217,19 @@ pub struct TurnStartParams {
     /// Optional metadata to enrich Codex's ResponsesAPI turn metadata.
     /// Replaces unprotected client-provided entries when supplied; an empty map clears them.
     ///
-    /// Entries are flattened into the JSON string sent as
-    /// `client_metadata["x-codex-turn-metadata"]` on ResponsesAPI HTTP and websocket requests.
+    /// Ordinary entries are flattened into the JSON string sent as
+    /// `client_metadata["x-codex-turn-metadata"]` on Responses API HTTP and WebSocket requests.
+    /// Reserved keys such as `session_id`, `thread_id`, `turn_id`, and `window_id` cannot be overridden.
     ///
-    /// They are not sent as top-level ResponsesAPI `client_metadata` keys, and reserved keys
-    /// such as `session_id`, `thread_id`, `turn_id`, and `window_id` cannot be overridden.
+    /// `ws_request_header_oai_client_session` supplies client-session attribution when this request
+    /// starts a turn. Core forwards it as a top-level `client_metadata` entry on eligible Responses
+    /// API WebSocket requests. If both metadata maps supply the key, the patch value wins.
     #[experimental("turn/start.responsesapiClientMetadata")]
     #[ts(optional = nullable)]
     pub responsesapi_client_metadata: Option<HashMap<String, String>>,
     /// Merge entries into the ResponsesAPI turn metadata without removing existing entries.
-    /// Applied after `responsesapiClientMetadata` if both are provided; reserved keys remain protected.
+    /// Applied after `responsesapiClientMetadata` if both are provided.
+    /// The same reserved-key rules and turn-start session attribution exception apply.
     #[experimental("turn/start.responsesapiClientMetadataPatch")]
     #[ts(optional = nullable)]
     pub responsesapi_client_metadata_patch: Option<HashMap<String, String>>,
@@ -455,7 +464,7 @@ impl From<TextElement> for CoreTextElement {
 #[ts(export_to = "v2/")]
 pub enum ImageReference {
     Inline {
-        url: String,
+        url: Arc<str>,
     },
     File {
         #[serde(rename = "fileId")]

@@ -1,16 +1,20 @@
 //! Sidebar files and working tree diffs share a reader. Only file tabs subscribe to changes.
 
+mod desktop_request;
 mod diff;
 pub(super) mod footer;
+mod image_actions;
 mod open_error;
 mod path_actions;
 mod watch;
 
+pub(super) use self::path_actions::FileAction;
 use self::path_actions::PathActions;
 use super::sidebar::PaneFocus;
 use super::sidebar::SidebarContent;
 use super::*;
 use crate::app_server_session::fs::ManualOpen;
+use crate::app_server_session::fs::same_document_path;
 use crate::custom_terminal::Frame;
 use crate::footer_hint::Hint;
 use crate::footer_hint::HintFocus;
@@ -218,6 +222,9 @@ impl Document {
     }
 
     pub(super) fn allows_tab_shortcut(&self, key: KeyEvent, keymap: &RuntimeKeymap) -> bool {
+        if self.path_actions.desktop.is_pending() && key.code == KeyCode::Esc {
+            return false;
+        }
         if self.path_actions.scroll.is_some()
             && (key.code == KeyCode::Esc || keymap.list.cancel.is_pressed(key))
         {
@@ -285,6 +292,7 @@ impl Document {
 
     pub(super) fn connection_replaced(&mut self) {
         self.watch = None;
+        self.path_actions.set_local_file(/*file*/ None);
         if let DocumentAccess::Model { load } = &mut self.access {
             *load = None;
         }
@@ -444,6 +452,7 @@ impl Document {
             image_protocol,
             cell_size,
         } = options;
+        self.path_actions.begin_frame(frames);
         let buf = &mut *frame.buffer;
         let [_, area] = side_pane::tab_and_body(panel);
         ratatui::widgets::Clear.render(area, buf);
@@ -454,7 +463,15 @@ impl Document {
                 crate::sidebar_chooser::resize_hint(hint, footer.width)
             } else {
                 self.path_actions
-                    .revealed_footer(footer.width, frames, hint_focus)
+                    .footer_lines(
+                        Vec::new(),
+                        footer,
+                        /*max_rows*/ 1,
+                        |_| true,
+                        hint_focus,
+                    )
+                    .pop()
+                    .unwrap_or_default()
             };
             line.render(footer, buf);
             crate::sidebar_chooser::paint_file_path(
@@ -477,17 +494,18 @@ impl Document {
             body.height -= 1;
         }
         let path_actions_available = self.path_actions_available() && body.height > 2;
+        let footer_limit = self.path_actions.footer_limit();
         if !matches!(self.state, State::Ready { .. }) {
             let close = || {
-                Hint::key(
+                Hint::Key(
                     crate::key_hint::plain(KeyCode::Esc).display_label(),
-                    "close",
+                    "close".into(),
                 )
             };
             let (base, max_rows) = match &self.state {
                 State::Image(_) => (
-                    vec![close(), Hint::key("←/→", "tabs")],
-                    body.height.saturating_sub(1).min(2),
+                    vec![close(), Hint::Key("←/→".into(), "tabs".into())],
+                    body.height.saturating_sub(1).min(footer_limit),
                 ),
                 State::Failed { error, .. } => {
                     let count = open_error::lines(&self.path, error, body.width).len();
@@ -496,7 +514,7 @@ impl Document {
                         close.into_iter().collect(),
                         body.height
                             .saturating_sub(count.min(usize::from(u16::MAX)) as u16)
-                            .min(2),
+                            .min(footer_limit),
                     )
                 }
                 State::Loading(_) => (Vec::new(), body.height.saturating_sub(1).min(2)),
@@ -509,10 +527,9 @@ impl Document {
                 let lines = if path_actions_available {
                     self.path_actions.footer_lines(
                         base,
-                        body.width,
+                        body,
                         usize::from(max_rows),
-                        frames,
-                        [true; 2],
+                        path_actions::available(keymap),
                         hint_focus,
                     )
                 } else {
@@ -523,9 +540,15 @@ impl Document {
         }
         match &mut self.state {
             State::Image(image) => {
-                frame
-                    .image_placements
-                    .extend(image.paint(body, buf, image_protocol, cell_size))
+                let actions = (path_actions_available && resize_hint.is_none() && !resize_preview)
+                    .then_some(&mut self.path_actions);
+                frame.image_placements.extend(image.paint(
+                    body,
+                    buf,
+                    image_protocol,
+                    cell_size,
+                    |area, buf| image_actions::paint(area, buf, actions),
+                ));
             }
             State::Loading(started) => {
                 let glyph = crate::motion::loading_glyph(*started, motion, frames);
@@ -578,27 +601,26 @@ impl Document {
                         "close"
                     };
                     let esc = crate::key_hint::plain(KeyCode::Esc).display_label();
-                    let mut hints = vec![Hint::key(esc, escape)];
+                    let mut hints = vec![Hint::Key(esc, escape.into())];
                     let available = footer::key_available(keymap);
                     if self.link.is_some() && available(KeyCode::Enter) {
-                        hints.push(Hint::key("enter", "open link"));
+                        hints.push(Hint::Key("enter".into(), "open link".into()));
                     }
                     let link = (view.document_links && available(KeyCode::Tab))
-                        .then(|| Hint::key("Tab", "link"));
+                        .then(|| Hint::Key("Tab".into(), "link".into()));
                     hints.extend(footer::reading_hints(
                         keymap,
                         footer::PagerHints::WithChords,
                         link,
                     ));
-                    let max_rows = usize::from(body.height.saturating_sub(1).min(2));
+                    let max_rows = usize::from(body.height.saturating_sub(1).min(footer_limit));
                     if path_actions_available {
                         self.path_actions
                             .footer_lines(
                                 hints,
-                                body.width,
+                                body,
                                 max_rows,
-                                frames,
-                                ['c', 'p'].map(|ch| available(KeyCode::Char(ch))),
+                                |code| available(code) && path_actions::available(keymap)(code),
                                 hint_focus,
                             )
                             .into()
@@ -725,7 +747,7 @@ impl App {
     ) -> bool {
         self.conversation_focus_available(tui)
             && self.sidebar_chooser_available()
-            && server.supports_document_previews()
+            && (server.supports_document_previews() || server.supports_local_windows_file_tabs())
             && self.current_displayed_thread_id().is_some()
     }
 
@@ -736,42 +758,137 @@ impl App {
         );
     }
 
-    pub(super) async fn open_document(
+    fn can_open_on_desktop(&self, server: &AppServerSession, source: ThreadId) -> bool {
+        !self.reconnect.offline
+            && self.pending_thread_switch_resets == 0
+            && !self.app_server_target.uses_remote_workspace()
+            && self.thread_backend_id(source) == Some(server.backend_id())
+            && crate::projectless::has_only_local_environments(&self.environment_manager)
+            && server.can_use_local_desktop()
+    }
+
+    /// Only a click in a transcript can hand a file to the desktop. The Files
+    /// chooser and links inside a reader always navigate within the sidebar.
+    pub(super) fn open_transcript_link(
         &mut self,
-        tui: &mut tui::Tui,
-        server: &mut AppServerSession,
+        tui: &tui::Tui,
+        server: &AppServerSession,
         source: ThreadId,
         link: FileLink,
-    ) -> Result<()> {
+    ) {
+        let Some(focused_thread) = self.current_displayed_thread_id() else {
+            return;
+        };
+        // A delayed fallback must not steal focus from the next file click.
+        self.sidebar_mut().desktop_click = None;
+        // Sixel can learn cell dimensions on a later resize. The sidebar owns
+        // that repaint, so route by protocol even before the first measurement.
+        let images = !cfg!(windows) && self.transcript_view.image_protocol.is_some();
+        let original = AppServerPath::from_app_server(link.path.clone());
+        if let Some(action) = crate::sidebar_file::transcript_action(&link, images)
+            && let Some(cwd) = self.terminal_file_link_workspace(source)
+            && self.document_request_is_current(tui, server, focused_thread, source)
+            && self.can_open_on_desktop(server, source)
+            && let Ok(path) = crate::app_server_session::fs::resolve_preview_path(&original, &cwd)
+        {
+            let request = desktop_request::DesktopRequest::start(
+                tui, server, source, original, path, /*preview*/ None, action,
+            );
+            let tx = self.app_event_tx.clone();
+            let backend_id = server.backend_id();
+            let task = tokio::spawn(async move {
+                if !request.succeeded().await {
+                    tx.send(AppEvent::OpenSidebarDocument {
+                        fallback_for: Some(tokio::task::id()),
+                        backend_id,
+                        focused_thread,
+                        source,
+                        link,
+                    });
+                }
+            });
+            let pane = self.sidebar_mut();
+            pane.focus_document_request = None;
+            pane.desktop_click = Some(tokio_util::task::AbortOnDropHandle::new(task));
+        } else {
+            self.queue_document_open(server, source, link);
+        }
+    }
+
+    pub(super) fn queue_document_open(
+        &self,
+        server: &AppServerSession,
+        source: ThreadId,
+        link: FileLink,
+    ) {
+        if let Some(focused_thread) = self.current_displayed_thread_id() {
+            self.app_event_tx.send(AppEvent::OpenSidebarDocument {
+                fallback_for: None,
+                backend_id: server.backend_id(),
+                focused_thread,
+                source,
+                link,
+            });
+        }
+    }
+
+    /// Keep a delayed file request tied to the chat with focus and the chat containing the link.
+    pub(super) fn document_request_is_current(
+        &self,
+        tui: &tui::Tui,
+        server: &AppServerSession,
+        focused_thread: ThreadId,
+        source: ThreadId,
+    ) -> bool {
+        self.document_preview_available(tui, server)
+            && self
+                .view_for_thread(source)
+                .is_some_and(|view| view.chat_widget.has_preview_workspace())
+            && self.current_displayed_thread_id() == Some(focused_thread)
+            && (focused_thread == source
+                || super::side_pane::layout(self, tui, tui.terminal.last_known_screen_size.into())
+                    .is_some_and(|panes| panes.passive_thread == source))
+    }
+
+    pub(super) fn open_document(
+        &mut self,
+        tui: &tui::Tui,
+        server: &AppServerSession,
+        source: ThreadId,
+        link: FileLink,
+    ) {
         let location = link.location;
         let path = AppServerPath::from_app_server(link.path);
+        let Some(focused_thread) = self.current_displayed_thread_id() else {
+            return;
+        };
         let Some(parent) = self.sidebar_parent() else {
-            return Ok(());
+            return;
         };
         let resolver = server.file_system();
         let backend_id = server.backend_id();
-        let tx = self.app_event_tx.clone();
         let request = uuid::Uuid::new_v4();
         let pane = self.sidebar_mut();
         pane.agents.pending_link = None;
+        pane.desktop_click = None;
         pane.focus_document_request = Some(request);
-        tokio::spawn(async move {
+        self.app_event_tx.send_when_ready(async move {
             let resolved = resolver
                 .resolve_thread_file(source, &path)
                 .await
                 .map_err(|error| format!("{error:#}"));
-            tx.send(AppEvent::SidebarDocumentResolved {
+            AppEvent::SidebarDocumentResolved {
                 backend_id,
+                focused_thread,
                 parent,
                 source,
                 request,
                 original_path: path,
                 path: resolved,
                 location,
-            });
+            }
         });
         tui.frame_requester().schedule_frame();
-        Ok(())
     }
 
     #[allow(
@@ -796,11 +913,14 @@ impl App {
             location,
             DocumentOrigin::User { focus },
         ) {
-            if focus {
+            if !focus {
+                tui.frame_requester().schedule_frame();
+            } else if self.chooser_focus() == Some(PaneFocus::Sidebar) {
                 self.activate_sidebar_tab(tui, server, SidebarTab::Document(id))
                     .await?;
             } else {
-                tui.frame_requester().schedule_frame();
+                self.follow_sidebar_link(tui, server, sidebar_visibility::Link::Document(id))
+                    .await?;
             }
         }
         Ok(())
@@ -821,7 +941,11 @@ impl App {
         let existing = self.sidebar().and_then(|pane| {
             pane.documents
                 .iter()
-                .find(|(_, doc)| !doc.is_diff() && doc.backend == backend_id && doc.path == path)
+                .find(|(_, doc)| {
+                    !doc.is_diff()
+                        && doc.backend == backend_id
+                        && same_document_path(&doc.path, &path)
+                })
                 .map(|(&id, _)| id)
         });
         if let Some(id) = existing {
@@ -871,13 +995,24 @@ impl App {
                 let task_original = original_path.clone();
                 let (cancel, canceled) = oneshot::channel();
                 tokio::spawn(async move {
-                    let read = reader.read_model_snapshot(source, &task_original, &task_path);
+                    let mut local_file = None;
+                    let read = reader.read_model_snapshot(
+                        source,
+                        &task_original,
+                        &task_path,
+                        &mut local_file,
+                    );
                     let result = load_model_document(read, canceled, &task_path, location).await;
+                    let local_file = reader
+                        .file_system()
+                        .verified_file(source, &task_original, &task_path, local_file)
+                        .await;
                     task_tx.send(AppEvent::SidebarDocumentLoaded {
                         backend_id,
                         parent,
                         tab: request,
                         request,
+                        local_file,
                         result,
                     });
                 });
@@ -885,7 +1020,12 @@ impl App {
             }
         };
         let pane = self.sidebar_mut();
-        if matches!(access, DocumentAccess::User) && !pane.opened_files.contains(&path) {
+        if matches!(access, DocumentAccess::User)
+            && !pane
+                .opened_files
+                .iter()
+                .any(|opened| same_document_path(opened, &path))
+        {
             pane.opened_files.push(path.clone());
         }
         let mut doc = Document::new(
@@ -950,12 +1090,18 @@ impl App {
                 if key.kind != KeyEventKind::Press && (escape || key.code == KeyCode::Enter) {
                     return true;
                 }
+                if escape && doc.path_actions.desktop.cancel() {
+                    tui.frame_requester().schedule_frame();
+                    return true;
+                }
                 if doc.path_actions.scroll.is_some() {
                     let list = &self.keymap.list;
                     if escape || list.cancel.is_pressed(*key) {
                         doc.path_actions.dismiss();
-                    } else if !doc.path_actions.handle_key(*key, &doc.path, tui)
-                        && let Some(panel) = panel
+                    } else if let Some(action) = FileAction::path_key(*key) {
+                        self.handle_file_action(tui, server, action);
+                        return true;
+                    } else if let Some(panel) = panel
                         && let Some(action) = list.vertical_action_for(*key)
                     {
                         doc.path_actions.scroll_path(panel, &doc.path, action);
@@ -972,13 +1118,23 @@ impl App {
                         doc.state = State::Loading(Instant::now());
                     }
                     doc.subscribe(id, parent, server, self.app_event_tx.clone());
-                    if !pane.opened_files.contains(&doc.path) {
+                    if !pane
+                        .opened_files
+                        .iter()
+                        .any(|opened| same_document_path(opened, &doc.path))
+                    {
                         pane.opened_files.push(doc.path.clone());
                     }
                     tui.frame_requester().schedule_frame();
                     return true;
                 }
                 let path_actions_available = doc.path_actions_available();
+                if path_actions_available
+                    && let Some(action) = doc.path_actions.desktop_key(*key, &self.keymap)
+                {
+                    self.handle_file_action(tui, server, action);
+                    return true;
+                }
                 if let State::Ready {
                     view,
                     cells,
@@ -1026,7 +1182,10 @@ impl App {
                     {
                         view.document_link(cells, index).map(ViewAction::from)
                     } else if path_actions_available {
-                        doc.path_actions.handle_key(*key, &doc.path, tui);
+                        if let Some(action) = FileAction::path_key(*key) {
+                            self.handle_file_action(tui, server, action);
+                            return true;
+                        }
                         None
                     } else {
                         doc.link = None;
@@ -1040,8 +1199,9 @@ impl App {
                         }
                     }
                 } else {
-                    if path_actions_available {
-                        doc.path_actions.handle_key(*key, &doc.path, tui);
+                    if path_actions_available && let Some(action) = FileAction::path_key(*key) {
+                        self.handle_file_action(tui, server, action);
+                        return true;
                     }
                     None
                 }
@@ -1171,3 +1331,7 @@ impl App {
 #[cfg(test)]
 #[path = "sidebar_document_tests.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "sidebar_windows_preview_tests.rs"]
+mod windows_preview_tests;

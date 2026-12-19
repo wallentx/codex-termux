@@ -33,6 +33,7 @@ pub(crate) use status_line::StatusLine;
 pub(crate) use status_line::StatusLineFocus;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::activation_key_guard::ActivationKeyGuard;
 use crate::activation_key_guard::ActivationKeySuppression;
@@ -56,6 +57,7 @@ use crate::render::renderable::RenderableItem;
 use crate::terminal_palette::effective_stdout_color_level;
 use crate::terminal_program_status::ProgramStatusKind;
 use crate::tui::FrameRequester;
+pub(crate) const ARCHIVE_CONFIRMATION_VIEW_ID: &str = "archive-confirmation";
 pub(crate) const STATUS_VIEW_ID: &str = "status";
 pub(crate) use bottom_pane_view::BottomPaneView;
 pub(crate) use bottom_pane_view::ViewCompletion;
@@ -201,14 +203,17 @@ pub(crate) use list_selection_view::popup_content_width;
 pub(crate) use list_selection_view::side_by_side_layout_widths;
 pub(crate) use memories_settings_view::MemoriesSettingsView;
 use slash_commands::ServiceTierCommand;
+mod cloud_feedback_consent;
 mod feedback_note_view;
 mod feedback_view;
 mod hooks_browser_view;
+pub(crate) use cloud_feedback_consent::CloudFeedbackConsentView;
 pub(crate) use feedback_view::FeedbackAudience;
 pub(crate) use feedback_view::feedback_classification;
 pub(crate) use feedback_view::feedback_consent_params;
 pub(crate) use feedback_view::feedback_selection_params;
 pub(crate) use feedback_view::feedback_success_cell;
+pub(crate) use skill_popup::CloudSkillList;
 pub(crate) use skills_toggle_view::SkillsToggleItem;
 pub(crate) use skills_toggle_view::SkillsToggleView;
 pub(crate) use status_line_setup::StatusLineItem;
@@ -321,6 +326,8 @@ pub(crate) struct BottomPane {
 
     /// Stack of views displayed instead of the composer (e.g. popups/modals).
     view_stack: Vec<Box<dyn BottomPaneView>>,
+    drawn_sign_in: Option<AppLinkElicitationTarget>,
+    prompt_needs_redraw: bool,
     pub(crate) key_chord_reset_requested: bool,
     pub(crate) key_chord_pending: bool,
     warnings_view: Option<warnings_view::WarningsView>,
@@ -428,6 +435,8 @@ impl BottomPane {
         Self {
             composer,
             view_stack: Vec::new(),
+            drawn_sign_in: None,
+            prompt_needs_redraw: false,
             key_chord_reset_requested: false,
             key_chord_pending: false,
             warnings_view: None,
@@ -458,6 +467,11 @@ impl BottomPane {
             context_window_used_tokens: None,
             keymap,
         }
+    }
+
+    pub(crate) fn set_cloud_account_skills(&mut self, skills: CloudSkillList) {
+        self.composer.set_cloud_account_skills(skills);
+        self.request_redraw();
     }
 
     pub fn set_skills(&mut self, skills: Option<Vec<SkillMetadata>>) {
@@ -532,9 +546,15 @@ impl BottomPane {
         self.composer.set_image_paste_enabled(/*enabled*/ true);
     }
 
-    pub(crate) fn agents_navigation_key_available(&self) -> bool {
-        let left = KeyEvent::from(KeyCode::Left);
-        self.composer.agents_navigation_key_available()
+    pub(crate) fn agents_navigation_hint_for(
+        &self,
+        available: impl Fn(KeyEvent) -> bool,
+    ) -> Option<KeyBinding> {
+        self.composer.agents_navigation_hint_for(available)
+    }
+
+    pub(crate) fn agents_navigation_key_available(&self, key: KeyEvent) -> bool {
+        self.composer.agents_navigation_key_available(key)
             && !crate::keymap::keymap_action_ids()
                 .filter(|action| {
                     matches!(
@@ -548,13 +568,13 @@ impl BottomPane {
                         action.context.config_name(),
                         action.action,
                     )
-                    .is_some_and(|bindings| bindings.is_pressed(left))
+                    .is_some_and(|bindings| bindings.is_pressed(key))
                 })
             && !self.keymap.chords.bindings.iter().any(|binding| {
                 matches!(
                     binding.action.context,
                     KeymapContext::Global | KeymapContext::Chat | KeymapContext::Voice
-                ) && binding.chord.prefix.is_press(left)
+                ) && binding.chord.prefix.is_press(key)
             })
     }
 
@@ -700,13 +720,20 @@ impl BottomPane {
         self.request_redraw();
     }
 
-    pub fn set_service_tier_commands(
+    pub fn set_model_commands(
         &mut self,
+        model_command_description: Option<String>,
         commands: Vec<ServiceTierCommand>,
         speeds: crate::slash_command_settings::ModelSpeeds,
     ) {
-        self.composer.set_service_tier_commands(commands, speeds);
+        self.composer
+            .set_model_commands(model_command_description, commands, speeds);
         self.request_redraw();
+    }
+
+    pub(crate) fn set_persistent_command_description(&mut self, description: Option<&'static str>) {
+        self.composer
+            .set_persistent_command_description(description);
     }
 
     pub fn set_goal_command_enabled(&mut self, enabled: bool) {
@@ -820,13 +847,22 @@ impl BottomPane {
             self.cancel_vim_count();
         }
         self.key_chord_reset_requested = true;
+        // A prompt replacing an archive decision must not consume its keys or
+        // reveal an armed archive choice when the new prompt closes.
+        if self.active_view_id() == Some(ARCHIVE_CONFIRMATION_VIEW_ID) {
+            self.view_stack.pop();
+            self.prompt_needs_redraw = true;
+        }
         self.view_stack.push(view);
         self.schedule_active_view_frame();
         self.request_redraw();
     }
 
     fn pop_active_view_with_completion(&mut self, completion: Option<ViewCompletion>) {
-        if self.view_stack.pop().is_some() {
+        if let Some(view) = self.view_stack.pop() {
+            // Input can still target the last frame even if another prompt arrives
+            // and resolves before the next draw.
+            self.prompt_needs_redraw |= view.view_id() == Some(ARCHIVE_CONFIRMATION_VIEW_ID);
             match completion {
                 Some(ViewCompletion::Accepted) => {
                     while self
@@ -944,14 +980,11 @@ impl BottomPane {
         key: KeyEvent,
         mode: RestrictedInputMode,
     ) -> InputResult {
-        if mode == RestrictedInputMode::DraftHandoff {
-            let result = self.composer.handle_restricted_key(key, mode);
-            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                self.record_composer_activity_at(Instant::now());
-            }
-            self.request_redraw();
-            return result;
+        if mode.is_handoff() {
+            self.handle_draft_handoff_key(key, /*allow_submit*/ false);
+            return InputResult::None;
         }
+        self.prompt_needs_redraw |= self.active_view_id() == Some(ARCHIVE_CONFIRMATION_VIEW_ID);
         self.view_stack.clear();
         self.warnings_view = None;
         self.clear_delayed_prompts();
@@ -1021,6 +1054,7 @@ impl BottomPane {
             questions
                 .composer
                 .copy_history_for_key(&self.composer, key_event);
+            questions.composer.persistent_turn = self.composer.persistent_turn;
             questions.composer.set_task_running(self.is_task_running);
             questions.handle_key_event(key_event);
             self.request_redraw();
@@ -1056,11 +1090,18 @@ impl BottomPane {
                 )
             };
 
-            if self.queued_prompt_needs_draw() {
+            let archive_complete =
+                view_complete && self.active_view_id() == Some(ARCHIVE_CONFIRMATION_VIEW_ID);
+            if archive_complete || self.queued_prompt_needs_draw() {
+                let suppression = if archive_complete {
+                    ActivationKeySuppression::PressOnlyFallback
+                } else {
+                    ActivationKeySuppression::ViewTransition
+                };
                 self.suppress_current_view_key_until_release(
                     routed_key,
                     Instant::now(),
-                    ActivationKeySuppression::ViewTransition,
+                    suppression,
                 );
             }
             if ctrl_c_completed {
@@ -1418,17 +1459,17 @@ impl BottomPane {
         self.request_redraw();
     }
 
-    pub(crate) fn set_remote_image_urls(&mut self, urls: Vec<String>) {
+    pub(crate) fn set_remote_image_urls(&mut self, urls: Vec<Arc<str>>) {
         self.composer
             .edit_stored_draft(|composer| composer.set_remote_image_urls(urls));
         self.request_redraw();
     }
 
-    pub(crate) fn remote_image_urls(&self) -> Vec<String> {
+    pub(crate) fn remote_image_urls(&self) -> Vec<Arc<str>> {
         self.composer.remote_image_urls()
     }
 
-    pub(crate) fn take_remote_image_urls(&mut self) -> Vec<String> {
+    pub(crate) fn take_remote_image_urls(&mut self) -> Vec<Arc<str>> {
         let urls = self.composer.take_remote_image_urls();
         self.request_redraw();
         urls
@@ -1529,6 +1570,10 @@ impl BottomPane {
     }
 
     // esc_backtrack_hint_visible removed; hints are controlled internally.
+
+    pub(crate) fn set_persistent_turn(&mut self, persistent: bool) {
+        self.composer.persistent_turn = persistent;
+    }
 
     pub fn set_task_running(&mut self, running: bool) {
         let was_running = self.is_task_running;
@@ -1859,18 +1904,22 @@ impl BottomPane {
     }
 
     pub(crate) fn dismiss_active_view_if_id(&mut self, view_id: &'static str) -> bool {
+        self.take_active_view(view_id).is_some()
+    }
+
+    pub(crate) fn take_active_view(&mut self, view_id: &str) -> Option<Box<dyn BottomPaneView>> {
         let is_match = self
             .view_stack
             .last()
             .is_some_and(|view| view.view_id() == Some(view_id));
         if !is_match {
-            return false;
+            return None;
         }
 
         self.key_chord_reset_requested = true;
-        self.view_stack.pop();
+        let view = self.view_stack.pop();
         self.request_redraw();
-        true
+        view
     }
 
     /// Dismiss the newest matching view without disturbing views stacked above it.
@@ -2040,9 +2089,19 @@ impl BottomPane {
         !self.view_stack.is_empty()
     }
 
+    pub(crate) fn begin_prompt_draw(&mut self) {
+        self.prompt_needs_redraw = false;
+        self.drawn_sign_in = self
+            .active_view()
+            .and_then(BottomPaneView::sign_in_target)
+            .cloned();
+    }
+
     pub(crate) fn queued_prompt_needs_draw(&self) -> bool {
-        self.active_view()
-            .is_some_and(BottomPaneView::queued_prompt_needs_draw)
+        self.prompt_needs_redraw
+            || self
+                .active_view()
+                .is_some_and(BottomPaneView::queued_prompt_needs_draw)
     }
 
     pub(crate) fn active_view_accepts_input_when_disconnected(&self) -> bool {
@@ -2075,9 +2134,19 @@ impl BottomPane {
         self.no_modal_or_popup_active() && self.composer.shortcut_overlay_visible()
     }
 
-    pub(crate) fn handle_shortcut_view_key(&mut self, key: KeyEvent) -> bool {
-        let handled = self.composer.handle_shortcut_view_key(key);
-        if handled {
+    pub(crate) fn shortcut_guide_is_keyboard(&self) -> bool {
+        self.composer.shortcut_guide_is_keyboard()
+    }
+
+    pub(crate) fn handle_shortcut_guide_event(
+        &mut self,
+        event: &crate::tui::TuiEvent,
+        guide_owns_input: bool,
+    ) -> bool {
+        let (handled, changed) = self
+            .composer
+            .handle_shortcut_guide_event(event, guide_owns_input);
+        if changed {
             self.request_redraw();
         }
         handled
@@ -2102,6 +2171,12 @@ impl BottomPane {
     /// running and some are not.
     pub(crate) fn no_modal_or_popup_active(&self) -> bool {
         self.can_launch_external_editor()
+    }
+
+    pub(crate) fn complete_deferred_mention(&mut self) {
+        if self.completion_can_yield_focus() {
+            self.composer.complete_deferred_mention();
+        }
     }
 
     pub(crate) fn clear_composer_selection(&mut self) {
@@ -2166,7 +2241,9 @@ impl BottomPane {
     }
 
     pub(crate) fn prepare_composer_mouse(&mut self, event: crossterm::event::MouseEvent) -> bool {
-        if event.kind != crossterm::event::MouseEventKind::Moved {
+        if event.kind != crossterm::event::MouseEventKind::Moved
+            && self.active_view_id() != Some(ARCHIVE_CONFIRMATION_VIEW_ID)
+        {
             self.view_transition_key_guard = None;
         }
         if self.has_active_view() || self.questions.as_ref().is_some_and(|q| q.expanded) {
@@ -2444,6 +2521,9 @@ impl BottomPane {
             if !view.dismiss_app_server_request(request) {
                 continue;
             }
+            // The stack can change between frames. Only guard a link the user saw.
+            self.prompt_needs_redraw |= self.drawn_sign_in.is_some()
+                && view.sign_in_target() == self.drawn_sign_in.as_ref();
             view_changed = true;
             if view.is_complete() {
                 completed_indices.push(index);
@@ -2600,6 +2680,15 @@ impl BottomPane {
     pub(crate) fn on_file_search_result(&mut self, query: String, matches: Vec<FileMatch>) {
         self.composer.on_file_search_result(query, matches);
         self.request_redraw();
+    }
+
+    pub(crate) fn on_mcp_server_names(&mut self, id: uuid::Uuid, names: Option<Vec<String>>) {
+        self.composer.on_mcp_server_names(id, names);
+        self.request_redraw();
+    }
+
+    pub(crate) fn invalidate_mcp_server_names(&mut self) {
+        self.composer.invalidate_mcp_server_names();
     }
 
     /// Settle typing before an accepted handoff image without starting shell mode.
@@ -2907,16 +2996,8 @@ impl Renderable for ChatComposerPresentation<'_> {
         self.composer.cursor_pos_with_options(area, self.options)
     }
 
-    fn cursor_style(&self, area: Rect) -> crossterm::cursor::SetCursorStyle {
-        if self
-            .options
-            .footer
-            .is_some_and(|footer| footer.is_interactive)
-        {
-            crossterm::cursor::SetCursorStyle::SteadyBar
-        } else {
-            self.composer.cursor_style(area)
-        }
+    fn cursor_style(&self, _area: Rect) -> crossterm::cursor::SetCursorStyle {
+        self.composer.cursor_style_with_options(self.options)
     }
 }
 
@@ -4151,8 +4232,8 @@ mod tests {
         });
 
         pane.set_remote_image_urls(vec![
-            "https://example.com/one.png".to_string(),
-            "data:image/png;base64,aGVsbG8=".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("data:image/png;base64,aGVsbG8="),
         ]);
 
         assert_eq!(pane.composer_text(), "");
@@ -4180,7 +4261,7 @@ mod tests {
             skills: Some(Vec::new()),
         });
 
-        pane.set_remote_image_urls(vec!["https://example.com/one.png".to_string()]);
+        pane.set_remote_image_urls(vec![Arc::from("https://example.com/one.png")]);
         assert_eq!(pane.remote_image_urls().len(), 1);
 
         pane.drain_pending_submission_state();

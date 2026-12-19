@@ -4,6 +4,7 @@ use super::ThreadManager;
 use super::ThreadManagerState;
 use crate::CodexThread;
 use crate::agent::control::AgentTreeShutdownState;
+use crate::state::ActiveTurn;
 use crate::state::TaskKind;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RolloutItem;
@@ -175,7 +176,7 @@ impl ThreadManager {
             let active = root.session.active_turn.lock().await;
             if active
                 .as_ref()
-                .and_then(|turn| turn.task.as_ref())
+                .and_then(ActiveTurn::task)
                 .is_some_and(|task| task.kind != TaskKind::Regular)
             {
                 return Ok(None);
@@ -226,6 +227,16 @@ impl ThreadManager {
         &self,
         thread: Arc<crate::CodexThread>,
     ) -> CodexResult<crate::ThreadEvictionOutcome> {
+        self.try_evict_v2_thread_with_policy(thread, crate::ThreadEvictionPolicy::Standard)
+            .await
+    }
+
+    /// As for `try_evict_v2_thread`, with additional safeguards for observed sessions.
+    pub async fn try_evict_v2_thread_with_policy(
+        &self,
+        thread: Arc<crate::CodexThread>,
+        policy: crate::ThreadEvictionPolicy,
+    ) -> CodexResult<crate::ThreadEvictionOutcome> {
         // Backend selection is fixed before the manager is shared or starts any threads.
         if self.state.agent_control_factory.is_some() {
             return Err(CodexErr::InvalidRequest(
@@ -235,7 +246,9 @@ impl ThreadManager {
         let Ok(membership) = thread.session.services.local_agent_runtime.admit_start() else {
             return Ok(crate::ThreadEvictionOutcome::Busy);
         };
-        self.state.try_evict_v2_thread(thread, &membership).await
+        self.state
+            .try_evict_v2_thread(thread, &membership, policy)
+            .await
     }
 
     /// Requests shutdown of a loaded thread and every session sharing its local runtime.

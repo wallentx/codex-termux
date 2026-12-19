@@ -83,7 +83,7 @@ async fn worktree_creation_rejects_untrusted_source_before_allocation() -> Resul
     app.config.active_project.trust_level =
         Some(codex_protocol::config_types::TrustLevel::Untrusted);
     let thread_id = ThreadId::new();
-    app.primary_thread_id = Some(thread_id);
+    app.bind_task_root(thread_id);
     app.configure_test_thread_quiet(thread_id);
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
@@ -124,47 +124,62 @@ async fn worktree_creation_rejects_untrusted_source_before_allocation() -> Resul
 }
 
 #[tokio::test]
-async fn worktree_creation_rejects_running_agent_before_allocation() -> Result<()> {
+async fn worktree_creation_rejects_running_agent_and_terminal_before_allocation() -> Result<()> {
     let (mut app, mut events, _op_rx) = make_test_app_with_channels().await;
     let home = tempfile::tempdir()?;
     app.config.codex_home = home.path().to_path_buf().abs();
     app.config.active_project.trust_level = Some(codex_protocol::config_types::TrustLevel::Trusted);
     let primary = ThreadId::new();
-    app.primary_thread_id = Some(primary);
+    app.bind_task_root(primary);
     app.configure_test_thread_quiet(primary);
     let child = ThreadId::new();
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         child, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
     );
-    app.threads
-        .agent_navigation
-        .set_running(child, /*is_running*/ true);
+    app.agents_mut().set_running(child, /*is_running*/ true);
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     while events.try_recv().is_ok() {}
 
-    app.handle_event(
-        &mut tui,
-        &mut server,
-        AppEvent::StartManagedWorktree {
-            mode: crate::app_event::ManagedWorktreeMode::New,
-            name: None,
-        },
-    )
-    .await?;
-    drain_managed_worktree_start(&mut app, &mut server).await;
+    let mut attempt = async |app: &mut App| -> Result<String> {
+        app.handle_event(
+            &mut tui,
+            &mut server,
+            AppEvent::StartManagedWorktree {
+                mode: crate::app_event::ManagedWorktreeMode::New,
+                name: None,
+            },
+        )
+        .await?;
+        drain_managed_worktree_start(app, &mut server).await;
+        assert!(!app.pending_managed_worktree_creation);
+        assert!(!home.path().join("worktrees").exists());
+        Ok(std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| match event {
+                AppEvent::InsertHistoryCell(cell) => {
+                    Some(lines_to_single_string(&cell.display_lines(/*width*/ 200)))
+                }
+                _ => None,
+            })
+            .expect("worktree creation error"))
+    };
+    insta::assert_snapshot!(attempt(&mut app).await?, @"■ Cannot change: another agent is running.");
 
-    assert!(!app.pending_managed_worktree_creation);
-    assert!(!home.path().join("worktrees").exists());
-    let message = std::iter::from_fn(|| events.try_recv().ok())
-        .find_map(|event| match event {
-            AppEvent::InsertHistoryCell(cell) => {
-                Some(lines_to_single_string(&cell.display_lines(/*width*/ 100)))
-            }
-            _ => None,
-        })
-        .expect("running agent message");
-    insta::assert_snapshot!(message, @"■ Cannot change: another agent is running.");
+    app.agents_mut().set_running(child, /*is_running*/ false);
+    let terminal = codex_app_server_protocol::ThreadBackgroundTerminal {
+        item_id: "call".into(),
+        process_id: "42".into(),
+        command: "sleep 60".into(),
+        cwd: app.config.cwd.clone().into(),
+        os_pid: None,
+        cpu_percent: None,
+        rss_kb: None,
+    };
+    let request = app.chat_widget.begin_background_terminal_restore();
+    app.chat_widget
+        .restore_background_terminals(request, vec![terminal]);
+    let message = attempt(&mut app).await?;
+    insta::assert_snapshot!(message.replace(&primary.to_string(), "<thread>"), @"■ A background terminal (session 42) in thread <thread> prevents changing the working directory.");
     server.shutdown().await?;
     Ok(())
 }
@@ -351,7 +366,7 @@ async fn misalignment_policy_in_parent_stops_active_side_conversation() -> Resul
     let (mut app, _app_event_rx, mut op_rx) = make_test_app_with_channels().await;
     let parent_thread_id = ThreadId::new();
     let side_thread_id = ThreadId::new();
-    app.primary_thread_id = Some(parent_thread_id);
+    app.bind_task_root(parent_thread_id);
     app.bind_thread_view(Some(side_thread_id));
     app.threads
         .side_threads
@@ -418,6 +433,43 @@ async fn launch_permissions_preserve_server_owned_constrained_profile() -> Resul
         Some(codex_protocol::config_types::SandboxMode::WorkspaceWrite);
     app.remember_launch_permissions();
     assert_eq!(app.runtime_permission_profile_override, None);
+    let mut server = start_config_write_test_app_server(&app).await?;
+    let mut session = server.start_thread(&app.config).await?.session;
+    let thread_id = session.thread_id;
+    let cwd = session.cwd.clone();
+    server
+        .thread_settings_update(codex_app_server_protocol::ThreadSettingsUpdateParams {
+            thread_id: thread_id.to_string(),
+            permissions: Some(":read-only".into()),
+            ..Default::default()
+        })
+        .await?;
+    let update = next_thread_settings_updated(&mut server, thread_id).await;
+    crate::app::thread_settings::apply_thread_settings_to_session(
+        &mut session,
+        &update.thread_settings,
+        &cwd,
+    );
+    assert!(session.confirmed_permissions.unwrap().block_directory_fork);
+    let selected = PermissionProfileSelection {
+        profile_id: ":read-only".into(),
+        approval_policy: Some(AskForApproval::OnRequest),
+        approvals_reviewer: Some(ApprovalsReviewer::User),
+        display_label: "Read only".into(),
+    };
+    let fresh = server
+        .start_thread_in_directory(
+            &app.local_settings,
+            &app.config,
+            Some(&selected),
+            &[],
+            /*persistent_available*/ false,
+        )
+        .await?;
+    let confirmed = fresh.session.confirmed_permissions.unwrap();
+    assert_eq!(confirmed.active, Some(ActivePermissionProfile::read_only()));
+    assert!(confirmed.block_directory_fork);
+    server.shutdown().await?;
     Ok(())
 }
 

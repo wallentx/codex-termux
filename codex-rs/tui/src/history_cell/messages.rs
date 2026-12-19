@@ -4,21 +4,25 @@
 use super::markdown_render_cache::MarkdownRenderCache;
 use super::*;
 use crate::async_question_reply::AsyncQuestionReply;
+use crate::style::ReplyColors;
 use crate::style::accent_color_on;
 use crate::style::history_prompt_style;
+use crate::terminal_hyperlinks::LogicalLineSource;
 use crate::terminal_hyperlinks::annotate_web_urls;
 use crate::terminal_hyperlinks::lines_with_sources_eq;
 use crate::terminal_hyperlinks::remap_source_wrapped_line;
 use crate::wrapping::url_preserving_wrap_options;
 use crate::wrapping::word_wrap_line_with_source;
+pub(crate) use codex_utils_cli::sanitize_terminal_text as sanitize_user_text;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) struct UserHistoryCell {
     pub message: String,
     pub text_elements: Vec<TextElement>,
     pub local_image_paths: Vec<PathBuf>,
-    pub remote_image_urls: Vec<String>,
+    pub remote_image_urls: Vec<Arc<str>>,
     pub(crate) presentation: UserMessagePresentation,
 }
 
@@ -41,70 +45,6 @@ enum UserMessageKind {
         /// Capture the session directory so relative Markdown links resolve the same way on reflow.
         cwd: PathBuf,
     },
-}
-
-/// Remove CSI sequences and control characters, preserving tabs and newlines.
-pub(crate) fn sanitize_user_text(text: Cow<'_, str>) -> Cow<'_, str> {
-    fn sanitize_borrowed(text: &str) -> Cow<'_, str> {
-        let mut remaining = Some(text);
-        let mut spans = std::iter::from_fn(move || {
-            let current = remaining.take()?;
-            let mut escaped = false;
-            let Some((prefix, suffix)) = current.split_once(|ch: char| {
-                escaped = ch == '\x1b';
-                escaped || ch.is_control() && !matches!(ch, '\n' | '\t')
-            }) else {
-                return Some(current);
-            };
-
-            remaining = if escaped && let Some(sequence) = suffix.strip_prefix('[') {
-                sequence
-                    .split_once(|ch: char| ('@'..='~').contains(&ch))
-                    .map(|(_, tail)| tail)
-            } else {
-                Some(suffix)
-            };
-            Some(prefix)
-        })
-        .filter(|span| !span.is_empty());
-
-        let first = spans.next().unwrap_or_default();
-        let Some(second) = spans.next() else {
-            return Cow::Borrowed(first);
-        };
-
-        Cow::Owned([first, second].into_iter().chain(spans).fold(
-            String::with_capacity(text.len()),
-            |mut acc, span| {
-                acc.push_str(span);
-                acc
-            },
-        ))
-    }
-
-    match text {
-        Cow::Borrowed(text) => sanitize_borrowed(text),
-        Cow::Owned(mut text) => match sanitize_borrowed(&text) {
-            Cow::Owned(sanitized) => Cow::Owned(sanitized),
-            Cow::Borrowed(retained) => {
-                if retained.is_empty() {
-                    text.clear();
-                } else if retained.len() != text.len() {
-                    // Cannot underflow because retained is a subslice of text.
-                    // I'd normally assert that here but this crate denies
-                    // clippy::expect_used.
-                    let start = retained.as_ptr().addr() - text.as_ptr().addr();
-                    let end = start + retained.len();
-
-                    // Truncate before draining because truncate is constant
-                    // time while drain is linear in the size of the receiver.
-                    text.truncate(end);
-                    drop(text.drain(..start));
-                }
-                Cow::Owned(text)
-            }
-        },
-    }
 }
 
 /// Build logical lines for a user message with styled text elements.
@@ -547,12 +487,56 @@ impl AgentMessageCell {
     }
 }
 
+/// Keep theme RGB in the queue and in layouts held for selection or search.
+/// Both streamed and finished blocks set `code`, even without a language.
+fn retained_reply(mut lines: Vec<HyperlinkLine>) -> Vec<HyperlinkLine> {
+    for row in &mut lines {
+        let source = row
+            .source
+            .get_or_insert_with(|| LogicalLineSource::from_line(&row.line));
+        source.markdown_reply = !source.copy.as_ref().is_some_and(|copy| copy.code);
+    }
+    lines
+}
+
+/// An overlay can defer scrollback until the terminal palette has changed.
+/// Retain the same unconverted styles used for transcript selection and reflow.
+fn reply_scrollback(
+    cell: &dyn HistoryCell,
+    width: u16,
+    mode: HistoryRenderMode,
+) -> Vec<HyperlinkLine> {
+    match mode {
+        HistoryRenderMode::Rich => cell.transcript_hyperlink_lines(width),
+        HistoryRenderMode::Raw => plain_hyperlink_lines(cell.live_raw_lines()),
+    }
+}
+
+fn reply_colors(mut lines: Vec<HyperlinkLine>) -> Vec<HyperlinkLine> {
+    for row in &mut lines {
+        ReplyColors::paint(row, /*scrollback*/ false);
+    }
+    lines
+}
+
 impl HistoryCell for AgentMessageCell {
     fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
         visible_lines(self.display_hyperlink_lines(width))
     }
 
     fn display_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
+        reply_colors(self.transcript_hyperlink_lines(width))
+    }
+
+    fn scrollback_lines(&self, width: u16, mode: HistoryRenderMode) -> Vec<HyperlinkLine> {
+        reply_scrollback(self, width, mode)
+    }
+
+    fn retained_hyperlink_lines(&self, width: u16, _detailed: bool) -> Vec<HyperlinkLine> {
+        self.transcript_hyperlink_lines(width)
+    }
+
+    fn transcript_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
         let mut wrapped = Vec::new();
         for (index, line) in self.lines.iter().enumerate() {
             let initial_indent = if index == 0 && self.is_first_line {
@@ -571,11 +555,7 @@ impl HistoryCell for AgentMessageCell {
                     .subsequent_indent(subsequent_indent),
             ));
         }
-        wrapped
-    }
-
-    fn transcript_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
-        self.display_hyperlink_lines(width)
+        retained_reply(wrapped)
     }
 
     fn raw_lines(&self) -> Vec<Line<'static>> {
@@ -787,7 +767,7 @@ impl AgentMarkdownCell {
             };
             let mut lines = normalize_whitespace_only_hyperlink_lines(lines);
             crate::terminal_hyperlinks::bidi::prepare_message(&mut lines);
-            lines
+            retained_reply(lines)
         };
 
         if let Some(rendered_lines) = &self.rendered_lines {
@@ -808,7 +788,11 @@ impl HistoryCell for AgentMarkdownCell {
     }
 
     fn display_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
-        self.render_lines(width, crate::markdown_render::ListSpacing::AfterMultiline)
+        reply_colors(self.transcript_hyperlink_lines(width))
+    }
+
+    fn scrollback_lines(&self, width: u16, mode: HistoryRenderMode) -> Vec<HyperlinkLine> {
+        reply_scrollback(self, width, mode)
     }
 
     fn retained_hyperlink_lines(&self, width: u16, _detailed: bool) -> Vec<HyperlinkLine> {
@@ -816,7 +800,7 @@ impl HistoryCell for AgentMarkdownCell {
     }
 
     fn transcript_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
-        self.display_hyperlink_lines(width)
+        self.render_lines(width, crate::markdown_render::ListSpacing::AfterMultiline)
     }
 
     fn raw_lines(&self) -> Vec<Line<'static>> {
@@ -865,10 +849,18 @@ impl HistoryCell for StreamingAgentTailCell {
         visible_lines(self.display_hyperlink_lines(width))
     }
 
-    fn display_hyperlink_lines(&self, _width: u16) -> Vec<HyperlinkLine> {
+    fn display_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
+        reply_colors(self.transcript_hyperlink_lines(width))
+    }
+
+    fn retained_hyperlink_lines(&self, width: u16, _detailed: bool) -> Vec<HyperlinkLine> {
+        self.transcript_hyperlink_lines(width)
+    }
+
+    fn transcript_hyperlink_lines(&self, _width: u16) -> Vec<HyperlinkLine> {
         // Tail lines are already rendered at the controller's current stream width.
         // Re-wrapping them here can split table borders and produce malformed in-flight rows.
-        normalize_whitespace_only_hyperlink_lines(prefix_hyperlink_lines(
+        let lines = prefix_hyperlink_lines(
             self.lines.clone(),
             if self.is_first_line {
                 "• ".dim()
@@ -876,11 +868,8 @@ impl HistoryCell for StreamingAgentTailCell {
                 "  ".into()
             },
             "  ".into(),
-        ))
-    }
-
-    fn transcript_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
-        self.display_hyperlink_lines(width)
+        );
+        retained_reply(normalize_whitespace_only_hyperlink_lines(lines))
     }
 
     fn raw_lines(&self) -> Vec<Line<'static>> {
@@ -895,7 +884,7 @@ pub(crate) fn new_user_prompt(
     message: String,
     text_elements: Vec<TextElement>,
     local_image_paths: Vec<PathBuf>,
-    remote_image_urls: Vec<String>,
+    remote_image_urls: Vec<Arc<str>>,
 ) -> UserHistoryCell {
     UserHistoryCell {
         message,

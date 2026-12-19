@@ -17,11 +17,13 @@ use crate::bottom_pane::slash_commands::SlashCommandItem;
 use crate::bottom_pane::slash_commands::find_slash_command;
 use crate::goal_display::GOAL_USAGE;
 use crate::goal_files::GoalDraft;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlashCommandDispatchSource {
     Live,
     Queued,
+    QueuedPersistent,
 }
 
 struct PreparedSlashCommandArgs {
@@ -29,7 +31,7 @@ struct PreparedSlashCommandArgs {
     text_elements: Vec<TextElement>,
     pending_pastes: Vec<(String, String)>,
     local_images: Vec<LocalImageAttachment>,
-    remote_image_urls: Vec<String>,
+    remote_image_urls: Vec<Arc<str>>,
     mention_bindings: Vec<MentionBinding>,
     source: SlashCommandDispatchSource,
 }
@@ -49,6 +51,8 @@ impl ChatWidget {
     ) {
         self.bottom_pane.show_selection_view(SelectionViewParams {
             title: Some("Archive this session?".to_string()),
+            view_id: Some(crate::bottom_pane::ARCHIVE_CONFIRMATION_VIEW_ID),
+            require_full_confirmation: true,
             subtitle: Some(warning),
             footer_hint: Some(standard_popup_hint_line()),
             items: vec![
@@ -61,12 +65,12 @@ impl ChatWidget {
                 SelectionItem {
                     name: "Yes, archive".to_string(),
                     description: Some("Archive this session now".to_string()),
-                    actions: vec![Box::new(move |tx| {
+                    on_accept_key: Some(Box::new(move |tx, key| {
                         tx.send(match side_thread_id {
-                            Some(thread_id) => AppEvent::ArchiveSideThread(thread_id),
+                            Some(thread_id) => AppEvent::ArchiveSideThread { thread_id, key },
                             None => AppEvent::ArchiveCurrentThread,
                         });
-                    })],
+                    })),
                     dismiss_on_select: true,
                     ..Default::default()
                 },
@@ -83,7 +87,7 @@ impl ChatWidget {
     /// rule as normal text.
     pub(super) fn handle_slash_command_dispatch(&mut self, cmd: SlashCommand) {
         self.dispatch_command(cmd);
-        if cmd == SlashCommand::Goal {
+        if cmd == SlashCommand::Goal && !self.persistent_mode_available() {
             self.bottom_pane.drain_pending_submission_state();
         }
         self.bottom_pane.record_pending_slash_command_history();
@@ -231,6 +235,16 @@ impl ChatWidget {
         cmd: SlashCommand,
         source: SlashCommandDispatchSource,
     ) -> bool {
+        if matches!(cmd, SlashCommand::New | SlashCommand::Resume) {
+            // Only a started turn stays subscribed when navigating away.
+            let busy = self.turn_lifecycle.is_running_or_admitted() || self.review.is_review_mode;
+            let resumable =
+                self.is_agent_turn_running() && self.thread_id.is_some() && !self.config.ephemeral;
+            return self.has_pending_submission()
+                || self.pending_image_submission.is_some()
+                || (busy && !self.read_only_history && !resumable);
+        }
+
         if source == SlashCommandDispatchSource::Live && cmd.requires_dispatch_validation() {
             return self.is_user_turn_pending_or_running()
                 || (cmd == SlashCommand::Review
@@ -243,9 +257,7 @@ impl ChatWidget {
                 || (self.bottom_pane.is_task_running()
                     && (self.mcp_startup_status.is_none()
                         || self.input_queue.user_turn_pending_start))))
-            || (matches!(cmd, SlashCommand::Resume | SlashCommand::Cd)
-                && (self.input_queue.user_turn_pending_start
-                    || self.turn_lifecycle.agent_turn_running))
+            || (cmd == SlashCommand::Cd && self.input_queue.user_turn_pending_start)
             || (cmd == SlashCommand::Export && self.input_queue.suppress_queue_autosend)
     }
 
@@ -267,7 +279,10 @@ impl ChatWidget {
         if !self.ensure_side_command_allowed_outside_review(cmd) {
             return;
         }
-        if self.slash_command_blocked_by_active_task(cmd, source) {
+        // The full-screen picker stops polling for approvals. Named resumes skip it.
+        if self.slash_command_blocked_by_active_task(cmd, source)
+            || (cmd == SlashCommand::Resume && self.is_agent_turn_running())
+        {
             let message = format!(
                 "'/{}' is disabled while a task is in progress.",
                 cmd.command()
@@ -289,6 +304,11 @@ impl ChatWidget {
             self.bottom_pane
                 .set_composer_text(String::new(), Vec::new(), Vec::new());
             self.bottom_pane.drain_pending_submission_state();
+            if matches!(cmd, SlashCommand::New | SlashCommand::Resume)
+                && self.composer_is_vim_enabled()
+            {
+                self.bottom_pane.enable_vim_in_insert_mode();
+            }
         }
 
         match cmd {
@@ -458,6 +478,13 @@ impl ChatWidget {
             SlashCommand::Plan => {
                 self.apply_plan_slash_command();
             }
+            SlashCommand::Persistent => self.handle_persistent_command(cmd),
+            SlashCommand::Goal
+                if source != SlashCommandDispatchSource::Queued
+                    && self.persistent_mode_available() =>
+            {
+                self.handle_persistent_command(cmd);
+            }
             SlashCommand::Goal => {
                 if !self.config.features.enabled(Feature::Goals) {
                     return;
@@ -484,7 +511,10 @@ impl ChatWidget {
             }
             SlashCommand::Dot => self
                 .app_event_tx
-                .send(AppEvent::Dot(crate::dot::Event::Open(None))),
+                .send(AppEvent::Dot(crate::dot::Event::Open(
+                    /*target*/ None,
+                    crate::dot::OpenOrigin::Conversation,
+                ))),
             SlashCommand::Agents => {
                 self.app_event_tx.send(AppEvent::OpenAgentsOverview);
             }
@@ -694,31 +724,31 @@ impl ChatWidget {
                 }
             }
             SlashCommand::TestApproval => {
-                use std::collections::HashMap;
-
                 use crate::approval_events::ApplyPatchApprovalRequestEvent;
-                use crate::diff_model::FileChange;
+                use codex_app_server_protocol::PatchChangeKind;
 
                 self.on_apply_patch_approval_request(
                     "1".to_string(),
                     ApplyPatchApprovalRequestEvent {
                         call_id: "1".to_string(),
                         turn_id: "turn-1".to_string(),
-                        changes: HashMap::from([
-                            (
-                                PathBuf::from("/tmp/test.txt"),
-                                FileChange::Add {
-                                    content: "test".to_string(),
-                                },
-                            ),
-                            (
-                                PathBuf::from("/tmp/test2.txt"),
-                                FileChange::Update {
-                                    unified_diff: "+test\n-test2".to_string(),
+                        changes: vec![
+                            FileUpdateChange {
+                                path: "/tmp/test.txt".into(),
+                                path_uri: None,
+                                kind: PatchChangeKind::Add,
+                                diff: "test".into(),
+                            },
+                            FileUpdateChange {
+                                path: "/tmp/test2.txt".into(),
+                                path_uri: None,
+                                kind: PatchChangeKind::Update {
                                     move_path: None,
+                                    move_path_uri: None,
                                 },
-                            ),
-                        ]),
+                                diff: "+test\n-test2".into(),
+                            },
+                        ],
                         reason: None,
                         grant_root: Some(PathBuf::from("/tmp")),
                     },
@@ -830,7 +860,7 @@ impl ChatWidget {
         args: String,
         text_elements: Vec<TextElement>,
         mut local_images: Vec<LocalImageAttachment>,
-        mut remote_image_urls: Vec<String>,
+        mut remote_image_urls: Vec<Arc<str>>,
         mut mention_bindings: Vec<MentionBinding>,
         source: SlashCommandDispatchSource,
     ) -> UserMessage {
@@ -1054,19 +1084,8 @@ impl ChatWidget {
                     mention_bindings,
                     source,
                 );
-                if !plan_available
-                    || !self.is_session_configured()
-                    || self.current_model().trim().is_empty()
-                    || (!self.current_model_supports_images()
-                        && (!user_message.local_images.is_empty()
-                            || !user_message.remote_image_urls.is_empty()))
-                {
-                    const PLAN_PREFIX: &str = "/plan ";
-                    user_message.text.insert_str(0, PLAN_PREFIX);
-                    for element in &mut user_message.text_elements {
-                        element.byte_range.start += PLAN_PREFIX.len();
-                        element.byte_range.end += PLAN_PREFIX.len();
-                    }
+                if !plan_available || !self.is_session_configured() {
+                    user_message.prepend_prefix("/plan ");
                 }
                 if !plan_available {
                     self.restore_user_message_to_composer(user_message);
@@ -1077,10 +1096,17 @@ impl ChatWidget {
                     self.reasoning_header = None;
                     self.reasoning_summary_parts.clear();
                     self.set_status_header(String::from("Working"));
-                    self.submit_user_message_with_shell_escape_policy(
-                        user_message,
-                        ShellEscapePolicy::Disallow,
-                    );
+                    let (accepted, _) = self
+                        .submit_user_message_with_history_and_shell_escape_policy(
+                            user_message,
+                            UserMessageHistoryRecord::UserMessageText,
+                            ShellEscapePolicy::Disallow,
+                            UserMessageSource::InlinePlan,
+                        );
+                    if !accepted {
+                        // Leave the recovered draft's bindings and attachments intact.
+                        return;
+                    }
                 } else {
                     self.queue_user_message_with_options(
                         user_message,
@@ -1221,6 +1247,13 @@ impl ChatWidget {
             SlashCommand::Resume if !trimmed.is_empty() => {
                 self.app_event_tx
                     .send(AppEvent::ResumeSessionByIdOrName(args));
+                // A canceled switch leaves the following inputs on the original view.
+                if source == SlashCommandDispatchSource::Queued
+                    && self.has_queued_follow_up_messages()
+                {
+                    let hold = self.pause_input_for_resume_handoff();
+                    self.app_event_tx.send(AppEvent::ResumeQueuedInput(hold));
+                }
             }
             SlashCommand::Pets
                 if matches!(
@@ -1244,6 +1277,15 @@ impl ChatWidget {
         &mut self,
         queued_message: QueuedUserMessage,
     ) -> QueueDrain {
+        let source = if queued_message.action == QueuedInputAction::PersistentCommand {
+            if !self.persistent_mode_available() {
+                self.add_error_message("Persistent mode is no longer available.".into());
+                return QueueDrain::Continue;
+            }
+            SlashCommandDispatchSource::QueuedPersistent
+        } else {
+            SlashCommandDispatchSource::Queued
+        };
         let QueuedUserMessage {
             user_message,
             pending_pastes,
@@ -1279,9 +1321,12 @@ impl ChatWidget {
         }
 
         let service_tier_commands = self.current_model_service_tier_commands();
-        let Some(command) =
-            find_slash_command(name, self.builtin_command_flags(), &service_tier_commands)
-        else {
+        let mut flags = self.builtin_command_flags();
+        if source == SlashCommandDispatchSource::Queued {
+            // A catalog refresh must not turn a legacy command into a persistent alias.
+            flags.persistent_command_description = None;
+        }
+        let Some(command) = find_slash_command(name, flags, &service_tier_commands) else {
             self.add_info_message(
                 format!(
                     r#"Unrecognized command '/{name}'. Type "/" for a list of supported commands."#
@@ -1294,7 +1339,7 @@ impl ChatWidget {
         if rest.is_empty() {
             return match command {
                 SlashCommandItem::Builtin(cmd) => {
-                    self.dispatch_command_from_source(cmd, SlashCommandDispatchSource::Queued);
+                    self.dispatch_command_from_source(cmd, source);
                     self.queued_command_drain_result(cmd)
                 }
                 SlashCommandItem::ServiceTier(command) => {
@@ -1304,6 +1349,8 @@ impl ChatWidget {
             };
         }
 
+        // Literal prompts were separated at enqueue time. Keep queued goal
+        // objectives as commands even if the model catalog has since changed.
         if !command.supports_inline_args() {
             self.submit_user_message(UserMessage {
                 text,
@@ -1363,8 +1410,9 @@ impl ChatWidget {
             collaboration_modes_enabled: self.collaboration_modes_enabled(),
             connectors_enabled: self.connectors_enabled(),
             plugins_command_enabled: self.config.features.enabled(Feature::Plugins),
-            token_activity_command_enabled: self.has_codex_backend_auth,
+            token_activity_command_enabled: self.usage_command_available(),
             goal_command_enabled: self.config.features.enabled(Feature::Goals),
+            persistent_command_description: self.persistent_command_description(),
             pets_command_enabled: self.pets_enabled(),
             dots_enabled: self.config.features.enabled(Feature::TuiDots),
             service_tier_commands_enabled: !self.current_model_service_tier_commands().is_empty(),
@@ -1377,10 +1425,16 @@ impl ChatWidget {
     }
 
     fn ensure_usage_command_available(&mut self) -> bool {
-        if self.has_codex_backend_auth {
+        if self.usage_command_available() {
             return true;
         }
-        self.add_error_message(USAGE_CHATGPT_LOGIN_REQUIRED.to_string());
+        let message =
+            if self.requires_openai_auth && self.quota_source() == Some(RateLimitSource::Account) {
+                USAGE_CHATGPT_LOGIN_REQUIRED
+            } else {
+                "/usage is unavailable for this provider. Use /status to check usage."
+            };
+        self.add_error_message(message.to_string());
         false
     }
 
@@ -1428,6 +1482,10 @@ impl ChatWidget {
                     QueueDrain::Continue
                 }
             }
+            // Rejected mode commands won't open settings to restart the queue.
+            SlashCommand::Goal | SlashCommand::Persistent if self.active_side_conversation => {
+                QueueDrain::Continue
+            }
             SlashCommand::Feedback
             | SlashCommand::Warnings
             | SlashCommand::Export
@@ -1444,6 +1502,7 @@ impl ChatWidget {
             | SlashCommand::Presets
             | SlashCommand::Plan
             | SlashCommand::Goal
+            | SlashCommand::Persistent
             | SlashCommand::Side
             | SlashCommand::Btw
             | SlashCommand::Keymap
@@ -1479,7 +1538,9 @@ impl ChatWidget {
             "'/{}' is unavailable in side conversations. {SIDE_SLASH_COMMAND_UNAVAILABLE_HINT}",
             cmd.command()
         ));
-        if !cmd.requires_dispatch_validation() {
+        if !cmd.requires_dispatch_validation()
+            && !matches!(cmd, SlashCommand::Persistent | SlashCommand::Goal)
+        {
             self.bottom_pane.drain_pending_submission_state();
         }
         false

@@ -64,10 +64,11 @@ async fn experimental_mode_plan_is_ignored_on_startup() {
 
 #[tokio::test]
 async fn plugins_popup_loading_state_snapshot() {
-    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.set_feature_enabled(Feature::Plugins, /*enabled*/ true);
-
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
     chat.add_plugins_output();
+    let request_id =
+        assert_matches!(rx.try_recv(), Ok(AppEvent::CheckPlugins { request_id, .. }) => request_id);
 
     let popup = render_bottom_popup(&chat, /*width*/ 100);
     assert!(
@@ -75,6 +76,36 @@ async fn plugins_popup_loading_state_snapshot() {
         "expected /plugins to open in a loading state before the marketplace arrives, got:\n{popup}"
     );
     assert_chatwidget_snapshot!("plugins_popup_loading_state", popup);
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    chat.add_plugins_output();
+    assert!(rx.try_recv().is_err());
+    chat.on_plugins_checked(request_id, Ok(false));
+    assert!(!chat.has_active_view());
+    let cell = assert_matches!(rx.try_recv(), Ok(AppEvent::InsertHistoryCell(cell)) => cell);
+    assert!(
+        lines_to_single_string(&cell.display_lines(/*width*/ 80)).contains("Plugins are disabled.")
+    );
+
+    chat.add_plugins_output();
+    let request_id =
+        assert_matches!(rx.try_recv(), Ok(AppEvent::CheckPlugins { request_id, .. }) => request_id);
+    chat.defer_input_until_settings_applied();
+    chat.on_plugins_checked(request_id, Err("timed out".into()));
+    let cell = assert_matches!(rx.try_recv(), Ok(AppEvent::InsertHistoryCell(cell)) => cell);
+    insta::assert_snapshot!(
+        "plugins_check_failed",
+        lines_to_single_string(&cell.display_lines(/*width*/ 80))
+    );
+    assert_matches!(rx.try_recv(), Ok(AppEvent::SettingsSelectionClosed));
+
+    chat.add_plugins_output();
+    let request_id =
+        assert_matches!(rx.try_recv(), Ok(AppEvent::CheckPlugins { request_id, .. }) => request_id);
+    chat.invalidate_plugin_inventory();
+    chat.on_plugins_checked(request_id, Ok(true));
+    assert!(!chat.has_active_view());
+    assert_matches!(rx.try_recv(), Ok(AppEvent::SettingsSelectionClosed));
 }
 
 #[tokio::test]
@@ -3910,12 +3941,20 @@ async fn model_picker_refresh_preserves_dismissal_and_reasoning_submenu() {
 
 #[tokio::test]
 async fn model_picker_refresh_dismisses_empty_choices() {
-    for (explicit_all_models, reasoning_submenu) in
-        [(false, false), (true, false), (false, true), (true, true)]
-    {
+    for (explicit_all_models, reasoning_submenu, routing_refresh) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
         chat.thread_id = Some(ThreadId::new());
         let mut preset = get_available_model(&chat, "gpt-5.5");
+        if routing_refresh {
+            chat.clear_account_models(Some("openai"));
+            assert!(!chat.model_catalog.models().is_empty());
+        }
         chat.open_model_popup();
         if explicit_all_models {
             chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
@@ -3931,7 +3970,12 @@ async fn model_picker_refresh_dismisses_empty_choices() {
             preset.show_in_picker = false;
         }
         while rx.try_recv().is_ok() {}
-        apply_model_list_response(&mut chat, vec![preset]);
+        if routing_refresh {
+            apply_model_list_response(&mut chat, Vec::new());
+            assert!(chat.model_catalog.models().is_empty());
+        } else {
+            apply_model_list_response(&mut chat, vec![preset]);
+        }
         if reasoning_submenu {
             assert_eq!(render_bottom_popup(&chat, /*width*/ 80), before);
             chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
@@ -4628,10 +4672,47 @@ async fn feedback_selection_popup_snapshot() {
         std::iter::from_fn(|| rx.try_recv().ok())
             .any(|event| matches!(event, AppEvent::OpenFeedback))
     );
-    chat.open_feedback(crate::ThreadParamsMode::Embedded);
+    chat.open_feedback(crate::ThreadParamsMode::Embedded, /*share*/ None);
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert_chatwidget_snapshot!("feedback_selection_popup", popup);
+}
+
+#[tokio::test]
+async fn cloud_feedback_requires_rendering_each_disclosure_page_before_sharing() {
+    let (mut chat, mut events, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let id = ThreadId::new();
+    chat.thread_id = Some(id);
+    chat.open_feedback_consent(
+        /*share*/ None,
+        crate::app_event::FeedbackCategory::Bug,
+        crate::ThreadParamsMode::Cloud,
+    );
+    let mut pages = Vec::new();
+    for _ in 0..3 {
+        // Repeated presses between frames must not skip text or authorize sharing.
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('1'),
+            KeyCode::PageDown,
+            KeyCode::PageDown,
+        ] {
+            chat.handle_key_event(code.into());
+        }
+        assert!(!chat.no_modal_or_popup_active());
+        pages.push(super::helpers::render_bottom_popup_at_size(
+            &chat, /*width*/ 44, /*height*/ 4,
+        ));
+    }
+    assert_chatwidget_snapshot!("cloud_feedback_compact_consent", pages.join("\n\n"));
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event, AppEvent::OpenFeedbackNote {
+                consent: crate::app_event::FeedbackConsent::CloudHistory(thread), ..
+            } if thread == id
+        ))
+    );
 }
 
 #[tokio::test]
@@ -4639,14 +4720,19 @@ async fn feedback_stops_before_collecting_a_note_when_no_destination_is_availabl
     use crate::ThreadParamsMode;
 
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.open_feedback(ThreadParamsMode::Cloud);
+    chat.thread_id = None;
+    chat.open_feedback(ThreadParamsMode::Cloud, /*share*/ None);
     chat.config.feedback_enabled = false;
-    chat.open_feedback(ThreadParamsMode::Remote);
+    chat.thread_id = Some(ThreadId::new());
+    chat.open_feedback(ThreadParamsMode::Cloud, /*share*/ None);
+    chat.open_feedback(ThreadParamsMode::Remote, /*share*/ None);
 
     assert!(chat.bottom_pane.no_modal_or_popup_active());
     let messages = lines_to_single_string(&drain_insert_history(&mut rx).concat());
     insta::assert_snapshot!(messages.trim(), @"
-    • Feedback is unavailable in Cloud threads.
+    • Open a Cloud thread to send feedback.
+
+    • Feedback uploads are disabled, and saving a ZIP requires a local app server.
 
     • Feedback uploads are disabled, and saving a ZIP requires a local app server.
     ");
@@ -4654,10 +4740,24 @@ async fn feedback_stops_before_collecting_a_note_when_no_destination_is_availabl
 
 #[tokio::test]
 async fn feedback_upload_consent_popup_snapshot() {
-    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    use crate::app_event::FeedbackConsent;
+    use crate::app_event::FeedbackDestination;
 
+    let (mut chat, mut rx, _) = make_chatwidget_manual(/*model_override*/ None).await;
+    let target = crate::app_event::FeedbackShareTarget {
+        thread_id: ThreadId::new(),
+        turn_id: "turn-1".into(),
+        share: codex_app_server_protocol::FeedbackModelRequestShare {
+            user_id: "user".into(),
+            chatgpt_account_id: "workspace".into(),
+        },
+    };
+    chat.open_feedback(crate::ThreadParamsMode::Embedded, Some(target.clone()));
+    chat.turn_lifecycle.last_turn_id = Some("turn-2".into());
+    chat.handle_key_event(KeyCode::Char('1').into());
+    assert_matches!(rx.try_recv(), Ok(AppEvent::OpenFeedbackConsent { share: Some(pin), .. }) if pin == target);
     chat.show_selection_view(crate::bottom_pane::feedback_consent_params(
-        chat.app_event_tx.clone(),
+        Some(target.clone()),
         crate::app_event::FeedbackCategory::Bug,
         chat.current_rollout_path.clone(),
         Some("auto-review-rollout-thread-1.jsonl".to_string()),
@@ -4672,6 +4772,27 @@ async fn feedback_upload_consent_popup_snapshot() {
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert_chatwidget_snapshot!("feedback_upload_consent_popup", popup);
+    chat.handle_key_event(KeyCode::Char('2').into());
+    assert_matches!(
+        rx.try_recv(),
+        Ok(AppEvent::OpenFeedbackNote {
+            consent: FeedbackConsent::NoteOnly,
+            share: None,
+            ..
+        })
+    );
+    chat.open_feedback_note(
+        crate::app_event::FeedbackCategory::Bug,
+        FeedbackConsent::SessionLogs,
+        Some(target.clone()),
+        crate::bottom_pane::FeedbackAudience::External,
+        /*can_save*/ true,
+    );
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(rx.try_recv(), Ok(AppEvent::SubmitFeedback {
+        consent: FeedbackConsent::SessionLogs,
+        destination: FeedbackDestination::OpenAi(Some(pin)), ..
+    }) if pin == target);
 }
 
 #[tokio::test]
@@ -4679,7 +4800,7 @@ async fn feedback_good_result_consent_popup_includes_connectivity_diagnostics_fi
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
     chat.show_selection_view(crate::bottom_pane::feedback_consent_params(
-        chat.app_event_tx.clone(),
+        /*share*/ None,
         crate::app_event::FeedbackCategory::GoodResult,
         chat.current_rollout_path.clone(),
         Some("auto-review-rollout-thread-1.jsonl".to_string()),

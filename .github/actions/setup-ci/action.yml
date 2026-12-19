@@ -12,31 +12,17 @@ runs:
   using: composite
   steps:
     # setup-ci expects either this step or the Unix fallback below to define
-    # CI_BUILD_ROOT. Windows uses a Dev Drive because Cargo and Bazel
+    # CI_BUILD_ROOT. Windows puts it on a Dev Drive because Cargo and Bazel
     # spend significant time reading and writing build/cache trees.
     - name: Configure Dev Drive (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
       run: ./.github/scripts/setup-dev-drive.ps1
 
-    - name: Enable segment heap (Windows)
-      if: runner.os == 'Windows'
-      shell: pwsh
-      run: reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Segment Heap' /v Enabled /t REG_DWORD /d 1 /f
-
     - name: Configure CI build root (Unix)
       if: runner.os != 'Windows'
       shell: bash
       run: echo "CI_BUILD_ROOT=$HOME/.cache/codex-ci" >> "$GITHUB_ENV"
-
-    - name: Enable unprivileged user namespaces (Linux)
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        sudo sysctl -w kernel.unprivileged_userns_clone=1
-        if sudo sysctl -a 2>/dev/null | grep -q '^kernel.apparmor_restrict_unprivileged_userns'; then
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-        fi
 
     - name: Configure CI build paths
       id: configure_ci_build_paths
@@ -67,7 +53,6 @@ runs:
         echo "cargo-target-dir=$cargo_target_dir" >> "$GITHUB_OUTPUT"
 
         {
-          echo "CODEX_REPO_ROOT=$GITHUB_WORKSPACE"
           echo "BAZEL_OUTPUT_BASE=$bazel_output_base"
           echo "BAZEL_OUTPUT_USER_ROOT=$bazel_output_user_root"
           echo "BAZEL_REPOSITORY_CACHE=$bazel_repository_cache"
@@ -82,53 +67,12 @@ runs:
       run: echo "CARGO_NET_GIT_FETCH_WITH_CLI=true" >> "$GITHUB_ENV"
 
     - name: Install DotSlash
-      shell: bash
-      run: |
-        set -euo pipefail
-        version=v0.5.9
-        case "$RUNNER_OS/$RUNNER_ARCH" in
-          Linux/X64)
-            platform=ubuntu-22.04.x86_64
-            sha256=ba6b6908c69db8264efdb8ee32f4906284ea3b77247c611339b5f60160cc5691 ;;
-          Linux/ARM64)
-            platform=ubuntu-22.04.arm64
-            sha256=6e358adfd2125ab3f49967107a60a2683231d4f07f0e136735328fa1f21809b2 ;;
-          macOS/X64|macOS/ARM64)
-            platform=macos
-            sha256=67963df97f5ce512f900a85950add6e883722c3460ee5d752a6e62665fd2f986 ;;
-          Windows/X64)
-            platform=windows
-            sha256=c925840a9bf9105a187cd120278cb023c51dac0cecb3234855152422751b7b41 ;;
-          Windows/ARM64)
-            platform=windows-arm64
-            sha256=43d49d3472808738993ccf95a36dda8cc2869996d9a397bb02bde1e39b16146b ;;
-          *) echo "Unsupported DotSlash runner: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
-        esac
-        asset="dotslash-$platform.$version.tar.gz"
-        destination="$RUNNER_TEMP/install-dotslash/bin"
-        mkdir -p "$destination"
-        cd "$RUNNER_TEMP"
-        curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
-          "https://github.com/facebook/dotslash/releases/download/$version/$asset" --output "$asset"
-        if [[ "$RUNNER_OS" == macOS ]]; then
-          echo "$sha256  $asset" | shasum -a 256 --check
-        else
-          echo "$sha256  $asset" | sha256sum --check
-        fi
-        tar xzf "$asset" -C install-dotslash/bin
-        "$destination/dotslash" --version
-        echo "$destination" >> "$GITHUB_PATH"
+      uses: facebook/install-dotslash@1e4e7b3e07eaca387acb98f1d4720e0bee8dbb6a # v2
 
     - name: Install just
-      if: runner.os != 'Windows'
-      uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2.87.21
+      uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532 # v2.62.49
       with:
         tool: just@1.51.0
-
-    - name: Install just (Windows)
-      if: runner.os == 'Windows'
-      shell: pwsh
-      run: ./.github/scripts/install-just-windows.ps1
 
     # Some integration tests spawn DotSlash from a stable system path rather
     # than inheriting the action-local PATH entry.

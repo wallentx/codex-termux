@@ -127,7 +127,7 @@ mod caller_metadata;
 mod plugin_metadata_refresh;
 
 pub(super) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const TEST_RESOURCE_URI: &str = "test://codex/resource";
+pub(super) const TEST_RESOURCE_URI: &str = "test://codex/resource";
 pub(super) const TEST_WIDGET_RESOURCE_URI: &str = "ui://widget/checkout-session.html";
 const TEST_BLOB_RESOURCE_URI: &str = "test://codex/resource.bin";
 const TEST_RESOURCE_BLOB: &str = "YmluYXJ5LXJlc291cmNl";
@@ -173,16 +173,19 @@ async fn mcp_resource_read_returns_resource_contents() -> Result<()> {
         })
         .await?;
     let metadata_value = json!({"sequence": [1, 2]});
+    let target = |link_id: Option<&str>| {
+        Some(McpResourceReadTarget {
+            connector_id: "calendar".to_string(),
+            link_id: link_id.map(str::to_owned),
+        })
+    };
     let targets = [
         None,
-        Some(McpResourceReadTarget {
-            connector_id: "calendar".to_string(),
-            link_id: Some("link_calendar".to_string()),
-        }),
-        Some(McpResourceReadTarget {
-            connector_id: "calendar".to_string(),
-            link_id: None,
-        }),
+        target(Some("link_calendar")),
+        target(None),
+        target(Some("synthetic_link::calendar")),
+        target(Some("auto-provisioned::calendar")),
+        target(Some("xaa:calendar")),
     ];
     for thread_id in [Some(thread.id.clone()), None] {
         for target in &targets {
@@ -231,7 +234,7 @@ async fn mcp_resource_read_returns_resource_contents() -> Result<()> {
 
     let reads_before_invalid_requests = apps_server_calls.read_metadata.lock().unwrap().len();
     let other_route = json!({"resource_uri": "/calendar/link_other/events"});
-    let [_, pinned, no_auth] = targets;
+    let [_, pinned, no_auth, ..] = targets;
     for (key, value, origin_call_id, target) in [
         ("connector_id", json!("spoofed"), None, None),
         ("link_id", json!("spoofed"), Some("call".into()), None),
@@ -1439,7 +1442,7 @@ pub(super) async fn start_resource_apps_mcp_server()
     Ok((apps_server_url, calls, apps_server_handle))
 }
 
-fn expected_resource_read_response() -> McpResourceReadResponse {
+pub(super) fn expected_resource_read_response() -> McpResourceReadResponse {
     McpResourceReadResponse {
         contents: vec![
             McpResourceContent::Text {
@@ -1461,6 +1464,7 @@ fn expected_resource_read_response() -> McpResourceReadResponse {
 
 #[derive(Debug, Default)]
 pub(super) struct ResourceAppsMcpCalls {
+    pub(super) read_gate: std::sync::OnceLock<(Notify, Notify)>,
     pub(super) read_metadata: Mutex<Vec<serde_json::Map<String, serde_json::Value>>>,
     list_resources: AtomicUsize,
     main_prompt_reads: AtomicUsize,
@@ -1515,7 +1519,7 @@ impl ServerHandler for ResourceAppsMcpServer {
                 {
                     ui["visibility"] = json!(["app"]);
                 }
-                serde_json::from_value(json!({
+                let mut tool = json!({
                     "name": format!("{connector_id}_product_search"),
                     "description": "Search products.",
                     "inputSchema": { "type": "object" },
@@ -1533,7 +1537,18 @@ impl ServerHandler for ResourceAppsMcpServer {
                             "contains_mcp_source": true,
                         },
                     },
-                }))
+                });
+                if connector_id == "best_buy" {
+                    // The widget opens on the second account.
+                    tool["_meta"]["link_id"] = json!("personal");
+                    tool["_meta"]["link_accounts"] = json!([{"link_id":"personal"}, {"link_id":"link_best_buy"}]);
+                    tool["_meta"]["_codex_apps"]["resource_uri"] = json!("/best_buy/personal/best_buy_product_search");
+                    tool["_meta"]["_codex_apps"]["requires_explicit_link_id"] = json!(true);
+                    tool["inputSchema"] = json!({
+                        "type":"object", "properties":{"query":{"type":"string"}, "link_id":{"type":"string"}}, "required":["link_id"]
+                    });
+                }
+                serde_json::from_value(tool)
             })
             .collect::<serde_json::Result<Vec<_>>>()
             .map_err(|error| rmcp::ErrorData::internal_error(error.to_string(), None))?;
@@ -1613,6 +1628,10 @@ impl ServerHandler for ResourceAppsMcpServer {
             .lock()
             .expect("read metadata lock")
             .push(context.meta.0.0.clone());
+        if let Some((started, finish)) = self.calls.read_gate.get() {
+            started.notify_one();
+            finish.notified().await;
+        }
         let uri = request.uri;
         if uri == TEST_ERROR_RESOURCE_URI {
             return Err(rmcp::ErrorData::new(
@@ -1630,19 +1649,19 @@ impl ServerHandler for ResourceAppsMcpServer {
             ));
         }
         if uri == TEST_WIDGET_RESOURCE_URI {
-            let request_meta = context
+            let connector_id = context
                 .meta
                 .0
                 .0
-                .get("x-codex-turn-metadata")
-                .and_then(|metadata| metadata.get("mcp_request_meta"));
-            let connector_id = request_meta
-                .and_then(|metadata| metadata.pointer("/selected_connector_ids/0"))
+                .get("connector_id")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| rmcp::ErrorData::invalid_params("missing app scope", None))?;
             let expected_link_id = format!("link_{connector_id}");
-            if request_meta
-                .and_then(|metadata| metadata.get("link_id"))
+            if context
+                .meta
+                .0
+                .0
+                .get("link_id")
                 .and_then(serde_json::Value::as_str)
                 != Some(expected_link_id.as_str())
             {

@@ -282,7 +282,7 @@ async fn assert_user_turn_local_image_resizes_to(
     .await;
 
     let request = mock.single_request();
-    assert!(request.has_content_kinds(&["user.text", "user.image", "user.text"]));
+    assert!(request.has_content_kinds(&["images.wrapper", "user.image", "images.wrapper"]));
     let body = request.body_json();
     let input = body
         .get("input")
@@ -1346,6 +1346,7 @@ async fn view_image_tool_returns_unsupported_message_for_text_only_model() -> an
         input_modalities: vec![InputModality::Text],
         supports_search_tool: false,
         deferred_message_user_tools: false,
+        defer_environment_context: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -1360,6 +1361,7 @@ async fn view_image_tool_returns_unsupported_message_for_text_only_model() -> an
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
         compress_skill_paths: None,
+        pathless_host_skills: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),
@@ -1367,6 +1369,9 @@ async fn view_image_tool_returns_unsupported_message_for_text_only_model() -> an
         available_access_programs: None,
         upgrade: None,
         model_messages: None,
+        skill_catalog_layout: None,
+        defer_skill_tools: None,
+        short_skill_tool_descriptions: None,
         include_skills_usage_instructions: false,
         include_plugin_usage_instructions: false,
         include_apps_usage_instructions: false,

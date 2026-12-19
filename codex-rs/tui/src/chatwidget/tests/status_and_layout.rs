@@ -206,6 +206,7 @@ async fn daybreak_refusal_offers_enable_for_the_next_turn() {
         ("Overview", &long_prompt, false),
         ("Recovery", "Explain access", false),
         ("Enable Daybreak", "Explain access", false),
+        ("Switch to Sol and enable Daybreak", "Explain access", false),
         ("Overview", "Explain access", true),
     ] {
         handle_turn_started(&mut chat, "recourse");
@@ -244,13 +245,15 @@ async fn daybreak_refusal_offers_enable_for_the_next_turn() {
         std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
             event,
             AppEvent::OpenFeedbackConsent {
+                share: None,
                 category: crate::app_event::FeedbackCategory::SafetyCheck
             }
         ))
     );
     chat.open_feedback_consent(
+        /*share*/ None,
         crate::app_event::FeedbackCategory::SafetyCheck,
-        /*can_save*/ true,
+        crate::ThreadParamsMode::Embedded,
     );
     assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Include logs and session history?"));
     chat.handle_key_event(KeyCode::Esc.into());
@@ -293,7 +296,10 @@ async fn daybreak_refusal_offers_enable_for_the_next_turn() {
     let pending = chat.safety_recourse.take();
     assert!(chat.daybreak_account_eligible());
     assert!(chat.daybreak_enabled);
-    assert_eq!(chat.cyber_policy_notice(), crate::daybreak::Notice::Enabled);
+    {
+        let _save = chat.model_catalog.provider_write.try_lock().unwrap();
+        assert_eq!(chat.cyber_policy_notice(), crate::daybreak::Notice::Enabled);
+    }
     assert!(safety_recourse::render_failure(&mut chat, pending, &error));
     let cells = drain_insert_history(&mut events);
     let notices = cells
@@ -317,28 +323,31 @@ async fn daybreak_refusal_offers_enable_for_the_next_turn() {
         daybreak_availability: Default::default(),
         cyber: vec![codex_protocol::turn_input::CyberAccessProgram::Standard],
     });
-    set_test_model_catalog(&mut chat, vec![astra]);
+    set_test_model_catalog(&mut chat, vec![astra.clone()]);
     chat.set_model("gpt-6-astra");
-    handle_turn_started(&mut chat, "astra-recourse");
-    safety_recourse::on_metadata(
-        &mut chat,
-        codex_app_server_protocol::TurnModerationMetadataNotification {
-            thread_id: thread_id.to_string(),
-            turn_id: "astra-recourse".into(),
-            metadata: json!({"safety_recourse": {
-                "schema_version": 1, "domain": "cyber", "source": "user_request",
-                "source_message": {"id":"1", "kind":"ordinary_message", "role":"user"},
-                "topic": "unauthorized_account_or_system_access",
-                "suggestions": [
-                    {"label": "Overview", "prompt_text": "Explain access"},
-                    {"label": "Recovery", "prompt_text": "Explain account recovery"},
-                    {"label": "Prevention", "prompt_text": "Explain account protection"}
-                ]
-            }}),
-        },
-    );
-    let pending = chat.safety_recourse.take();
-    assert!(safety_recourse::render_failure(&mut chat, pending, &error));
+    let render_astra_recourse = |chat: &mut ChatWidget, filtered: bool| {
+        handle_turn_started(chat, "astra-recourse");
+        safety_recourse::on_metadata(
+            chat,
+            codex_app_server_protocol::TurnModerationMetadataNotification {
+                thread_id: thread_id.to_string(),
+                turn_id: "astra-recourse".into(),
+                metadata: json!({"safety_recourse": {
+                    "schema_version": 1, "domain": "cyber", "source": "user_request",
+                    "source_message": {"id":"1", "kind":"ordinary_message", "role":"user"},
+                    "topic": "unauthorized_account_or_system_access",
+                    "suggestions": [
+                        {"label": "Overview", "prompt_text": "Explain access"},
+                        {"label": if filtered { "Overview" } else { "Recovery" }, "prompt_text": "Explain account recovery"},
+                        {"label": if filtered { "Overview" } else { "Prevention" }, "prompt_text": "Explain account protection"}
+                    ]
+                }}),
+            },
+        );
+        let pending = chat.safety_recourse.take();
+        assert!(safety_recourse::render_failure(chat, pending, &error));
+    };
+    render_astra_recourse(&mut chat, /*filtered*/ false);
     let cells = drain_insert_history(&mut events);
     let notices = cells
         .iter()
@@ -354,6 +363,52 @@ async fn daybreak_refusal_offers_enable_for_the_next_turn() {
     assert!(picker.contains("Overview"));
     assert!(!picker.contains("Enable Daybreak"));
     chat.handle_key_event(KeyCode::Esc.into());
+
+    let mut sol = daybreak.clone();
+    sol.display_name = "Sol".into();
+    sol.model_specialty = None;
+    sol.show_in_picker = true;
+    set_test_model_catalog(&mut chat, vec![astra, sol]);
+    render_astra_recourse(&mut chat, /*filtered*/ false);
+    assert_chatwidget_snapshot!(
+        "daybreak_recourse_switch_model",
+        render_bottom_popup(&chat, /*width*/ 80)
+    );
+    chat.handle_key_event(KeyCode::Esc.into());
+    render_astra_recourse(&mut chat, /*filtered*/ true);
+    let picker = render_bottom_popup(&chat, /*width*/ 80);
+    assert!(picker.contains("Turn on Daybreak for this chat?"));
+    assert!(picker.contains("1. Switch to Sol and enable Daybreak"));
+    assert!(!picker.contains("rewrite"));
+    chat.handle_key_event(KeyCode::Esc.into());
+    {
+        let _save = chat.model_catalog.provider_write.try_lock().unwrap();
+        assert_eq!(chat.cyber_policy_notice(), crate::daybreak::Notice::Astra);
+    }
+    chat.on_cyber_policy_error();
+    let cells = drain_insert_history(&mut events);
+    assert_chatwidget_snapshot!(
+        "daybreak_refusal_switch_model",
+        format!(
+            "{}\n{}",
+            lines_to_single_string(cells.last().unwrap()),
+            render_bottom_popup(&chat, /*width*/ 80)
+        )
+    );
+    chat.handle_key_event(KeyCode::Esc.into());
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::SwitchToDaybreakModel { .. }))
+    );
+    chat.on_cyber_policy_error();
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event, AppEvent::SwitchToDaybreakModel { thread_id: id, model }
+                if id == thread_id && model == daybreak.model
+        ))
+    );
+    assert!(ops.try_recv().is_err());
 
     set_test_model_catalog(&mut chat, vec![daybreak]);
     chat.set_model("gpt-5.6-sol");
@@ -2516,6 +2571,34 @@ async fn workspace_owner_limit_states_render_state_specific_messages() {
 }
 
 #[tokio::test]
+async fn gateway_spend_limit_keeps_guidance_despite_stale_workspace_state() {
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let mut limits = snapshot(/*percent*/ 100.0);
+    limits.rate_limit_reached_type = Some(RateLimitReachedType::WorkspaceOwnerUsageLimitReached);
+    chat.on_rate_limit_snapshot(Some(limits));
+
+    handle_error(
+        &mut chat,
+        "Ask in \x1b[31m#ai-access\x1b[0m or visit https://example.com/budget?team=a&b=2\nThen request access.",
+        Some(CodexErrorInfo::GatewaySpendLimitExceeded),
+    );
+
+    let mut terminal =
+        Terminal::new(TestBackend::new(/*width*/ 80, /*height*/ 2)).expect("terminal");
+    while let Ok(event) = rx.try_recv() {
+        if let AppEvent::InsertHistoryCell(cell) = event {
+            terminal
+                .draw(|frame| cell.render(frame.area(), frame.buffer_mut()))
+                .expect("render gateway error");
+        }
+    }
+    insta::assert_snapshot!(terminal.backend().to_string(), @r#"
+    "■ Ask in #ai-access or visit https://example.com/budget?team=a&b=2              "
+    "Then request access.                                                            "
+    "#);
+}
+
+#[tokio::test]
 async fn academic_researchers_usage_limit_renders_admin_guidance() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let error = codex_protocol::error::UsageLimitReachedError {
@@ -2877,7 +2960,11 @@ fn start_active_goal_turn(chat: &mut ChatWidget) -> ThreadId {
     thread_id
 }
 
-fn update_thread_goal(chat: &mut ChatWidget, thread_id: ThreadId, status: AppThreadGoalStatus) {
+pub(super) fn update_thread_goal(
+    chat: &mut ChatWidget,
+    thread_id: ThreadId,
+    status: AppThreadGoalStatus,
+) {
     let mut goal = test_thread_goal(
         status,
         /*token_budget*/ Some(50_000),
@@ -3534,6 +3621,48 @@ async fn status_widget_and_approval_modal_snapshot() {
     assert_chatwidget_snapshot!(
         "status_widget_and_approval_modal",
         normalized_backend_snapshot(terminal.backend())
+    );
+
+    // An IME can display marked text at the hidden cursor. Both the full approval
+    // and a later indicator-only update must leave it in the spacer above the hints.
+    let mut terminal =
+        crate::custom_terminal::Terminal::with_options(VT100Backend::new(width, height))
+            .expect("terminal");
+    let area = Rect::new(/*x*/ 0, /*y*/ 0, width, height);
+    terminal.set_viewport_area(area);
+    for indicator in ["◦", "•"] {
+        terminal
+            .draw(|frame| {
+                chat.render(area, frame.buffer_mut());
+                frame.buffer[(0, 0)].set_symbol(indicator);
+                chat.park_approval_cursor(frame, area);
+            })
+            .expect("draw approval");
+        let screen = terminal.backend().vt100().screen();
+        assert!(screen.hide_cursor());
+        assert_eq!(screen.cursor_position(), (height - 2, 1));
+    }
+
+    // The clipped fullscreen header leaves just two columns for a wide character.
+    let compact = Rect::new(
+        /*x*/ 0,
+        height - 2,
+        /*width*/ 8,
+        /*height*/ 2,
+    );
+    terminal.set_viewport_area(compact);
+    terminal
+        .draw(|frame| {
+            chat.bottom_pane_renderable(Default::default())
+                .render(compact, frame.buffer_mut());
+            chat.park_approval_cursor(frame, compact);
+        })
+        .expect("draw compact approval");
+    let screen = terminal.backend().vt100().screen();
+    assert!(screen.hide_cursor());
+    assert_eq!(
+        screen.cursor_position(),
+        (compact.top(), compact.right() - 2)
     );
 }
 
@@ -6567,6 +6696,7 @@ async fn chatwidget_exec_and_status_layout_vt100_snapshot() {
         AppServerThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: "c1".into(),
             command: codex_shell_command::parse_command::shlex_join(&command),
             cwd: cwd.clone().into(),
@@ -6586,6 +6716,7 @@ async fn chatwidget_exec_and_status_layout_vt100_snapshot() {
         AppServerThreadItemPayload::CommandExecution {
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             id: "c1".into(),
             command: codex_shell_command::parse_command::shlex_join(&command),
             cwd: cwd.into(),

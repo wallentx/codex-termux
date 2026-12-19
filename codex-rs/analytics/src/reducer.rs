@@ -165,6 +165,7 @@ use codex_git_utils::SanitizedGitUrl;
 use codex_git_utils::get_git_origin_url;
 use codex_git_utils::get_git_repo_root;
 use codex_login::default_client::originator;
+use codex_protocol::approvals::SANDBOX_RETRY_APPROVAL_PREFIX;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
@@ -173,6 +174,7 @@ use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::items::is_safe_plugin_relative_path;
 use codex_protocol::mcp::is_node_repl_backed_connector;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SkillScope;
 use codex_protocol::protocol::ThreadSource;
@@ -1850,15 +1852,20 @@ impl AnalyticsReducer {
                         .and_then(|network| network.enabled)
                         .unwrap_or(false);
                 let requested_additional_permissions = params.additional_permissions.is_some();
+                let is_retry = params
+                    .approval_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(SANDBOX_RETRY_APPROVAL_PREFIX));
                 let trigger = if is_stdin_review {
                     ReviewTrigger::Initial
                 } else if params.kind != CommandExecutionApprovalKind::HumanCommand
                     && params.approval_id.is_some()
+                    && !is_retry
                 {
                     ReviewTrigger::ExecveIntercept
                 } else if requested_network_access {
                     ReviewTrigger::NetworkPolicyDenial
-                } else if requested_additional_permissions {
+                } else if is_retry || requested_additional_permissions {
                     ReviewTrigger::SandboxDenial
                 } else {
                     ReviewTrigger::Initial
@@ -3176,6 +3183,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
         ThreadItemPayload::CommandExecution {
             id,
             sandbox_type,
+            executor_environment_id,
             plugin_id,
             script_path,
             source,
@@ -3210,6 +3218,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 CodexCommandExecutionEventRequest {
                     event_type: "codex_command_execution_event",
                     event_params: CodexCommandExecutionEventParams {
+                        executor_environment_id: executor_environment_id.clone(),
                         sandbox_backend: sandbox_type
                             .map(|sandbox| sandbox.as_metric_tag().to_string()),
                         model_slug: model_context.map(|context| context.model_slug.clone()),
@@ -3490,7 +3499,8 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                     event_params: CodexImageGenerationEventParams {
                         base,
                         revised_prompt_present: item.revised_prompt.is_some(),
-                        saved_path_present: item.saved_path.is_some(),
+                        saved_path_present: item.saved_path.is_some()
+                            || item.saved_path_uri.is_some(),
                         transparent_background: item.transparent_background,
                         imagegen_request_id: item.imagegen_request_id.clone(),
                         generation_id: item.generation_id.clone(),
@@ -3922,8 +3932,12 @@ fn file_change_counts(changes: &[codex_app_server_protocol::FileUpdateChange]) -
         match &change.kind {
             PatchChangeKind::Add => counts.add += 1,
             PatchChangeKind::Delete => counts.delete += 1,
-            PatchChangeKind::Update { move_path: Some(_) } => counts.move_ += 1,
-            PatchChangeKind::Update { move_path: None } => counts.update += 1,
+            PatchChangeKind::Update {
+                move_path: Some(_), ..
+            } => counts.move_ += 1,
+            PatchChangeKind::Update {
+                move_path: None, ..
+            } => counts.update += 1,
         }
     }
     counts
@@ -4052,6 +4066,7 @@ fn codex_turn_event_params(
         guardian_v2_enabled,
         multi_agent_version,
         sandbox_network_access,
+        windows_mxc_opt_out,
         collaboration_mode,
         personality,
         workspace_kind,
@@ -4132,10 +4147,17 @@ fn codex_turn_event_params(
             .map(|value| value.to_string())
             .unwrap_or_else(|| "default".to_string()),
         approval_policy: approval_policy.to_string(),
+        granular_approval_config: match approval_policy {
+            AskForApproval::Granular(config) => Some(config),
+            AskForApproval::UnlessTrusted | AskForApproval::OnRequest | AskForApproval::Never => {
+                None
+            }
+        },
         approvals_reviewer: approvals_reviewer.to_string(),
         guardian_v2_enabled,
         multi_agent_version,
         sandbox_network_access,
+        windows_mxc_opt_out,
         collaboration_mode: Some(collaboration_mode_mode(collaboration_mode)),
         personality: personality_mode(personality),
         workspace_kind,
@@ -4322,6 +4344,7 @@ mod tests {
     use codex_protocol::permissions::FileSystemSandboxPolicy;
     use codex_protocol::permissions::NetworkSandboxPolicy;
     use pretty_assertions::assert_eq;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn pending_classifications_evict_oldest_and_clean_up() {
@@ -4500,7 +4523,7 @@ mod tests {
                 text: "ok".to_string(),
             },
             DynamicToolCallOutputContentItem::InputImage {
-                image_url: "data:image/png;base64,AAA".to_string(),
+                image_url: Arc::from("data:image/png;base64,AAA"),
             },
             DynamicToolCallOutputContentItem::InputAudio {
                 audio_url: "data:audio/wav;base64,YXVkaW8=".to_string(),

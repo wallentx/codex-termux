@@ -377,7 +377,7 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
     let content_items = vec![
         DynamicToolCallOutputContentItem::InputText { text: text.clone() },
         DynamicToolCallOutputContentItem::InputImage {
-            image_url: data_url_from_bytes("image/png", &png.into_inner()),
+            image_url: Arc::from(data_url_from_bytes("image/png", &png.into_inner())),
         },
     ];
     let response = DynamicToolResponse {
@@ -1161,6 +1161,8 @@ async fn active_model_switch_updates_core_context_from_captured_settings(
                     (initial_model || destination_has_guidance).then(|| ModelTokenBudgetConfig {
                     enabled: false,
                     use_history_notes_extension: false,
+                    history_notes_tools_in_code_mode: false,
+                    history_notes_api_version: None,
                     reminder_threshold_tokens: if initial_model { 8_000 } else { 2_000 },
                     reminder_message_template: format!(
                         "Reminder for {slug}: {{n_remaining}} tokens remain."
@@ -3109,7 +3111,7 @@ impl ToolLifecycleContributor for SettingsEcho {
                 && input.tool_name.name == "extension_settings"
             {
                 *self.sampling_model.lock().expect("sampling model lock") =
-                    Some(input.sampling_model.to_owned());
+                    Some(input.sampling_model.slug.clone());
             }
         })
     }
@@ -3296,8 +3298,12 @@ async fn captured_step_controls_mcp_resource_output() -> Result<()> {
     let test = direct_tool_settings_test()
         .with_config(move |config| {
             for model in &mut config.model_catalog.as_mut().expect("models").models {
+                model.supports_search_tool = false;
                 model.truncation_policy =
                     TruncationPolicyConfig::bytes(if model.slug == MODEL_B { 80 } else { 8_000 });
+                model
+                    .experimental_supported_tools
+                    .push("deferred_mcp_resource_tools".to_string());
                 model
                     .model_messages
                     .as_mut()
@@ -3349,13 +3355,10 @@ async fn captured_step_controls_mcp_resource_output() -> Result<()> {
             .iter()
             .map(|request| {
                 let body = request.body_json();
-                let tool = body["tools"]
-                    .as_array()
-                    .expect("request tools")
-                    .iter()
-                    .find(|tool| tool["name"] == "read_mcp_resource")
+                let tool = request
+                    .tool_by_name("mcp_utils", "read_mcp_resource")
                     .expect("resource tool");
-                (body["model"].clone(), tool.clone())
+                (body["model"].clone(), tool)
             })
             .collect::<Vec<_>>(),
         [MODEL_A, MODEL_B, MODEL_B]

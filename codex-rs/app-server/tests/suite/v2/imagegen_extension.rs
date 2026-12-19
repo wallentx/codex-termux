@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -14,6 +15,8 @@ use codex_app_server_protocol::ImageGenerationInputImage;
 use codex_app_server_protocol::ImageGenerationItem;
 use codex_app_server_protocol::ImageReference as V2ImageReference;
 use codex_app_server_protocol::ItemCompletedNotification;
+use codex_app_server_protocol::SandboxMode;
+use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
@@ -22,14 +25,17 @@ use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::Turn;
+use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_features::Feature;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use core_test_support::is_remote_test_environment;
 use core_test_support::responses;
 use core_test_support::skip_if_remote;
+use core_test_support::skip_if_wine_exec;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use sha2::Digest;
@@ -208,10 +214,19 @@ async fn standalone_image_generation_returns_saved_path_hint_to_model(
     assert_eq!(
         image,
         GeneratedImageRef::Inline {
-            result: result.to_string(),
+            result: Arc::from(result),
         }
     );
     assert_eq!(transparent_background, Some(false));
+    let saved_path = saved_path
+        .to_inferred_abs_path()
+        .context("expected local output")?;
+    let expected_codex_home = AbsolutePathBuf::try_from(codex_home.path().canonicalize()?)?;
+    assert!(
+        saved_path
+            .as_path()
+            .starts_with(expected_codex_home.join("generated_images"))
+    );
     assert_eq!(
         std::fs::read(&saved_path)?,
         base64::engine::general_purpose::STANDARD.decode(result)?
@@ -353,6 +368,7 @@ async fn transparent_image_preserves_output_metadata_and_persisted_history(
             arguments["referenced_image_paths"] = json!([path]);
             mount_image_edit_response(&server).await;
             vec![ImageGenerationInputImage {
+                path_uri: None,
                 path: path.into(),
                 sha256: format!("{:x}", Sha256::digest(TINY_PNG_BYTES)),
             }]
@@ -390,7 +406,7 @@ async fn transparent_image_preserves_output_metadata_and_persisted_history(
         .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
-    start_image_generation_turn(&mut mcp, ThreadStartParams::default()).await?;
+    start_image_generation_turn(&mut mcp, image_blob_thread_params()).await?;
 
     let completed = timeout(
         DEFAULT_READ_TIMEOUT,
@@ -402,33 +418,27 @@ async fn transparent_image_preserves_output_metadata_and_persisted_history(
         mcp.read_stream_until_notification_message("turn/completed"),
     )
     .await??;
-    let thread_id = completed.thread_id.clone();
-    let ThreadItemPayload::ImageGeneration(ImageGenerationItem {
-        status,
-        image,
-        transparent_background,
-        input_images,
-        image_metadata,
-        ..
-    }) = completed.item.payload
-    else {
+    let thread_id = completed.thread_id;
+    let ThreadItemPayload::ImageGeneration(generated) = completed.item.payload else {
         panic!("expected completed image-generation item");
     };
-    assert_eq!(status, "completed");
+    assert_eq!(generated.status, "completed");
     assert_eq!(
-        image,
+        generated.image,
         GeneratedImageRef::Inline {
-            result: RESULT.to_string(),
+            result: Arc::from(RESULT),
         }
     );
-    assert_eq!(transparent_background, Some(true));
-    assert_eq!(input_images, expected_inputs);
+    assert_eq!(generated.transparent_background, Some(true));
+    assert_eq!(generated.generation_id.as_deref(), Some("gen-transparent"));
+    assert_eq!(generated.input_images, expected_inputs);
     assert_eq!(
-        image_metadata.get("futureKey"),
+        generated.image_metadata.get("futureKey"),
         Some(&json!({"nestedKey": [0, false, null]}))
     );
 
     drop(mcp);
+    assert_image_blob_in_rollout(codex_home.path(), &thread_id, "item_completed").await?;
     let mut resumed = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&[("OPENAI_API_KEY", None)])
@@ -440,51 +450,199 @@ async fn transparent_image_preserves_output_metadata_and_persisted_history(
             include_turns: true,
         })
         .await?;
-    let ThreadReadResponse { thread, .. } =
+    let read: ThreadReadResponse =
         timeout(DEFAULT_READ_TIMEOUT, resumed.read_response(read_id)).await??;
-    let persisted_image = thread
-        .turns
-        .iter()
-        .flat_map(Turn::item_payloads)
-        .find_map(|item| match item {
-            ThreadItemPayload::ImageGeneration(item) => Some(item),
-            _ => None,
-        })
-        .context("persisted legacy history should contain the generated image")?;
-    assert_eq!(persisted_image.transparent_background, Some(true));
-    assert_eq!(
-        persisted_image.generation_id.as_deref(),
-        Some("gen-transparent")
-    );
-    assert_eq!(persisted_image.input_images, expected_inputs);
-    assert_eq!(persisted_image.image_metadata, image_metadata);
-
     let resume_id = resumed
         .send_thread_resume_request(ThreadResumeParams {
             thread_id,
             ..Default::default()
         })
         .await?;
-    let ThreadResumeResponse { thread, .. } =
+    let resume: ThreadResumeResponse =
         timeout(DEFAULT_READ_TIMEOUT, resumed.read_response(resume_id)).await??;
-    let resumed_image = thread
-        .turns
-        .iter()
-        .flat_map(Turn::item_payloads)
-        .find_map(|item| match item {
-            ThreadItemPayload::ImageGeneration(item) => Some(item),
-            _ => None,
-        })
-        .context("resumed legacy history should contain the generated image")?;
-    assert_eq!(resumed_image.transparent_background, Some(true));
-    assert_eq!(
-        resumed_image.generation_id.as_deref(),
-        Some("gen-transparent")
-    );
-    assert_eq!(resumed_image.input_images, expected_inputs);
-    assert_eq!(resumed_image.image_metadata, image_metadata);
+    for (method, thread) in [
+        ("thread/read", read.thread),
+        ("thread/resume", resume.thread),
+    ] {
+        let image = thread
+            .turns
+            .iter()
+            .flat_map(Turn::item_payloads)
+            .find_map(|item| match item {
+                ThreadItemPayload::ImageGeneration(item) => Some(item),
+                _ => None,
+            });
+        assert_eq!(image, Some(&generated), "unexpected image in {method}");
+    }
 
     Ok(())
+}
+
+#[test_case(SandboxMode::DangerFullAccess; "full_access")]
+#[test_case(SandboxMode::WorkspaceWrite; "workspace_write")]
+#[tokio::test]
+async fn workspace_image_can_be_edited_at_the_reported_path(sandbox: SandboxMode) -> Result<()> {
+    skip_if_wine_exec!(
+        Ok(()),
+        "workspace saves require a host-compatible executor path"
+    );
+    let (home, server, mut app) = workspace_imagegen_server(sandbox).await?;
+    let path = app
+        .auto_env()?
+        .cwd()
+        .join("generated_images")
+        .join("original.png");
+    mount_image_edit_response(&server).await;
+    let responses = responses::mount_sse_sequence(
+        &server,
+        vec![
+            image_call("original", json!({"prompt": "draw a vase"})),
+            image_call(
+                "edit",
+                json!({"prompt": "make it blue", "referenced_image_paths": [&path]}),
+            ),
+            responses::sse(vec![
+                responses::ev_assistant_message("msg-1", "Done"),
+                responses::ev_completed("resp-3"),
+            ]),
+        ],
+    )
+    .await;
+
+    start_image_generation_turn(&mut app, workspace_image_params(sandbox)).await?;
+    let original = completed_image(&mut app).await?;
+    assert_eq!(original.saved_path, Some(path.clone().into()));
+    let edit = completed_image(&mut app).await?;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+
+    let output = responses.requests()[1].function_call_output("original");
+    let hint = output["output"][1]["text"]
+        .as_str()
+        .context("missing path hint")?;
+    assert!(hint.contains(&path.display().to_string()));
+    assert_eq!(edit.status, "completed");
+    assert_eq!(
+        edit.input_images,
+        vec![ImageGenerationInputImage {
+            path_uri: None,
+            path: path.into(),
+            sha256: format!("{:x}", Sha256::digest(TINY_PNG_BYTES)),
+        }]
+    );
+    assert!(!home.path().join("generated_images").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_save_denied_returns_image_without_host_fallback() -> Result<()> {
+    let sandbox = SandboxMode::ReadOnly;
+    let (home, server, mut app) = workspace_imagegen_server(sandbox).await?;
+    let responses = responses::mount_sse_sequence(
+        &server,
+        vec![
+            image_call("original", json!({"prompt": "draw a vase"})),
+            responses::sse(vec![
+                responses::ev_assistant_message("msg-1", "Done"),
+                responses::ev_completed("resp-2"),
+            ]),
+        ],
+    )
+    .await;
+
+    start_image_generation_turn(&mut app, workspace_image_params(sandbox)).await?;
+    let image = completed_image(&mut app).await?;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_stream_until_notification_message("turn/completed"),
+    )
+    .await??;
+
+    assert_eq!(image.status, "completed");
+    assert_eq!(image.saved_path, None);
+    assert!(!home.path().join("generated_images").exists());
+    let output = responses.requests()[1].function_call_output("original");
+    assert_eq!(
+        output["output"],
+        json!([{
+            "type": "input_image",
+            "image_url": TINY_PNG_DATA_URL,
+            "detail": "high",
+        }])
+    );
+    Ok(())
+}
+
+async fn workspace_imagegen_server(
+    sandbox: SandboxMode,
+) -> Result<(TempDir, MockServer, TestAppServer)> {
+    let server = responses::start_mock_server().await;
+    mount_image_response_with_background(&server, "opaque").await;
+    let home = TempDir::new()?;
+    create_config_toml(home.path(), &server.uri(), ImagegenTestMode::Direct)?;
+    write_chatgpt_auth(
+        home.path(),
+        ChatGptAuthFixture::new("access-chatgpt"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let mut builder = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .with_env_overrides(&[("OPENAI_API_KEY", None)]);
+    if cfg!(windows) && sandbox == SandboxMode::WorkspaceWrite {
+        // Only the standard app-server dispatches the Windows sandbox wrapper.
+        // Without a backend, Windows downgrades workspace-write to read-only.
+        builder = builder.with_args(&["-c", r#"windows.sandbox="unelevated""#]);
+    } else if !is_remote_test_environment() {
+        // Exercise the remote executor protocol even in a local test run.
+        builder = builder.with_exec_server_delay(Duration::ZERO);
+    }
+    let app = builder
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    Ok((home, server, app))
+}
+
+fn workspace_image_params(sandbox: SandboxMode) -> ThreadStartParams {
+    ThreadStartParams {
+        sandbox: Some(sandbox),
+        config: Some(
+            [(
+                "tools.image_generation.storage".to_string(),
+                json!("workspace"),
+            )]
+            .into(),
+        ),
+        ..Default::default()
+    }
+}
+
+fn image_call(id: &str, arguments: serde_json::Value) -> String {
+    let response_id = format!("resp-{id}");
+    responses::sse(vec![
+        responses::ev_response_created(&response_id),
+        responses::ev_function_call_with_namespace(
+            id,
+            "image_gen",
+            "imagegen",
+            &arguments.to_string(),
+        ),
+        responses::ev_completed(&response_id),
+    ])
+}
+
+async fn completed_image(app: &mut TestAppServer) -> Result<ImageGenerationItem> {
+    let completed = timeout(
+        DEFAULT_READ_TIMEOUT,
+        wait_for_image_generation_completed(app),
+    )
+    .await??;
+    let ThreadItemPayload::ImageGeneration(image) = completed.item.payload else {
+        unreachable!("waited for an image generation item");
+    };
+    Ok(image)
 }
 
 #[tokio::test]
@@ -697,11 +855,13 @@ async fn standalone_image_generation_failure_emits_terminal_item(
     assert_eq!(
         completed.item.payload,
         ThreadItemPayload::ImageGeneration(ImageGenerationItem {
+            saved_path_display: None,
+            saved_path_uri: None,
             id: call_id.to_string(),
             status: "failed".to_string(),
             revised_prompt: Some("paint a blue whale".to_string()),
             image: GeneratedImageRef::Inline {
-                result: String::new(),
+                result: Arc::default(),
             },
             transparent_background: None,
             failure: None,
@@ -924,6 +1084,7 @@ async fn standalone_image_edit_uses_attached_model_visible_image(
     assert_eq!(
         completed_image.input_images,
         vec![ImageGenerationInputImage {
+            path_uri: None,
             path: expected_input_path.expect("input path").into(),
             sha256: format!("{:x}", Sha256::digest(TINY_PNG_BYTES)),
         }]
@@ -953,7 +1114,7 @@ async fn transparent_image_edit_preserves_metadata_and_recent_pathless_image(
                 },
                 V2UserInput::Image {
                     image: V2ImageReference::Inline {
-                        url: image_url.to_string(),
+                        url: Arc::from(image_url),
                     },
                     detail: None,
                 },
@@ -1082,10 +1243,10 @@ generatedImage(result);
         .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
-    start_image_generation_turn(&mut mcp, ThreadStartParams::default()).await?;
-    timeout(
+    start_image_generation_turn(&mut mcp, image_blob_thread_params()).await?;
+    let completed: TurnCompletedNotification = timeout(
         DEFAULT_READ_TIMEOUT,
-        mcp.read_stream_until_notification_message("turn/completed"),
+        mcp.read_notification("turn/completed"),
     )
     .await??;
 
@@ -1125,7 +1286,13 @@ generatedImage(result);
         })
     );
 
-    Ok(())
+    drop(mcp);
+    assert_image_blob_in_rollout(
+        codex_home.path(),
+        &completed.thread_id,
+        "custom_tool_call_output",
+    )
+    .await
 }
 
 #[cfg(not(windows))]
@@ -1210,7 +1377,7 @@ text(imagegen.description);
                 },
                 V2UserInput::Image {
                     image: V2ImageReference::Inline {
-                        url: TINY_PNG_DATA_URL.to_string(),
+                        url: Arc::from(TINY_PNG_DATA_URL),
                     },
                     detail: None,
                 },
@@ -1226,7 +1393,11 @@ text(imagegen.description);
     let ThreadItemPayload::ImageGeneration(image) = completed.item.payload else {
         panic!("expected a completed image generation item");
     };
-    let saved_path = image.saved_path.clone().context("GIF should be saved")?;
+    let saved_path = image
+        .saved_path
+        .as_ref()
+        .and_then(codex_utils_path_uri::LegacyAppPathString::to_inferred_abs_path)
+        .context("GIF should be saved")?;
     assert_eq!(
         image,
         ImageGenerationItem {
@@ -1234,11 +1405,13 @@ text(imagegen.description);
             status: "completed".to_string(),
             revised_prompt: Some("animate the attached image".to_string()),
             image: GeneratedImageRef::Inline {
-                result: ANIMATED_RESULT.to_string(),
+                result: Arc::from(ANIMATED_RESULT),
             },
             transparent_background: Some(false),
             failure: None,
-            saved_path: Some(saved_path.clone()),
+            saved_path_display: None,
+            saved_path_uri: None,
+            saved_path: Some(saved_path.clone().into()),
             input_images: Vec::new(),
             imagegen_request_id: None,
             generation_id: None,
@@ -1309,6 +1482,38 @@ fn imagegen_arguments(prompt: &str, transparent_background: Option<bool>) -> ser
         arguments["transparent_background"] = json!(transparent_background);
     }
     arguments
+}
+
+fn image_blob_thread_params() -> ThreadStartParams {
+    ThreadStartParams {
+        history_mode: Some(ThreadHistoryMode::Paginated),
+        config: Some(std::collections::HashMap::from([(
+            "features.rollout_image_blobs".to_string(),
+            json!(true),
+        )])),
+        ..Default::default()
+    }
+}
+
+async fn assert_image_blob_in_rollout(
+    codex_home: &Path,
+    thread_id: &str,
+    item_type: &str,
+) -> Result<()> {
+    let path = codex_rollout::find_thread_path_by_id_str(
+        codex_home, thread_id, /*state_db_ctx*/ None,
+    )
+    .await?
+    .context("missing image rollout")?;
+    let rollout = std::fs::read_to_string(path)?;
+    let kind = format!(r#""type":"{item_type}""#);
+    assert!(
+        rollout.lines().any(|line| {
+            line.contains(&kind) && line.contains(r#""pointer":"#) && !line.contains(RESULT)
+        }),
+        "missing image reference in {item_type}"
+    );
+    Ok(())
 }
 
 async fn start_image_generation_turn(

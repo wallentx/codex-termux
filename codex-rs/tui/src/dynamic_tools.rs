@@ -14,12 +14,14 @@ use codex_app_server_protocol::DynamicToolFunctionSpec;
 use codex_app_server_protocol::DynamicToolNamespaceSpec;
 use codex_app_server_protocol::DynamicToolNamespaceTool;
 use codex_app_server_protocol::DynamicToolSpec;
+use codex_app_server_protocol::FunctionCallOutputKind;
 use codex_app_server_protocol::GeneratedImageRef;
 use codex_app_server_protocol::GetAccountParams;
 use codex_app_server_protocol::GetAccountResponse;
 use codex_app_server_protocol::ImageReference;
 use codex_app_server_protocol::ModelListParams;
 use codex_app_server_protocol::ModelListResponse;
+use codex_app_server_protocol::PatchChangeKind;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::Thread;
@@ -58,10 +60,13 @@ use codex_features::Feature;
 use codex_features::Features;
 use codex_protocol::ThreadId;
 use codex_protocol::models::FunctionCallOutputBody;
+use codex_utils_path_uri::EnvironmentPathUri;
+use codex_utils_path_uri::LegacyAppPathString;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -498,8 +503,13 @@ async fn execute_inner(
                 }
                 Err(error) => return Err(error.to_string()),
             };
+            let mut owners = HashMap::new();
             Ok(json!({
                 "schemaVersion": 1,
+                // Another chat can reuse the same machine name. This covers all
+                // returned paths, including attachments and older records.
+                "pathScope": "source chat only",
+                "ownerGroupScope": "this response only",
                 "thread": {
                     "id": thread.id,
                     "kind": "codex",
@@ -516,7 +526,7 @@ async fn execute_inner(
                     "hasMore": next_cursor.is_some(),
                     "nextCursor": next_cursor
                 },
-                "turns": turns.iter().map(|turn| turn_summary(turn, arguments.include_outputs == Some(true), output_chars)).collect::<Vec<_>>(),
+                "turns": turns.iter().map(|turn| summarize_turn(turn, arguments.include_outputs == Some(true), output_chars, &mut owners)).collect::<Vec<_>>(),
             }))
         }
         "create_thread" => {
@@ -1175,17 +1185,47 @@ fn parse_delegated_prompt(prompt: &str) -> Option<(String, String)> {
     Some((unescape(source), unescape(delegated)))
 }
 
-pub(crate) fn parse_delegated_tool_output(
-    name: &str,
-    namespace: Option<&str>,
-    output: &FunctionCallOutputBody,
-) -> Option<(String, String)> {
-    if !matches!(namespace, Some(NAMESPACE | "codex_app"))
-        || !matches!(name, "create_thread" | "send_message_to_thread")
+pub(crate) fn parse_delegated_tool_output(item: &ThreadItemPayload) -> Option<(String, String)> {
+    let ThreadItemPayload::FunctionCallOutput {
+        name,
+        namespace,
+        output,
+        kind,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    if !matches!(namespace.as_deref(), Some(NAMESPACE | "codex_app"))
+        || !matches!(name.as_str(), "create_thread" | "send_message_to_thread")
     {
         return None;
     }
-    parse_delegated_prompt(output.to_text().as_deref()?)
+    match (kind, output) {
+        (Some(FunctionCallOutputKind::Delegation), FunctionCallOutputBody::Text(text)) => {
+            parse_delegated_prompt(text)
+        }
+        (None, _) => parse_delegated_prompt(output.to_text().as_deref()?),
+        (Some(FunctionCallOutputKind::Delegation), FunctionCallOutputBody::ContentItems(_))
+        | (Some(FunctionCallOutputKind::Automation | FunctionCallOutputKind::ToolResult), _) => {
+            None
+        }
+    }
+}
+
+pub(crate) fn marked_delegation_text(item: &ThreadItemPayload) -> Option<Cow<'_, str>> {
+    let ThreadItemPayload::FunctionCallOutput {
+        kind: Some(FunctionCallOutputKind::Delegation),
+        output: FunctionCallOutputBody::Text(text),
+        ..
+    } = item
+    else {
+        return None;
+    };
+    let prompt = codex_state::delegation_input(text)
+        .map(Cow::Owned)
+        .unwrap_or(Cow::Borrowed(text.as_str()));
+    (!prompt.trim().is_empty()).then_some(prompt)
 }
 
 fn same_thread_id(first: &str, second: &str) -> bool {
@@ -1282,6 +1322,7 @@ async fn start_turn(
             // preserving tool authority takes precedence over legacy fallback.
             tool_output: Some(Box::new(TurnToolOutput {
                 retain: true,
+                kind: Some(FunctionCallOutputKind::Delegation),
                 name: tool.to_string(),
                 namespace: Some(NAMESPACE.to_string()),
                 output: FunctionCallOutputBody::Text(prompt),
@@ -1388,7 +1429,20 @@ fn thread_summary(thread: &Thread) -> Value {
     })
 }
 
-fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Value {
+fn summarize_turn(
+    turn: &Turn,
+    include_outputs: bool,
+    output_chars: usize,
+    owners: &mut HashMap<String, usize>,
+) -> Value {
+    // Compare owners within this response without exporting another chat's selectors.
+    let mut note_owner = |item: &mut Value, file: Option<&EnvironmentPathUri>| {
+        if let Some(file) = file {
+            let next = owners.len() + 1;
+            let owner = file.environment_id().to_owned();
+            item["ownerGroup"] = json!(owners.entry(owner).or_insert(next));
+        }
+    };
     let mut items: Vec<Value> = turn
         .item_payloads()
         .rev()
@@ -1434,25 +1488,27 @@ fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Valu
                 name,
                 namespace,
                 output,
+                ..
             } => {
-                let mut item = json!({
+                let mut summary = json!({
                     "type": "functionCallOutput", "id": id, "name": name, "namespace": namespace
                 });
-                if let Some((source_thread_id, delegated)) =
-                    parse_delegated_tool_output(name, namespace.as_deref(), output)
+                if let Some((source_thread_id, delegated)) = parse_delegated_tool_output(item)
                 {
-                    item["codexDelegation"] = json!({
+                    summary["codexDelegation"] = json!({
                         "sourceThreadId": source_thread_id,
                         "input": truncate(&delegated, DEFAULT_OUTPUT_CHARS)
                     });
+                } else if let Some(prompt) = marked_delegation_text(item) {
+                    summary["prompt"] = json!(truncate(&prompt, DEFAULT_OUTPUT_CHARS));
                 }
                 if include_outputs {
-                    item["output"] = output_summary(
+                    summary["output"] = output_summary(
                         output.to_text().as_deref().unwrap_or("[non-text output]"),
                         output_chars,
                     );
                 }
-                item
+                summary
             }
             ThreadItemPayload::AgentMessage { id, text, phase, .. } => json!({
                 "type": "agentMessage", "id": id, "text": text, "phase": phase
@@ -1510,7 +1566,14 @@ fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Valu
                 "id": id,
                 "status": status,
                 "changes": changes.iter().map(|change| {
-                    let mut item = json!({"path": change.path, "kind": change.kind});
+                    // Link the two sides of a rename without exporting the source chat's selector.
+                    let kind = match &change.kind {
+                        PatchChangeKind::Update { move_path, .. } => json!({"type": "update", "move_path": move_path}),
+                        kind => json!(kind),
+                    };
+                    let mut item = json!({"path": change.path, "kind": kind});
+                    let owner = change.path_uri.as_ref().or(change.move_path_uri());
+                    note_owner(&mut item, owner);
                     if include_outputs {
                         item["diff"] = output_summary(&change.diff, output_chars);
                     }
@@ -1573,9 +1636,17 @@ fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Valu
                 "type": "webSearch", "id": item.id,
                 "query": truncate(&item.query, DEFAULT_OUTPUT_CHARS), "action": item.action
             }),
-            ThreadItemPayload::ImageView { id, path } => json!({
-                "type": "imageView", "id": id, "path": path
-            }),
+            ThreadItemPayload::ImageView { id, path, path_uri } => {
+                let mut image = json!({"type": "imageView", "id": id});
+                // A display label or byte-escaped URL is not a native tool argument.
+                if path.infer_absolute_path_convention().is_some() {
+                    image["path"] = json!(path);
+                } else {
+                    image["displayPath"] = json!(path);
+                }
+                note_owner(&mut image, path_uri.as_ref());
+                image
+            }
             ThreadItemPayload::Sleep(item) => json!({
                 "type": "sleep", "id": item.id, "durationMs": item.duration_ms
             }),
@@ -1585,6 +1656,15 @@ fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Valu
                     "revisedPrompt": item.revised_prompt.as_deref().map(|prompt| truncate(prompt, DEFAULT_OUTPUT_CHARS)),
                     "savedPath": item.saved_path
                 });
+                // Keep native spellings, not a different chat's registered owner label.
+                if let Some(display) = item.saved_path_display.as_deref()
+                    && LegacyAppPathString::from_string(display).infer_absolute_path_convention().is_some()
+                {
+                    image["savedPathDisplay"] = json!(display);
+                } else if item.saved_path.is_none() && let Some(uri) = &item.saved_path_uri {
+                    image["savedPathDisplay"] = json!(uri.path());
+                }
+                note_owner(&mut image, item.saved_path_uri.as_deref());
                 if include_outputs {
                     match &item.image {
                         GeneratedImageRef::Inline { result } => {

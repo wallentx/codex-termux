@@ -41,8 +41,7 @@ pub(super) enum SelectionMode {
 
 pub(super) struct Selection {
     pub(super) mode: SelectionMode,
-    pub(super) cached_session: Option<ThreadSessionState>,
-    pub(super) pending_profile_on_unavailable_thread: bool,
+    pub(super) reattaching: bool,
 }
 
 #[derive(Debug)]
@@ -315,7 +314,7 @@ impl App {
         let live = self
             .install_thread_attachment(server, child, attachment, ChannelMode::Reuse(updates))
             .await;
-        if self.threads.agent_navigation.get(&child).is_none() {
+        if self.agents().get(&child).is_none() {
             self.upsert_agent_picker_thread(
                 child, /*agent_nickname*/ None, /*agent_role*/ None, is_closed,
             );
@@ -333,8 +332,7 @@ impl App {
                 } else {
                     SelectionMode::ReplayOnly
                 },
-                cached_session: None,
-                pending_profile_on_unavailable_thread: false,
+                reattaching: live,
             },
         )
         .await

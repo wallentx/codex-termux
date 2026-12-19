@@ -2,9 +2,10 @@
 
 use super::sidebar::PaneFocus;
 use super::sidebar::SidebarContent;
-use super::sidebar_close::Action::CloseTab;
 use super::*;
+use crate::activation_key_guard::ActivationKeyGuard;
 use crate::activation_key_guard::ActivationKeySuppression;
+use crate::keymap::KeymapContext;
 use crate::sidebar_chooser::Discovery;
 use crate::sidebar_tab_strip::SidebarTab;
 use crate::transcript_view::TranscriptView;
@@ -58,8 +59,9 @@ impl App {
         if pane.creation.is_none()
             && let Some(parent) = parent
         {
-            if self.primary_thread_id == Some(parent) {
-                pane.sync_agent_rows(&self.threads.agent_navigation);
+            let view = self.thread_views.current();
+            if view.root_thread_id() == Some(parent) {
+                pane.sync_agent_rows(self.threads.agents.get(view.task_root));
                 if pane.agents.rows.iter().any(|agent| !agent.selectable) {
                     self.refresh_agent_picker_threads(server, parent);
                 }
@@ -179,8 +181,9 @@ impl App {
         tab: SidebarTab,
     ) -> Result<()> {
         match tab {
-            SidebarTab::Chat(id) => sidebar_close::request(self, tui, server, id, CloseTab).await,
+            SidebarTab::Chat(id) => sidebar_close::request(self, tui, server, id).await,
             SidebarTab::Document(_) | SidebarTab::Subagents => {
+                let closing_focus = self.focused_pane();
                 if tab == SidebarTab::Subagents
                     && let Some((parent, agent)) = self.docked_agent()
                     && self.current_displayed_thread_id() == Some(agent)
@@ -189,7 +192,12 @@ impl App {
                     if self.current_displayed_thread_id() != Some(parent) {
                         return Ok(());
                     }
-                    self.focus_returned_parent_composer(parent).await?;
+                    if self.has_sidebar_link_history() {
+                        self.surface_pending_inactive_thread_interactive_requests()
+                            .await?;
+                    } else {
+                        self.focus_returned_parent_composer(parent).await?;
+                    }
                 }
                 let active = match tab {
                     SidebarTab::Document(id) => {
@@ -201,7 +209,11 @@ impl App {
                     SidebarTab::Subagents => self.close_sidebar_agent(),
                     SidebarTab::Chat(_) => unreachable!(),
                 };
-                if active {
+                if active
+                    && !self
+                        .return_from_sidebar_link(tui, server, closing_focus)
+                        .await?
+                {
                     let pane = self.sidebar_mut();
                     if let Some(previous) = pane.recent_tab(/*excluding*/ None) {
                         self.zoomed_thread = None;
@@ -316,6 +328,8 @@ impl App {
         let right = bindings.focus_pane_right.is_pressed(key);
         let main =
             bindings.focus_main_composer.is_pressed(key) && self.main_composer_shortcut_available();
+        let conversation_only = bindings.hide_all_sidebars.is_pressed(key);
+        let hide_all = conversation_only && self.can_hide_all_sidebars();
         let sidebar = bindings.focus_sidebar_content.is_pressed(key);
         let tabs = bindings.focus_sidebar_tabs.is_pressed(key) && self.sidebar_chooser_available();
         let hide = bindings.hide_pane.is_pressed(key)
@@ -355,6 +369,7 @@ impl App {
             || main
             || sidebar
             || hide
+            || conversation_only
             || zoom_target.is_some()
             || resizing)
             || !self.conversation_focus_available(tui)
@@ -378,12 +393,18 @@ impl App {
             .take()
             .unwrap_or_else(|| KeyBinding::from_event(key));
         let previous_thread = self.current_displayed_thread_id();
+        let center_was_focused = self.workspace_center_owns_input();
         let on_child = child.is_some_and(|id| previous_thread == Some(id));
-        let leaves_transcript = main
+        let leaves_transcript = (main || hide_all)
             && !on_child
             && (self.transcript_view.has_active_interaction()
                 || self.backtrack.overlay_preview_active);
-        let result = if let Some(tab) = close {
+        let result = if hide_all {
+            self.hide_sidebar(tui, app_server).await
+        } else if conversation_only {
+            // Guard repeats of a completed chord even when no panes need hiding.
+            Ok(())
+        } else if let Some(tab) = close {
             self.close_sidebar_tab(tui, app_server, tab).await
         } else if let Some(step) = tab_step {
             self.step_sidebar_tab(tui, app_server, step).await
@@ -461,11 +482,31 @@ impl App {
         };
         if let Err(err) = result {
             self.chat_widget.add_error_message(err.to_string());
+        } else if hide_all && !self.sidebar_has_focus() {
+            // A blocked parent switch can leave a side chat or agent focused.
+            self.transcript_view.end_dot_navigation();
+            if self.agents_overview.workspace.is_open() {
+                self.close_command_center(tui, app_server).await;
+            } else if leaves_transcript {
+                self.focus_current_parent_view(tui);
+            }
         }
+        // Hiding a passive pane or refusing a thread switch leaves the editor in place.
         let view_changed = leaves_transcript
             || matches!(close, Some(SidebarTab::Document(_)))
             || self.current_displayed_thread_id() != previous_thread
-            || ((main || hide) && panel_focus == Some(PaneFocus::Sidebar));
+            || (center_was_focused && !self.workspace_center_owns_input())
+            || ((main || hide || hide_all) && panel_focus == Some(PaneFocus::Sidebar));
+        if conversation_only
+            && (view_changed || !self.chord_completion_inserts_text(tui, activation))
+        {
+            self.chat_widget
+                .set_view_transition_key_guard(ActivationKeyGuard::for_task_action(
+                    activation,
+                    Instant::now(),
+                ));
+            return true;
+        }
         let suppression = if view_changed && !direct_tab_switch {
             ActivationKeySuppression::ViewTransition
         } else {
@@ -478,6 +519,51 @@ impl App {
             suppression,
         );
         true
+    }
+
+    // In the same editor, a fresh press can insert text immediately. A held key must
+    // not replace a selection, finish a Vim command, or trigger another shortcut.
+    fn chord_completion_inserts_text(&self, tui: &tui::Tui, activation: KeyBinding) -> bool {
+        let (code, modifiers) = activation.parts();
+        let key = KeyEvent::new(code, modifiers);
+        let contexts = self.key_chord_contexts(tui);
+        if !crate::key_hint::is_plain_text_key_event(key)
+            || !contexts.contains(KeymapContext::Editor)
+        {
+            return false;
+        }
+
+        let (prompt, draft) = self.chat_widget.side_draft();
+        let target = draft.edit_target();
+        if target.replaces_text() || draft.is_vim_normal_mode() || draft.is_vim_replace_mode() {
+            return false;
+        }
+
+        // The shortcut guide only opens on an empty prompt. Editor bindings still apply.
+        let contexts = if self.keymap.composer.toggle_shortcuts.is_pressed(key)
+            && !self.chat_widget.composer_is_empty()
+        {
+            crate::keymap::KeymapContextSet::new(KeymapContext::Editor)
+        } else {
+            contexts
+        };
+        if self.keymap.has_single_binding(key, contexts) {
+            return false;
+        }
+        let start = target.start();
+        prompt == "!"
+            || match code {
+                KeyCode::Char('!' | '/') => start != 0,
+                KeyCode::Char('@' | '$') => {
+                    start != 0
+                        && !draft.text()[..start].ends_with(char::is_whitespace)
+                        && !draft.text_element_ranges().any(|range| range.end == start)
+                }
+                KeyCode::Char('+') => {
+                    !self.chat_widget.composer_is_empty() || self.latest_reaction_target().is_none()
+                }
+                _ => true,
+            }
     }
 
     pub(super) async fn focus_main_composer(

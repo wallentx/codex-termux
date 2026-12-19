@@ -618,6 +618,37 @@ pub struct AppsConfigToml {
     pub apps: HashMap<String, AppConfig>,
 }
 
+impl AppsConfigToml {
+    /// Restore normal approval checks wherever an app preference preapproves a tool.
+    /// Preserve omitted modes so they still inherit from their enclosing scope.
+    pub fn remove_tool_preapprovals(&mut self) {
+        fn normalize(mode: &mut Option<AppToolApproval>) {
+            match mode {
+                Some(AppToolApproval::Approve) => *mode = Some(AppToolApproval::Auto),
+                Some(AppToolApproval::Auto | AppToolApproval::Prompt | AppToolApproval::Writes)
+                | None => {}
+            }
+        }
+
+        if let Some(defaults) = &mut self.default {
+            normalize(&mut defaults.default_tools_approval_mode);
+        }
+        for app in self.apps.values_mut() {
+            normalize(&mut app.default_tools_approval_mode);
+            if let Some(tools) = &mut app.tools {
+                for tool in tools.tools.values_mut() {
+                    normalize(&mut tool.approval_mode);
+                }
+            }
+            if let Some(links) = &mut app.links {
+                for link in links.links.values_mut() {
+                    normalize(&mut link.default_tools_approval_mode);
+                }
+            }
+        }
+    }
+}
+
 // ===== OTEL configuration =====
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
@@ -715,6 +746,10 @@ pub struct OtelConfigToml {
     /// Attributes to add to every exported trace span.
     pub span_attributes: Option<HashMap<String, String>>,
 
+    /// Resource attributes for explicitly configured OTLP logs, traces, and metrics.
+    /// Codex-owned attributes take precedence. Not sent to built-in analytics.
+    pub resource_attributes: Option<HashMap<String, String>>,
+
     /// Semicolon-separated `key:value` fields to upsert into W3C tracestate members.
     pub tracestate: Option<BTreeMap<String, BTreeMap<String, String>>>,
 }
@@ -734,6 +769,7 @@ pub struct OtelConfig {
     pub trace_exporter: OtelExporterKind,
     pub metrics_exporter: OtelExporterKind,
     pub span_attributes: HashMap<String, String>,
+    pub resource_attributes: HashMap<String, String>,
     pub tracestate: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -752,6 +788,7 @@ impl Default for OtelConfig {
             trace_exporter: OtelExporterKind::None,
             metrics_exporter: OtelExporterKind::Statsig,
             span_attributes: HashMap::new(),
+            resource_attributes: HashMap::new(),
             tracestate: BTreeMap::new(),
         }
     }
@@ -997,6 +1034,10 @@ pub struct Tui {
     #[serde(default = "default_true")]
     pub auto_recap: bool,
 
+    /// The 2026 recap has been watched or explicitly dismissed on this device.
+    #[serde(default)]
+    pub recap_2026_seen: bool,
+
     /// When true, disables burst-paste detection for typed input entirely.
     /// All characters are inserted as they are received, and no buffering
     /// or placeholder replacement will occur for fast keypress bursts.
@@ -1121,6 +1162,11 @@ pub struct Tui {
     /// Last selected grouping in Agent Command Center.
     #[serde(default)]
     pub agents_overview_grouping: AgentsOverviewGrouping,
+
+    /// Close the Command Center sidebar after you switch chats in `/agents`.
+    /// Defaults to `false`.
+    #[serde(default)]
+    pub close_command_center_on_chat_switch: bool,
 
     /// Working directory to use when resuming or forking a session.
     /// When unset, prompt if the current and session directories differ.

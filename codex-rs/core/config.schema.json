@@ -907,6 +907,9 @@
             "catalog_apps_instructions": {
               "type": "boolean"
             },
+            "chatgpt_account_switching": {
+              "type": "boolean"
+            },
             "chronicle": {
               "type": "boolean"
             },
@@ -1168,6 +1171,9 @@
             "hooks": {
               "type": "boolean"
             },
+            "host_skills_read": {
+              "type": "boolean"
+            },
             "image_detail_original": {
               "type": "boolean"
             },
@@ -1210,9 +1216,6 @@
             "incremental_tools_legacy": {
               "type": "boolean"
             },
-            "incremental_tools_legacy_gcp": {
-              "type": "boolean"
-            },
             "instant_interrupt": {
               "type": "boolean"
             },
@@ -1241,6 +1244,9 @@
               "type": "boolean"
             },
             "mcp_connection_sharing": {
+              "type": "boolean"
+            },
+            "mcp_direct_call_mixed_output": {
               "type": "boolean"
             },
             "mcp_lazy_stdio_startup": {
@@ -1312,6 +1318,9 @@
             "output_token_replay": {
               "type": "boolean"
             },
+            "pathless_host_skills": {
+              "type": "boolean"
+            },
             "per_environment_context": {
               "type": "boolean"
             },
@@ -1343,6 +1352,9 @@
               "type": "boolean"
             },
             "prefer_mxc": {
+              "type": "boolean"
+            },
+            "prefer_search_mcp": {
               "type": "boolean"
             },
             "prevent_idle_sleep": {
@@ -1410,6 +1422,9 @@
             },
             "rollout_budget": {
               "$ref": "#/definitions/FeatureToml_for_RolloutBudgetConfigToml"
+            },
+            "rollout_image_blobs": {
+              "type": "boolean"
             },
             "runtime_agent_instances": {
               "$ref": "#/definitions/FeatureToml_for_RuntimeAgentInstancesConfigToml"
@@ -1787,9 +1802,46 @@
       ],
       "type": "object"
     },
-    "CredentialPermissionsToml": {
+    "CredentialFileRule": {
       "additionalProperties": false,
+      "properties": {
+        "extract": {
+          "description": "Mask capture group 1 of this regular expression, or the whole file if omitted.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Absolute literal path to the credential file.",
+          "type": "string"
+        },
+        "url_prefixes": {
+          "description": "HTTPS destinations where the broker can restore the credential.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "path",
+        "url_prefixes"
+      ],
+      "type": "object"
+    },
+    "CredentialPermissionsToml": {
       "description": "In `requirements.toml`, `[permissions.credentials]` sets shared credential policy and `[permissions.<profile>.credentials]` sets policy for a named profile. Omit the shared table until it contains a supported policy setting. In `config.toml`, credentials use the named-profile form alongside filesystem and network.",
+      "properties": {
+        "files": {
+          "description": "File rules applied when file masking is enabled.",
+          "items": {
+            "$ref": "#/definitions/CredentialFileRule"
+          },
+          "type": "array"
+        },
+        "mask_files": {
+          "description": "Mask credential files for standalone Linux sandbox commands. Managed settings take precedence. Defaults to false.",
+          "type": "boolean"
+        }
+      },
       "type": "object"
     },
     "CredentialProviderConfig": {
@@ -2192,6 +2244,14 @@
                 "name": "Authorization",
                 "scheme": "Bearer"
               }
+            },
+            "openai_delivery": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/OpenAiDelivery"
+                }
+              ],
+              "description": "Custom header for the model provider's selected credential when the gateway uses Authorization."
             }
           },
           "required": [
@@ -2280,6 +2340,14 @@
         "device_authorization_url": {
           "description": "Optional device endpoint used when the terminal cannot open a browser for gateway sign-in.",
           "type": "string"
+        },
+        "openai_delivery": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/OpenAiDelivery"
+            }
+          ],
+          "description": "Custom header for the model provider's selected credential when the gateway uses Authorization."
         },
         "redirect_port": {
           "format": "uint16",
@@ -2423,7 +2491,7 @@
           "description": "Deprecated and ignored; asynchronous classification always uses conversations."
         },
         "async_elastic_budgeting": {
-          "description": "Use the shared elastic limits for asynchronous scoring. Defaults to false.",
+          "description": "Asynchronous scoring follows synchronous budgeting by default. Set false to use fixed limits.",
           "type": "boolean"
         },
         "async_elastic_sections": {
@@ -2616,6 +2684,14 @@
         "shadow_enabled": {
           "description": "Run shadow reviews alongside Guardian V2 without changing approval decisions. Ignored in project config.",
           "type": "boolean"
+        },
+        "shadow_variant_split": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/GuardianV3ShadowVariantSplit"
+            }
+          ],
+          "description": "Percentages of eligible shadow roots. Must total 100. Defaults to all dedicated turns. Ignored in project config. Does not enable shadow reviews."
         }
       },
       "type": "object"
@@ -2700,6 +2776,28 @@
           "type": "string"
         }
       },
+      "type": "object"
+    },
+    "GuardianV3ShadowVariantSplit": {
+      "additionalProperties": false,
+      "properties": {
+        "dedicated_turn": {
+          "format": "uint8",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "persistent": {
+          "format": "uint8",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "dedicated_turn",
+        "persistent"
+      ],
       "type": "object"
     },
     "History": {
@@ -3012,6 +3110,40 @@
             "$ref": "#/definitions/HookStateToml"
           },
           "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ImageGenerationStorage": {
+      "description": "Where the app server saves generated images when a write succeeds.",
+      "oneOf": [
+        {
+          "description": "Save on the app server under CODEX_HOME.",
+          "enum": [
+            "codex_home"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Save in the default executor's working directory using its filesystem permissions.",
+          "enum": [
+            "workspace"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ImageGenerationToolConfig": {
+      "additionalProperties": false,
+      "description": "Storage settings for the native image generation tool.",
+      "properties": {
+        "storage": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ImageGenerationStorage"
+            }
+          ],
+          "default": "codex_home"
         }
       },
       "type": "object"
@@ -4235,6 +4367,30 @@
         }
       ]
     },
+    "OpenAiDelivery": {
+      "description": "How to forward the model provider's selected credential to the gateway.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "header"
+              ],
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "OrchestratorToml": {
       "additionalProperties": false,
       "description": "Orchestrator-owned feature settings.",
@@ -4302,6 +4458,13 @@
             }
           ],
           "description": "Metrics exporter. Defaults to `statsig`, which follows `analytics.enabled`. Custom OTLP exporters are independent of `analytics.enabled`; `none` disables metrics export."
+        },
+        "resource_attributes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Resource attributes for explicitly configured OTLP logs, traces, and metrics. Codex-owned attributes take precedence. Not sent to built-in analytics.",
+          "type": "object"
         },
         "span_attributes": {
           "additionalProperties": {
@@ -5313,6 +5476,15 @@
       },
       "type": "object"
     },
+    "SkillCatalogLayout": {
+      "description": "How skills are presented in the model-visible catalog.",
+      "enum": [
+        "legacy",
+        "descriptions",
+        "descriptions_and_names"
+      ],
+      "type": "string"
+    },
     "SkillConfig": {
       "additionalProperties": false,
       "properties": {
@@ -5342,6 +5514,14 @@
       "properties": {
         "bundled": {
           "$ref": "#/definitions/BundledSkillsConfig"
+        },
+        "catalog_layout": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SkillCatalogLayout"
+            }
+          ],
+          "description": "Override the model's skills catalog layout. Defaults to legacy if neither specifies a layout."
         },
         "config": {
           "items": {
@@ -5602,6 +5782,9 @@
         "experimental_request_user_input": {
           "$ref": "#/definitions/ExperimentalRequestUserInput"
         },
+        "image_generation": {
+          "$ref": "#/definitions/ImageGenerationToolConfig"
+        },
         "update_plan": {
           "$ref": "#/definitions/UpdatePlanToolConfig"
         },
@@ -5673,6 +5856,11 @@
         "auto_recap": {
           "default": true,
           "description": "Generate automatic conversation recaps when the terminal is unfocused. Defaults to `true`. Disabling this leaves `/recap` available on demand.",
+          "type": "boolean"
+        },
+        "close_command_center_on_chat_switch": {
+          "default": false,
+          "description": "Close the Command Center sidebar after you switch chats in `/agents`. Defaults to `false`.",
           "type": "boolean"
         },
         "collapse_turn_details": {
@@ -5831,6 +6019,7 @@
               "focus_pane_right": null,
               "focus_sidebar_content": null,
               "focus_sidebar_tabs": null,
+              "hide_all_sidebars": null,
               "hide_pane": null,
               "leader": null,
               "maximize_pane_width": null,
@@ -6043,6 +6232,11 @@
         "raw_output_mode": {
           "default": false,
           "description": "Start the TUI in raw scrollback mode for copy-friendly transcript output. Defaults to `false`.",
+          "type": "boolean"
+        },
+        "recap_2026_seen": {
+          "default": false,
+          "description": "The 2026 recap has been watched or explicitly dismissed on this device.",
           "type": "boolean"
         },
         "rendering": {
@@ -6809,6 +7003,14 @@
           ],
           "description": "Open the sidebar tab chooser."
         },
+        "hide_all_sidebars": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Hide Command Center and the sidebar with a key chord (default `leader o`)."
+        },
         "hide_pane": {
           "allOf": [
             {
@@ -7108,6 +7310,7 @@
             "focus_pane_right": null,
             "focus_sidebar_content": null,
             "focus_sidebar_tabs": null,
+            "hide_all_sidebars": null,
             "hide_pane": null,
             "leader": null,
             "maximize_pane_width": null,
@@ -8520,6 +8723,9 @@
         "catalog_apps_instructions": {
           "type": "boolean"
         },
+        "chatgpt_account_switching": {
+          "type": "boolean"
+        },
         "chronicle": {
           "type": "boolean"
         },
@@ -8781,6 +8987,9 @@
         "hooks": {
           "type": "boolean"
         },
+        "host_skills_read": {
+          "type": "boolean"
+        },
         "image_detail_original": {
           "type": "boolean"
         },
@@ -8823,9 +9032,6 @@
         "incremental_tools_legacy": {
           "type": "boolean"
         },
-        "incremental_tools_legacy_gcp": {
-          "type": "boolean"
-        },
         "instant_interrupt": {
           "type": "boolean"
         },
@@ -8854,6 +9060,9 @@
           "type": "boolean"
         },
         "mcp_connection_sharing": {
+          "type": "boolean"
+        },
+        "mcp_direct_call_mixed_output": {
           "type": "boolean"
         },
         "mcp_lazy_stdio_startup": {
@@ -8925,6 +9134,9 @@
         "output_token_replay": {
           "type": "boolean"
         },
+        "pathless_host_skills": {
+          "type": "boolean"
+        },
         "per_environment_context": {
           "type": "boolean"
         },
@@ -8956,6 +9168,9 @@
           "type": "boolean"
         },
         "prefer_mxc": {
+          "type": "boolean"
+        },
+        "prefer_search_mcp": {
           "type": "boolean"
         },
         "prevent_idle_sleep": {
@@ -9023,6 +9238,9 @@
         },
         "rollout_budget": {
           "$ref": "#/definitions/FeatureToml_for_RolloutBudgetConfigToml"
+        },
+        "rollout_image_blobs": {
+          "type": "boolean"
         },
         "runtime_agent_instances": {
           "$ref": "#/definitions/FeatureToml_for_RuntimeAgentInstancesConfigToml"
@@ -9675,7 +9893,7 @@
       "type": "boolean"
     },
     "thread_unload_delay_secs": {
-      "description": "Seconds a thread must have no subscribers and no activity before app-server unloads it. Defaults to 60 (1 minute); zero unloads immediately. Resolved when each thread is loaded; request config overrides apply per thread.",
+      "description": "Seconds app-server waits to unload an idle thread after its last subscriber leaves. Automatic progress subscriptions alone do not keep a reloadable child loaded once its owner leaves. The delay restarts when the last observer leaves. Unloading releases the thread's MCP connections. State held only by an MCP server can be lost when its last connection closes. Defaults to 60 seconds. Zero unloads immediately. Resolved per thread at load time.",
       "format": "uint64",
       "minimum": 0.0,
       "type": "integer"

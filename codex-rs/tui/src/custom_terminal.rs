@@ -76,9 +76,11 @@ pub(crate) fn osc8_hyperlink_parts(symbol: &str) -> Option<(&str, &str)> {
 pub struct Frame<'a> {
     /// Where should the cursor be after drawing this frame?
     ///
-    /// If `None`, the cursor is hidden and its position is controlled by the backend. If `Some((x,
-    /// y))`, the cursor is shown and placed at `(x, y)` after the call to `Terminal::draw()`.
+    /// If `None`, the cursor is hidden. Otherwise it is shown at the requested position.
     pub(crate) cursor_position: Option<Position>,
+
+    /// Optional IME anchor for terminals that compose text even when the cursor is hidden.
+    pub(crate) hidden_cursor_position: Option<Position>,
 
     /// Visible cursor shape to apply after drawing this frame.
     cursor_style: SetCursorStyle,
@@ -148,6 +150,7 @@ where
     backend: B,
     pub(crate) virtual_image_base: Option<u32>,
     pub(crate) bidi_layout: bool,
+    pub(crate) ambiguous_width: crate::width::AmbiguousWidth,
     /// Holds the results of the current and previous draw calls. The two are compared at the end
     /// of each draw pass to output the necessary updates to the terminal
     buffers: [Buffer; 2],
@@ -242,6 +245,7 @@ where
             backend,
             virtual_image_base: None,
             bidi_layout: false,
+            ambiguous_width: crate::width::AmbiguousWidth::Narrow,
             buffers: [Buffer::empty(Rect::ZERO), Buffer::empty(Rect::ZERO)],
             current: 0,
             hidden_cursor: false,
@@ -274,7 +278,7 @@ where
         terminal
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn set_screen_size_for_test(&mut self, size: Size) {
         self.screen_size_override = Some(size);
     }
@@ -284,6 +288,7 @@ where
         Frame {
             image_placements: Vec::new(),
             cursor_position: None,
+            hidden_cursor_position: None,
             cursor_style: SetCursorStyle::DefaultUserShape,
             viewport_area: self.viewport_area,
             buffer: self.current_buffer_mut(),
@@ -421,6 +426,7 @@ where
         // stdout first. But we also can't keep the frame around, since it holds a &mut to
         // Buffer. Thus, we're taking the important data out of the Frame and dropping it.
         let cursor_position = frame.cursor_position;
+        let hidden_cursor_position = frame.hidden_cursor_position;
         let cursor_style = frame.cursor_style;
         let mut images = std::mem::take(&mut frame.image_placements);
         let first_id = if let Some(base) = self.virtual_image_base {
@@ -539,8 +545,14 @@ where
         }
 
         match cursor_position {
-            None if !self.hidden_cursor => self.hide_cursor()?,
-            None => {}
+            None => {
+                if !self.hidden_cursor {
+                    self.hide_cursor()?;
+                }
+                if let Some(position) = hidden_cursor_position {
+                    self.set_cursor_position(position)?;
+                }
+            }
             Some(position) => {
                 if self.cursor_style_changed || cursor_style != SetCursorStyle::DefaultUserShape {
                     self.set_cursor_style_with_repair(cursor_style)?;
@@ -719,10 +731,17 @@ enum DrawCommand {
     ClearToEnd { x: u16, y: u16 },
 }
 
+#[allow(deprecated)]
+fn is_skip(cell: &Cell) -> bool {
+    cell.diff_option == CellDiffOption::Skip
+        || (cell.skip && cell.diff_option == CellDiffOption::None)
+}
+
 fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
     let next_buffer = &b.content;
 
     let mut updates = vec![];
+    let mut cell_updates = Vec::new();
     let mut last_nonblank_columns = vec![0; a.area.height as usize];
     for y in 0..a.area.height {
         let row_start = y as usize * a.area.width as usize;
@@ -738,6 +757,20 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
         while column < row.len() {
             let cell = &row[column];
             let width = usize::from(cell.cell_width());
+            // Ratatui can skip a VS16 emoji's overlay or its removal if either cell stays unchanged.
+            if width == 2 && column + 1 < row.len() && cell.symbol().contains('\u{fe0f}') {
+                let pair = &row[column..column + 2];
+                let old = &previous_row[column..column + 2];
+                if pair != old
+                    && (pair[1].symbol() != " " || old[1].symbol() != " ")
+                    && pair
+                        .iter()
+                        .all(|c| !is_skip(c) && c.diff_option == CellDiffOption::None)
+                {
+                    let (x, y) = a.pos_of(row_start + column);
+                    cell_updates.extend([(x, y, cell), (x + 1, y, &pair[1])]);
+                }
+            }
             // A trailing clear must neither swallow a forced repaint nor erase skipped cells.
             if cell.symbol() != " "
                 || cell.bg != Color::Reset
@@ -777,23 +810,47 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
         last_nonblank_columns[y as usize] = last_nonblank_column as u16;
     }
 
-    // Preserve Ratatui's native Skip, AlwaysUpdate, and multi-width diff semantics.
-    let mut cell_updates = a.diff_iter(b).collect::<Vec<_>>();
-    // Ratatui's ForcedWidth path skips trailing-cell invalidation when a styled wide cell shrinks.
     let visible_on_blank = Modifier::REVERSED
         .union(Modifier::UNDERLINED)
         .union(Modifier::SLOW_BLINK)
         .union(Modifier::RAPID_BLINK)
         .union(Modifier::CROSSED_OUT);
+    let has_visible_style =
+        |cell: &Cell| cell.bg != Color::Reset || cell.modifier.intersects(visible_on_blank);
+
+    // Preserve Ratatui's native Skip, AlwaysUpdate, and multi-width diff semantics.
+    for (x, y, cell) in a.diff_iter(b) {
+        cell_updates.push((x, y, cell));
+        let width = cell.cell_width();
+        let end = x.saturating_add(width);
+        if width < 2 || end >= b.area.right() {
+            continue;
+        }
+        // When a wide glyph overwrites another's leader, Foot can clear the
+        // exposed columns even if both buffers store the same styled blanks.
+        let previous_end = (x..end)
+            .map(|col| col.saturating_add(a[(col, y)].cell_width()))
+            .max()
+            .unwrap_or(end)
+            .min(b.area.right());
+        let mut col = end;
+        while col < previous_end {
+            let exposed = &b[(col, y)];
+            if exposed.symbol() == " " && has_visible_style(exposed) && !is_skip(exposed) {
+                cell_updates.push((col, y, exposed));
+            }
+            // Never repaint a continuation inside another new glyph.
+            col = col.saturating_add(exposed.cell_width().max(1));
+        }
+    }
+    // Ratatui's ForcedWidth path skips trailing-cell invalidation when a styled wide cell shrinks.
     for (i, (current, previous)) in next_buffer.iter().zip(a.content.iter()).enumerate() {
         let CellDiffOption::ForcedWidth(current_width) = current.diff_option else {
             continue;
         };
         let current_width = usize::from(current_width.get());
         let previous_width = usize::from(previous.cell_width());
-        if previous_width <= current_width
-            || (previous.bg == Color::Reset && !previous.modifier.intersects(visible_on_blank))
-        {
+        if previous_width <= current_width || !has_visible_style(previous) {
             continue;
         }
 
@@ -803,10 +860,7 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
             .skip(i + current_width)
             .take(previous_width - current_width)
         {
-            #[allow(deprecated)]
-            let is_skip = cell.diff_option == CellDiffOption::Skip
-                || (cell.skip && cell.diff_option == CellDiffOption::None);
-            if !is_skip {
+            if !is_skip(cell) {
                 let (x, y) = a.pos_of(index);
                 cell_updates.push((x, y, cell));
             }
@@ -815,9 +869,23 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
     cell_updates.sort_unstable_by_key(|(x, y, _)| (*y, *x));
     cell_updates.dedup_by_key(|(x, y, _)| (*y, *x));
 
+    // Paint covered spaces before their glyph, but leave visible overlays on top.
+    for i in 1..cell_updates.len() {
+        let (x, y, cell) = cell_updates[i - 1];
+        let (next_x, next_y, next) = cell_updates[i];
+        // Some terminals draw • across two columns. Paint its padding first so it
+        // cannot overwrite the message, even when only the prefix is redrawn.
+        if y == next_y
+            && next.symbol() == " "
+            && (next_x - x < cell.cell_width() || (cell.symbol() == "•" && next_x == x + 1))
+        {
+            cell_updates.swap(i - 1, i);
+        }
+    }
+
     for (x, y, cell) in cell_updates {
         let row = usize::from(y - a.area.y);
-        if x <= last_nonblank_columns[row] {
+        if x - a.area.x <= last_nonblank_columns[row] {
             updates.push(DrawCommand::Put {
                 x,
                 y,
@@ -885,6 +953,9 @@ where
                 }
                 let symbol = hyperlink.map_or_else(|| cell.symbol(), |(_, visible)| visible);
                 queue!(writer, Print(symbol))?;
+                if cell.cell_width() > 1 {
+                    last_pos = None;
+                }
             }
             DrawCommand::ClearToEnd { .. } => {
                 queue!(writer, SetAttribute(crossterm::style::Attribute::Reset))?;

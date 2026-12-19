@@ -78,6 +78,8 @@ use ratatui::text::Text;
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
+use unicode_bidi::Direction;
+use unicode_bidi::get_base_direction;
 use unicode_segmentation::UnicodeSegmentation;
 
 mod inline_directives;
@@ -389,7 +391,7 @@ impl TableState {
 struct RenderedTableLines {
     table_lines: Vec<HyperlinkLine>,
     table_lines_prewrapped: bool,
-    spillover_lines: Vec<HyperlinkLine>,
+    spillover_lines: Vec<(HyperlinkLine, crate::markdown_copy::CopyLine)>,
 }
 
 /// Classification of a table column for width-allocation priority.
@@ -1399,8 +1401,9 @@ impl<'a, 'policy> Writer<'a, 'policy> {
             pending_marker_line = false;
         }
         self.pending_marker_line = false;
-        for spillover_line in spillover_lines {
-            self.push_hyperlink_line(spillover_line);
+        for (line, copy) in spillover_lines {
+            self.push_hyperlink_line(line);
+            self.copy_line.take_inline_from(copy);
             self.flush_current_line();
         }
         self.needs_newline = true;
@@ -1612,9 +1615,9 @@ impl<'a, 'policy> Writer<'a, 'policy> {
         let metrics = Self::collect_table_column_metrics(&header, &rows, column_count);
         let available_width = self.available_table_width(column_count);
         let widths = Self::compute_column_widths(&metrics, available_width);
-        let spillover_lines: Vec<HyperlinkLine> = spillover_rows
+        let spillover_lines = spillover_rows
             .into_iter()
-            .flat_map(|spillover| spillover.lines)
+            .flat_map(|cell| cell.lines.into_iter().zip(cell.copies))
             .collect();
         let header_style =
             foreground_style_for_scopes(&["entity.name.type", "support.type", "variable"])
@@ -1699,7 +1702,24 @@ impl<'a, 'policy> Writer<'a, 'policy> {
                 end - TABLE_COLUMN_GAP / 2
             })
             .collect();
+        // Keep the grid in Markdown order. Only the terminal bidi pass needs
+        // its direction and the width of any omitted trailing cell padding.
+        let rtl = header
+            .iter()
+            .chain(rows.iter().flatten())
+            .flat_map(|cell| &cell.lines)
+            .filter_map(|line| line.source.as_ref())
+            .map(|source| get_base_direction(source.text.as_ref()))
+            .find(|direction| *direction != Direction::Mixed)
+            == Some(Direction::Rtl);
         for line in &mut out {
+            if rtl && line.source.is_none() {
+                // The rules between rows follow the same column order as the cells.
+                crate::markdown_copy::table::attach(
+                    line,
+                    Some(crate::markdown_copy::table::TableLine::empty(table)),
+                );
+            }
             if let Some(table) = line
                 .source
                 .as_mut()
@@ -1707,6 +1727,7 @@ impl<'a, 'policy> Writer<'a, 'policy> {
                 .and_then(|copy| std::sync::Arc::make_mut(copy).table.as_mut())
             {
                 table.grid_columns = Some(std::sync::Arc::clone(&edges));
+                table.rtl_width = rtl.then_some(end - TABLE_COLUMN_GAP);
             }
         }
         RenderedTableLines {
@@ -2574,6 +2595,8 @@ impl<'a, 'policy> Writer<'a, 'policy> {
                 span.style = span.style.patch(style);
                 if plain_target {
                     inline.push(crate::markdown_copy::Inline::Literal);
+                } else {
+                    inline.push(crate::markdown_copy::Inline::FormattedPath);
                 }
             }
             let previous = std::mem::replace(&mut self.copy_inline, inline);
@@ -2605,15 +2628,17 @@ impl<'a, 'policy> Writer<'a, 'policy> {
     }
 
     fn push_local_link_label_span(&mut self, span: Span<'static>) {
+        use crate::markdown_copy::Inline;
+        use crate::markdown_copy::MAX_COPY_DEPTH;
+
         if let Some(link) = self.link.as_mut() {
-            link.local_label.push((
-                span,
-                self.copy_inline[..self
-                    .copy_inline
-                    .len()
-                    .min(crate::markdown_copy::MAX_COPY_DEPTH)]
-                    .to_vec(),
-            ));
+            let marks = &self.copy_inline;
+            let mut inline = marks[..marks.len().min(MAX_COPY_DEPTH)].to_vec();
+            // CopyLine needs the code leaf even when a file label exceeds the depth limit.
+            if marks.len() > MAX_COPY_DEPTH && marks.last() == Some(&Inline::Code) {
+                inline[MAX_COPY_DEPTH - 1] = Inline::Code;
+            }
+            link.local_label.push((span, inline));
         }
     }
 

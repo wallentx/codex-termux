@@ -340,6 +340,11 @@ def _variant_definition_name(base: str, variant: dict[str, Any]) -> str | None:
     # those titles from the branch discriminator or other identifying shape.
     props = variant.get("properties")
     if isinstance(props, dict):
+        # Preserve explicit titles for kind-tagged unions without renaming older SDK types.
+        kind = _literal_from_property(props, "kind")
+        if kind is not None and variant.get("title") == f"{_to_pascal_case(kind)}{base}":
+            return variant["title"]
+
         for key in DISCRIMINATOR_KEYS:
             literal = _literal_from_property(props, key)
             if literal is None:
@@ -587,6 +592,7 @@ def generate_v2_all(schema_dir: Path, *, format_output: bool = True) -> None:
                 "--target-python-version",
                 "3.10",
                 "--use-standard-collections",
+                "--use-tuple-for-fixed-items",
                 "--enum-field-as-literal",
                 "one",
                 "--field-constraints",

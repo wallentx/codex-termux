@@ -27,7 +27,7 @@ async fn lost_mutation_reply_preserves_work_without_resubmitting() -> Result<()>
     let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
     let id = ThreadId::new();
     app.bind_thread_view(Some(id));
-    app.primary_thread_id = Some(id);
+    app.bind_task_root(id);
     app.configure_test_thread(id);
     app.ensure_thread_channel(id)
         .store
@@ -382,9 +382,15 @@ async fn disconnected_config_panel_keeps_input() -> Result<()> {
 #[tokio::test]
 async fn remote_disconnect_retires_voice_before_reconnecting() -> Result<()> {
     let (mut app, _events, _ops) = make_test_app_with_channels().await;
-    let thread_id = ThreadId::new();
+    let (mut session, _, proxy) =
+        super::session_lifecycle_requests::start_recording_remote_app_server(&app.config).await?;
+    let started = session.start_thread(&app.config).await?;
+    let thread_id = started.session.thread_id;
+    app.bind_test_backend(session.backend_id());
+    app.backend_registry.connect(&session);
+    app.claim_started_thread(&mut session, thread_id).await?;
     app.bind_thread_view(Some(thread_id));
-    app.configure_test_thread_quiet(thread_id);
+    app.chat_widget.handle_thread_session_quiet(started.session);
     app.app_server_target = AppServerTarget::Remote {
         endpoint: crate::resolve_remote_addr("ws://127.0.0.1:9")?,
     };
@@ -396,8 +402,7 @@ async fn remote_disconnect_retires_voice_before_reconnecting() -> Result<()> {
     let (replacement, _, _, _) = make_chatwidget_manual_with_sender().await;
     app.replace_chat_widget(replacement);
     app.bind_thread_view(/*thread_id*/ None);
-    let (mut session, _, proxy) =
-        super::session_lifecycle_requests::start_recording_remote_app_server(&app.config).await?;
+    assert_eq!(app.voice_owner_thread_id(), Some(thread_id));
     proxy.abort();
     assert!(proxy.await.unwrap_err().is_cancelled());
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -521,7 +526,7 @@ async fn reconnect_rechecks_managed_statusline_before_resuming_a_saved_provider(
         let id = ThreadId::new();
         app.config.model = Some("gpt-test".into());
         app.bind_thread_view(Some(id));
-        app.primary_thread_id = Some(id);
+        app.bind_task_root(id);
         app.local_settings.tui.status_line_provider =
             Some(Box::new(StatusLineSelection::Mcp(StatusLineProviderId {
                 server: "fixture".into(),
@@ -799,7 +804,7 @@ async fn rejected_initial_thread_start_reconnects_and_submits_prompt_once() -> R
                     .contains("startup prompt")
             );
         } else {
-            assert_eq!(app.primary_thread_id, Some(thread_id));
+            assert_eq!(app.root_thread_id(), Some(thread_id));
             assert_snapshot!(
                 "rejected_startup_reconnected",
                 normalize_snapshot_paths(render_bottom_popup(&app.chat_widget, /*width*/ 80))

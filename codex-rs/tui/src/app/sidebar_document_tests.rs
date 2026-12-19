@@ -2,7 +2,6 @@
 #![cfg(not(windows))]
 
 use super::*;
-use crate::app::owned_transcript::tests::attach_thread;
 use crate::app::test_support::enable_side_retention;
 use crate::app::test_support::side_frame;
 use crate::app::tests::make_test_app_with_channels;
@@ -16,6 +15,116 @@ use pretty_assertions::assert_eq;
 use ratatui::layout::Size;
 use ratatui::style::Modifier;
 use unicode_width::UnicodeWidthStr;
+
+#[tokio::test]
+async fn sidebar_links_restore_hidden_and_unfocused_tabs_until_a_manual_switch() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    enable_side_retention(&mut app)?;
+    app.local_settings.tui.animations = false;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let session = server.start_thread(&app.config).await?.session;
+    let parent = session.thread_id;
+    app.configure_test_session(session);
+    let state = |app: &App| (app.visible_sidebar_tab(), app.panel_focus());
+    let guide = app.open_preview(&mut tui, &mut server, "guide.md").await?;
+    app.hide_sidebar(&mut tui, &mut server).await?;
+    // A late file-link resolution must not take focus back from Conversation only.
+    app.open_agents_overview(&server);
+    app.focus_workspace_composer(&mut tui);
+    let link = FileLink {
+        path: "guide.md".into(),
+        location: None,
+    };
+    // The failed desktop request already queued its fallback before the next click.
+    assert!(app.document_request_is_current(&tui, &server, parent, parent));
+    let old = tokio::spawn(async {}).id();
+    let current = tokio::spawn(async {});
+    let current_id = current.id();
+    app.sidebar_mut().desktop_click = Some(tokio_util::task::AbortOnDropHandle::new(current));
+    let stale = AppEvent::OpenSidebarDocument {
+        fallback_for: Some(old),
+        backend_id: server.backend_id(),
+        focused_thread: parent,
+        source: parent,
+        link: link.clone(),
+    };
+    Box::pin(app.handle_event(&mut tui, &mut server, stale)).await?;
+    assert_eq!(
+        app.sidebar()
+            .unwrap()
+            .desktop_click
+            .as_ref()
+            .unwrap()
+            .abort_handle()
+            .id(),
+        current_id
+    );
+    app.open_document(&tui, &server, parent, link);
+    let leader = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    for key in [leader, KeyCode::Char('o').into()] {
+        Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key))).await?;
+    }
+    assert!(!app.agents_overview.workspace.is_open());
+    let resolved = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await?
+            .expect("document resolver");
+        if matches!(event, AppEvent::SidebarDocumentResolved { .. }) {
+            break event;
+        }
+    };
+    assert!(matches!(
+        resolved,
+        AppEvent::SidebarDocumentResolved { path: Ok(_), .. }
+    ));
+    Box::pin(app.handle_event(&mut tui, &mut server, resolved)).await?;
+    assert_eq!(state(&app), (None, None));
+    let notes = app.open_preview(&mut tui, &mut server, "notes.md").await?;
+    let image = app
+        .open_preview(&mut tui, &mut server, "figure.png")
+        .await?;
+    // Closing a background tab leaves the current reader and its return path intact.
+    app.close_sidebar_tab(&mut tui, &mut server, notes).await?;
+    assert_eq!(app.visible_sidebar_tab(), Some(image));
+    app.close_sidebar_tab(&mut tui, &mut server, image).await?;
+    assert_eq!(
+        app.sidebar()
+            .unwrap()
+            .hidden_content()
+            .and_then(SidebarContent::tab),
+        Some(guide)
+    );
+
+    app.restore_sidebar(&mut tui, &mut server).await?;
+    app.focus_workspace_composer(&mut tui);
+    let notes = app.open_preview(&mut tui, &mut server, "notes.md").await?;
+    let image = app
+        .open_preview(&mut tui, &mut server, "figure.png")
+        .await?;
+    app.close_sidebar_tab(&mut tui, &mut server, image).await?;
+    assert_eq!(state(&app), (Some(notes), Some(PaneFocus::Sidebar)));
+    app.close_sidebar_tab(&mut tui, &mut server, notes).await?;
+    assert_eq!(state(&app), (Some(guide), Some(PaneFocus::Main)));
+
+    let notes = app.open_preview(&mut tui, &mut server, "notes.md").await?;
+    app.activate_sidebar_tab(&mut tui, &mut server, guide)
+        .await?;
+    app.activate_sidebar_tab(&mut tui, &mut server, notes)
+        .await?;
+    app.close_sidebar_tab(&mut tui, &mut server, notes).await?;
+    assert_eq!(state(&app), (Some(guide), Some(PaneFocus::Sidebar)));
+    app.zoomed_thread = Some(parent);
+    let notes = app.open_preview(&mut tui, &mut server, "notes.md").await?;
+    app.focus_workspace_composer(&mut tui);
+    app.close_sidebar_tab(&mut tui, &mut server, notes).await?;
+    let split = side_frame(&mut app, &mut tui, Size::new(140, 20))?;
+    assert!(split.contains("guide.md"), "{split}");
+    assert_eq!(app.panel_focus(), Some(PaneFocus::Main));
+    server.shutdown().await?;
+    Ok(())
+}
 
 #[test]
 fn focused_markdown_link_opens_read_only_preview_only_with_workspace() -> Result<()> {
@@ -41,8 +150,9 @@ async fn document_preview_scenario() -> Result<()> {
     app.config.cwd =
         codex_utils_absolute_path::AbsolutePathBuf::try_from(dir.path().canonicalize()?)?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-    let parent = server.start_thread(&app.config).await?.session.thread_id;
-    attach_thread(&mut app, parent);
+    let session = server.start_thread(&app.config).await?.session;
+    let parent = session.thread_id;
+    app.configure_test_session(session);
     app.transcript_cells = vec![Arc::new(AgentMarkdownCell::new(
         "[Guide](./guide.md)".into(),
         dir.path(),
@@ -187,8 +297,7 @@ async fn document_preview_scenario() -> Result<()> {
         path: "guide.md".into(),
         location: None,
     };
-    app.open_document(&mut tui, &mut server, parent, path.clone())
-        .await?;
+    app.open_document(&tui, &server, parent, path.clone());
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     let mut other_backend =
         Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
@@ -452,20 +561,18 @@ async fn document_preview_scenario() -> Result<()> {
         )),
     ))
     .await?;
-    app.open_document(&mut tui, &mut server, parent, path)
-        .await?;
+    app.open_document(&tui, &server, parent, path);
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     assert_eq!(app.sidebar().unwrap().documents.len(), 1);
     app.open_document(
-        &mut tui,
-        &mut server,
+        &tui,
+        &server,
         parent,
         FileLink {
             path: "closed.md".into(),
             location: None,
         },
-    )
-    .await?;
+    );
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     // A closed tab can cancel its read. Hold an already completed result to test late dispatch.
     let closed_document_result = next_document_event(false).await;
@@ -489,15 +596,14 @@ async fn document_preview_scenario() -> Result<()> {
     )?;
     for location in [None, Some(SourceLocation::single(/*line*/ 3, Some(5)))] {
         app.open_document(
-            &mut tui,
-            &mut server,
+            &tui,
+            &server,
             parent,
             FileLink {
                 path: "./main.rs".into(),
                 location,
             },
-        )
-        .await?;
+        );
         Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
         if location.is_none() {
             Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await))
@@ -556,8 +662,7 @@ async fn document_preview_scenario() -> Result<()> {
         .unwrap();
     assert!(view.begin_select_mode(cells));
     let range = crate::markdown_render::sidebar_file_link("./main.rs#L1-L2").unwrap();
-    app.open_document(&mut tui, &mut server, parent, range)
-        .await?;
+    app.open_document(&tui, &server, parent, range);
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     assert_eq!(app.sidebar().unwrap().documents.len(), 2);
     let doc = app.sidebar_mut().documents.get_mut(&id).unwrap();
@@ -600,15 +705,14 @@ async fn document_preview_scenario() -> Result<()> {
         ));
     image::RgbImage::new(24, 16).save(dir.path().join("figure.png"))?;
     app.open_document(
-        &mut tui,
-        &mut server,
+        &tui,
+        &server,
         parent,
         FileLink {
             path: "figure.png".into(),
             location: None,
         },
-    )
-    .await?;
+    );
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
     let image = side_frame(&mut app, &mut tui, Size::new(160, 15))?;
@@ -628,17 +732,44 @@ async fn document_preview_scenario() -> Result<()> {
     Image preview unavailable in this terminal
     esc close · c copy path · p show path · ←/→ tabs
     ");
+    // The same action and file identity must back the image button and footer.
+    let doc = app.sidebar_mut().active_document().unwrap();
+    let file = crate::sidebar_file::LocalFile::inspect(&doc.path)
+        .await
+        .expect("local image");
+    doc.path_actions.set_local_file(Some(file));
+    let _ = side_frame(&mut app, &mut tui, Size::new(160, 20))?;
+    let doc = app.focused_document().unwrap();
+    for ch in ['o', 'f'] {
+        let action = doc
+            .path_actions
+            .desktop_key(KeyCode::Char(ch).into(), &app.keymap)
+            .unwrap();
+        let areas: Vec<_> = doc
+            .path_actions
+            .targets
+            .iter()
+            .filter_map(|(target, rect)| (*target == action).then_some(*rect))
+            .collect();
+        assert_eq!(areas.len(), 2);
+        assert_eq!(areas[1].width, 21);
+        assert!(areas[1].bottom() < areas[0].y);
+    }
+    app.sidebar_mut()
+        .active_document()
+        .unwrap()
+        .path_actions
+        .set_local_file(/*file*/ None);
     assert_eq!(app.sidebar().unwrap().documents.len(), 2);
     app.open_document(
-        &mut tui,
-        &mut server,
+        &tui,
+        &server,
         parent,
         FileLink {
             path: "notes.md".into(),
             location: None,
         },
-    )
-    .await?;
+    );
     app.overlay = Some(crate::pager_overlay::Overlay::Transcript(
         crate::pager_overlay::TranscriptOverlay::new(Vec::new(), app.keymap.pager.clone()),
     ));
@@ -655,15 +786,14 @@ size 123
 ",
     )?;
     app.open_document(
-        &mut tui,
-        &mut server,
+        &tui,
+        &server,
         parent,
         FileLink {
             path: "pointer.png".into(),
             location: None,
         },
-    )
-    .await?;
+    );
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
     let pointer = side_frame(&mut app, &mut tui, Size::new(200, 15))?;
@@ -689,7 +819,11 @@ size 123
         /*initial_user_message*/ None,
     );
     app.install_thread_widget(
-        child, init, /*session*/ None, /*retain_previous*/ true,
+        child,
+        init,
+        /*session*/ None,
+        app.task_root,
+        /*retain_previous*/ true,
     );
     assert!(
         !app.view_for_thread(parent)
@@ -704,16 +838,15 @@ size 123
             dir.path().join(directory).join("shared/guide.md"),
             "# Guide",
         )?;
-        Box::pin(app.open_document(
-            &mut tui,
-            &mut server,
+        app.open_document(
+            &tui,
+            &server,
             parent,
             FileLink {
                 path: format!("{directory}/shared/guide.md"),
                 location: None,
             },
-        ))
-        .await?;
+        );
         Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
         Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
     }
@@ -750,16 +883,15 @@ size 123
             dir.path().join(directory).join("guide.md"),
             format!("{long_file}Original ending."),
         )?;
-        Box::pin(app.open_document(
-            &mut tui,
-            &mut server,
+        app.open_document(
+            &tui,
+            &server,
             parent,
             FileLink {
                 path: format!("{directory}/guide.md"),
                 location: None,
             },
-        ))
-        .await?;
+        );
         Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
         Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(false).await)).await?;
     }
@@ -773,15 +905,14 @@ size 123
     // If resolution itself fails, there is no new tab in which to show the path.
     let tab_count = app.sidebar().unwrap().documents.len();
     app.open_document(
-        &mut tui,
-        &mut server,
+        &tui,
+        &server,
         parent,
         FileLink {
             path: "~/notes.md".into(),
             location: None,
         },
-    )
-    .await?;
+    );
     Box::pin(app.handle_event(&mut tui, &mut server, next_document_event(true).await)).await?;
     assert_eq!(app.sidebar().unwrap().documents.len(), tab_count);
     assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
@@ -899,6 +1030,70 @@ size 123
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(toggle))).await?;
     assert!(app.sidebar().unwrap().visible_content() == document);
     assert!(side_frame(&mut app, &mut tui, size)?.contains("Updated ending."));
+    // A watch refresh can replace the reader between two characters of a Find query.
+    let pane = app.sidebar_mut();
+    pane.show(document.unwrap(), PaneFocus::Sidebar);
+    let doc = pane.active_document().unwrap();
+    let file = crate::sidebar_file::LocalFile::inspect(&doc.path)
+        .await
+        .expect("local guide");
+    doc.reader().unwrap().0.begin_search();
+    assert!(side_frame(&mut app, &mut tui, size)?.contains("Find:"));
+    let doc = app.sidebar_mut().active_document().unwrap();
+    doc.path_actions.set_local_file(Some(file));
+    doc.loaded(Ok(DocumentContent::Text("New contents".into())));
+    let shortcuts = |app: &App| {
+        ['o', 'f'].map(|ch| {
+            app.focused_document()
+                .unwrap()
+                .path_actions
+                .desktop_key(KeyCode::Char(ch).into(), &app.keymap)
+                .is_some()
+        })
+    };
+    assert_eq!(shortcuts(&app), [false, false]);
+    let refreshed = side_frame(&mut app, &mut tui, size)?;
+    assert!(refreshed.contains("New contents"), "{refreshed}");
+    assert_eq!(shortcuts(&app), [true, true]);
+
+    // Clicking the current tab's footer supersedes unresolved navigation.
+    app.sidebar_mut().focus_document_request = Some(uuid::Uuid::new_v4());
+    let press = link_press(&refreshed, "show path");
+    let release = MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        ..press
+    };
+    for mouse in [press, release] {
+        Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Mouse(mouse))).await?;
+    }
+    assert_eq!(app.sidebar().unwrap().focus_document_request, None);
+    assert_eq!(app.focused_document().unwrap().path_actions.scroll, Some(0));
+    let doc = app.sidebar_mut().active_document().unwrap();
+    doc.path_actions.dismiss();
+
+    // Even when the error uses every row, a failed or timed-out request cannot block Finder.
+    doc.loaded(Err(eyre!("{}", "long path ".repeat(100))));
+    let (tx, rx) = oneshot::channel();
+    doc.path_actions.desktop = desktop_request::DesktopRequest::Pending {
+        deadline: Instant::now(),
+        result: rx,
+    };
+    tx.send(Err("No supported app. Use Finder.")).unwrap();
+    let failed = side_frame(&mut app, &mut tui, size)?;
+    assert!(!failed.contains("copy path"), "{failed}");
+    assert_eq!(shortcuts(&app), [true, true]);
+    let (tx, rx) = oneshot::channel();
+    app.sidebar_mut()
+        .active_document()
+        .unwrap()
+        .path_actions
+        .desktop = desktop_request::DesktopRequest::Pending {
+        deadline: Instant::now(),
+        result: rx,
+    };
+    side_frame(&mut app, &mut tui, size)?;
+    assert!(tx.is_closed());
+    assert_eq!(shortcuts(&app), [true, true]);
     server.shutdown().await?;
     Ok(())
 }

@@ -750,11 +750,16 @@ async fn rebuild_with_session_layers_refreshes_requirements() -> std::io::Result
         thread_config.cwd.to_path_buf(),
         &refreshed_layer_stack,
         codex_home.abs(),
+        ProjectLayers::Refreshed,
     )
     .await?;
     assert_eq!(
         config.config_layer_stack.applied_config_server(),
         refreshed_layer_stack.applied_config_server()
+    );
+    assert_eq!(
+        config.config_layer_stack.startup_warnings(),
+        refreshed_layer_stack.startup_warnings()
     );
 
     // User-only refreshes keep this policy; managed refreshes must supply it.
@@ -885,6 +890,7 @@ async fn rebuild_with_session_layers_refreshes_plugin_derived_mcp_config() -> an
         thread_config.cwd.to_path_buf(),
         &refreshed_layer_stack,
         codex_home.abs(),
+        ProjectLayers::Refreshed,
     )
     .await?;
     let plugins_manager =

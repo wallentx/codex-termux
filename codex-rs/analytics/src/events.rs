@@ -41,6 +41,7 @@ use codex_protocol::approvals::NetworkApprovalProtocol;
 use codex_protocol::error::CodexErrorSubreason;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::models::SandboxPermissions;
+use codex_protocol::protocol::GranularApprovalConfig;
 use codex_protocol::protocol::GuardianAssessmentOutcome;
 use codex_protocol::protocol::GuardianCommandSource;
 use codex_protocol::protocol::GuardianRiskLevel;
@@ -471,6 +472,7 @@ pub struct GuardianReviewEventParams {
     pub risk_level: Option<GuardianRiskLevel>,
     pub user_authorization: Option<GuardianUserAuthorization>,
     pub outcome: Option<GuardianAssessmentOutcome>,
+    pub guardian_response_id: Option<String>,
     pub guardian_thread_id: Option<String>,
     pub guardian_session_kind: Option<GuardianReviewSessionKind>,
     pub guardian_model: Option<String>,
@@ -557,6 +559,8 @@ impl GuardianReviewTrackContext {
             risk_level: result.risk_level,
             user_authorization: result.user_authorization,
             outcome: result.outcome,
+            // A cached approval or cancellation can supersede the sampled verdict.
+            guardian_response_id: result.outcome.and(result.guardian_response_id),
             guardian_thread_id: result.guardian_thread_id,
             guardian_session_kind: result.guardian_session_kind,
             guardian_model: result.guardian_model,
@@ -608,6 +612,7 @@ pub struct GuardianReviewAnalyticsResult {
     pub risk_level: Option<GuardianRiskLevel>,
     pub user_authorization: Option<GuardianUserAuthorization>,
     pub outcome: Option<GuardianAssessmentOutcome>,
+    pub guardian_response_id: Option<String>,
     pub guardian_thread_id: Option<String>,
     pub guardian_session_kind: Option<GuardianReviewSessionKind>,
     pub guardian_model: Option<String>,
@@ -636,6 +641,7 @@ impl GuardianReviewAnalyticsResult {
             risk_level: None,
             user_authorization: None,
             outcome: None,
+            guardian_response_id: None,
             guardian_thread_id: None,
             guardian_session_kind: None,
             guardian_model: None,
@@ -901,6 +907,8 @@ pub(crate) enum WebSearchActionKind {
 #[derive(Serialize)]
 pub(crate) struct CodexCommandExecutionEventParams {
     pub(crate) sandbox_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) executor_environment_id: Option<String>,
     pub(crate) model_slug: Option<String>,
     pub(crate) reasoning_effort: Option<String>,
     #[serde(flatten)]
@@ -1208,10 +1216,13 @@ pub(crate) struct CodexTurnEventParams {
     pub(crate) reasoning_summary: Option<String>,
     pub(crate) service_tier: String,
     pub(crate) approval_policy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) granular_approval_config: Option<GranularApprovalConfig>,
     pub(crate) approvals_reviewer: String,
     pub(crate) guardian_v2_enabled: bool,
     pub(crate) multi_agent_version: codex_protocol::protocol::MultiAgentVersion,
     pub(crate) sandbox_network_access: bool,
+    pub(crate) windows_mxc_opt_out: bool,
     pub(crate) collaboration_mode: Option<&'static str>,
     pub(crate) personality: Option<String>,
     pub(crate) workspace_kind: Option<String>,

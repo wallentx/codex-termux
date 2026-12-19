@@ -61,7 +61,7 @@ async fn execution_cancellation_respects_network_approval_boundary(
         }
 
         async fn run(
-            self: Arc<Self>,
+            self,
             _session: Arc<Session>,
             _ctx: Arc<crate::session::turn_context::TurnContext>,
             _input: Vec<crate::session::TurnInput>,
@@ -416,11 +416,13 @@ async fn session_approved_hosts_are_scoped_by_environment() {
         environment_id: "remote".to_string(),
         ..local_key.clone()
     };
+    assert!(service.can_discard_session_policy());
     service
         .session_approved_hosts
         .lock()
         .await
         .insert(local_key);
+    assert!(!service.can_discard_session_policy());
 
     assert!(
         !service
@@ -429,6 +431,9 @@ async fn session_approved_hosts_are_scoped_by_environment() {
             .await
             .contains(&remote_key)
     );
+    service.session_approved_hosts.lock().await.clear();
+    service.session_denied_hosts.lock().await.insert(remote_key);
+    assert!(!service.can_discard_session_policy());
 }
 
 #[tokio::test]
@@ -523,6 +528,7 @@ async fn session_policy_readers_wait_for_commit_and_replace_stale_grants() {
     }
 
     let permit = source.session_policy_commit.acquire().await.unwrap();
+    assert!(!source.can_discard_session_policy());
     let decision = source.session_host_decision(&key);
     let snapshot = source.sync_session_approved_hosts_to(&target);
     tokio::pin!(decision, snapshot);
@@ -903,16 +909,25 @@ async fn multiple_active_calls_are_ambiguous_even_in_the_same_environment() {
     }
 }
 
+#[tracing_test::traced_test]
 #[tokio::test]
-async fn record_blocked_request_sets_policy_outcome_for_owner_call() {
-    let service = NetworkApprovalService::default();
+async fn blocked_request_observer_logs_denial_and_sets_policy_outcome_for_owner_call() {
+    let service = Arc::new(NetworkApprovalService::default());
     let (_registration_cancellation_token, cancellation_token) =
         register_call_with_default_shell_trigger(&service, "registration-1").await;
 
-    service
-        .record_blocked_request(denied_blocked_request("example.com"))
-        .await;
+    let observer = build_blocked_request_observer(Arc::clone(&service));
+    let mut blocked = denied_blocked_request("example.com");
+    blocked.client = Some("curl".to_string());
+    blocked.method = Some("GET".to_string());
+    blocked.mode = Some(codex_network_proxy::NetworkMode::Limited);
+    observer.on_blocked_request(blocked).await;
 
+    assert!(logs_contain(concat!(
+        "recorded sandbox violation: resource=network backend=managed_network_proxy ",
+        "protocol=http host=example.com port=Some(80) reason=not_allowed ",
+        r#"method=Some("GET") mode=Some(Limited) client=Some("curl") decision=Some("deny") source=Some("decider")"#,
+    )));
     assert!(cancellation_token.is_cancelled());
     assert_eq!(
             service.take_call_outcome("registration-1").await,

@@ -1,7 +1,7 @@
 //! Convenience sender for app events and common outbound TUI commands.
 //!
 //! This wraps the raw channel so call sites can submit typed `AppCommand`s
-//! without duplicating event construction or session logging behavior.
+//! without duplicating event construction.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -24,7 +24,6 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app_event::AppEvent;
 use crate::backend_id::ThreadViewId;
-use crate::session_log;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ViewRouting {
@@ -38,6 +37,7 @@ enum ViewRouting {
 #[derive(Clone, Debug)]
 pub(crate) struct AppEventSender {
     channel: Arc<Mutex<UnboundedSender<AppEvent>>>,
+    pub(crate) system_sleep: crate::system_sleep::SystemSleepSender,
     pub(crate) pasted_images: Arc<crate::clipboard_paste::PastedImages>,
     pub(crate) voice_only: Arc<AtomicBool>,
     pub(crate) backend_id: Option<crate::backend_id::BackendId>,
@@ -58,6 +58,7 @@ impl AppEvent {
                 | AppEvent::RealtimeWebrtcConnected { .. }
                 | AppEvent::StopRealtimeConversation { .. }
                 | AppEvent::RealtimeSessionLockStopped { .. }
+                | AppEvent::RealtimeSleepStopTimeout { .. }
                 | AppEvent::RealtimeConversationStateChanged
                 | AppEvent::BackgroundVoiceError { .. }
                 | AppEvent::SyncThreadGitBranch { .. }
@@ -69,6 +70,7 @@ impl AppEvent {
 impl AppEventSender {
     pub(crate) fn new(app_event_tx: UnboundedSender<AppEvent>) -> Self {
         Self {
+            system_sleep: crate::system_sleep::SystemSleepSender::new(app_event_tx.clone()),
             channel: Arc::new(Mutex::new(app_event_tx)),
             voice_only: Arc::default(),
             pasted_images: Arc::default(),
@@ -162,6 +164,7 @@ impl AppEventSender {
         Self {
             channel: Arc::new(Mutex::new(app_event_tx)),
             voice_only: Arc::default(),
+            system_sleep: self.system_sleep.clone(),
             pasted_images: self.pasted_images.clone(),
             backend_id: None,
             generation: None,
@@ -182,6 +185,16 @@ impl AppEventSender {
         }
     }
 
+    /// Run an independent request on a worker and deliver its completion with this sender's
+    /// existing scope. The handler gets no future to await. For cancellable or ordered work,
+    /// keep ownership of the task with the feature that manages its lifetime.
+    pub(crate) fn send_when_ready(&self, event: impl Future<Output = AppEvent> + Send + 'static) {
+        let sender = self.clone();
+        tokio::spawn(async move {
+            sender.send(event.await);
+        });
+    }
+
     /// Send an event to the app event channel. If it fails, we swallow the
     /// error and log it.
     pub(crate) fn send(&self, event: AppEvent) {
@@ -199,15 +212,11 @@ impl AppEventSender {
                         | AppEvent::CompleteBackgroundCommand(_)
                         | AppEvent::ConsolidateAgentMessage { .. }
                         | AppEvent::ConsolidateProposedPlan(_)
+                        | AppEvent::DiscardCloudFragment { .. }
                         | AppEvent::CorrectFlushedAgentMessage { .. }
                 ))
         {
             return;
-        }
-        // Record inbound events for high-fidelity session replay.
-        // Avoid double-logging Ops; those are logged at the point of submission.
-        if !matches!(event, AppEvent::CodexOp(_)) {
-            session_log::log_inbound_app_event(&event);
         }
         if self.try_send_scoped(event).is_none() {
             tracing::error!("failed to send event: channel closed");

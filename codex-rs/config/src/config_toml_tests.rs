@@ -27,6 +27,7 @@ enabled = false
     assert_eq!(
         cfg.skills,
         Some(SkillsConfig {
+            catalog_layout: None,
             bundled: Some(BundledSkillsConfig { enabled: false }),
             include_instructions: Some(false),
             max_context_tokens: std::num::NonZeroUsize::new(1_200),
@@ -53,6 +54,7 @@ web_search = true
             web_search: None,
             experimental_request_user_input: None,
             update_plan: None,
+            image_generation: None,
         })
     );
 }
@@ -73,6 +75,7 @@ web_search = false
             web_search: None,
             experimental_request_user_input: None,
             update_plan: None,
+            image_generation: None,
         })
     );
 }
@@ -92,6 +95,7 @@ fn tools_experimental_request_user_input_defaults_to_enabled() {
             web_search: None,
             experimental_request_user_input: Some(ExperimentalRequestUserInput { enabled: true }),
             update_plan: None,
+            image_generation: None,
         })
     );
 }
@@ -112,6 +116,7 @@ enabled = false
             web_search: None,
             experimental_request_user_input: Some(ExperimentalRequestUserInput { enabled: false }),
             update_plan: None,
+            image_generation: None,
         })
     );
 }

@@ -5,6 +5,32 @@
 
 use super::*;
 
+// Preserve embedded storage failures so the CLI can show diagnostic guidance.
+fn startup_io_error(err: color_eyre::Report) -> std::io::Error {
+    err.downcast::<std::io::Error>()
+        .unwrap_or_else(|err| std::io::Error::other(err.to_string()))
+}
+
+pub(super) async fn prepare_oss_provider(
+    tui: &mut Tui,
+    config: &Config,
+    provider_id: &str,
+) -> std::io::Result<()> {
+    tui.with_restored(tui::TerminalHandoff::Restore, || async {
+        // Provider setup can print progress or block in an external downloader.
+        // Restore ordinary signal handling so Ctrl+C can interrupt that process.
+        crossterm::terminal::disable_raw_mode()?;
+        ensure_oss_provider_ready(
+            provider_id,
+            config.model_providers.get(provider_id),
+            config.model.as_deref(),
+            config.http_client_factory(),
+        )
+        .await
+    })
+    .await
+}
+
 // These targets log raw upgrade headers, signaling data, messages, or reversible frame hex.
 // Filter before *all* TUI log sinks: marking individual headers sensitive cannot redact bytes.
 fn safe_to_log(metadata: &tracing::Metadata<'_>) -> bool {
@@ -29,12 +55,18 @@ pub(super) async fn run_main_inner(
     arg0_paths: Arg0DispatchPaths,
     loader_overrides: LoaderOverrides,
     mut explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
+    motion_ready: impl std::future::Future<Output = std::io::Result<crate::motion::MotionMode>>,
 ) -> std::io::Result<AppExitInfo> {
     cli.cloud
         .validate(
             &cli.shared,
             &cli.config_overrides,
-            cli.resume_picker || cli.resume_last || cli.resume_session_id.is_some(),
+            cli.resume_picker
+                || cli.resume_last
+                || cli.resume_session_id.is_some()
+                || cli.fork_picker
+                || cli.fork_last
+                || cli.fork_session_id.is_some(),
         )
         .map_err(std::io::Error::other)?;
     if cli.cloud.enabled
@@ -210,7 +242,29 @@ pub(super) async fn run_main_inner(
         cli_kv_overrides.push(("web_search".into(), "live".into()));
     }
 
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let implicit_connection = !cli.cloud.enabled && explicit_remote_endpoint.is_none();
+    if let Some(hint) = override_usage.tui_migration_hint() {
+        startup_recovery::remember_migration_hint(hint);
+    }
+    let may_reconnect = implicit_connection && overrides_block_initial_discovery;
+    let hint_on_stderr = cli.agents_overview || !interactive;
+    let finish_migration_hint = |can_reconnect: bool| {
+        if can_reconnect
+            && override_usage.contains("log_dir")
+            && let Some(mut hint) = startup_recovery::take_migration_hint()
+        {
+            hint.push_str(" If logs stay in the old folder, restart the Codex background server.");
+            startup_recovery::remember_migration_hint(hint);
+        }
+        if hint_on_stderr {
+            startup_recovery::print_migration_hint();
+        }
+    };
+    if !cli.oss {
+        finish_migration_hint(may_reconnect);
+    }
+    if !interactive {
         let validation_target = app_server_target_for_launch(
             cli.cloud.enabled,
             explicit_remote_endpoint.clone(),
@@ -373,6 +427,7 @@ pub(super) async fn run_main_inner(
         loader_overrides.clone(),
         cli_kv_overrides.clone(),
         config_cwd,
+        motion_ready,
     )
     .await
     .map_err(|err| {
@@ -388,12 +443,24 @@ pub(super) async fn run_main_inner(
             err
         }
     })?;
-    let resolution = if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+    // Without a chat panel we must print before the terminal redirects stderr.
+    // Only recommend a restart if we already know the OSS provider supports a daemon.
+    if cli.oss && hint_on_stderr {
+        let provider = resolve_oss_provider(
+            cli.oss_provider.as_deref(),
+            &presentation.bootstrap_config.config_toml,
+        );
+        finish_migration_hint(
+            may_reconnect
+                && provider
+                    .as_deref()
+                    .is_some_and(daemon_startup::is_builtin_oss_provider),
+        );
+    }
+    let bootstrap_auth = bootstrap_auth_config(&codex_home, &presentation.bootstrap_config)?;
+    let resolution = if interactive {
         codex_cloud_config::ensure_config_server_login(
-            embedded_network_policy.bind_bootstrap_auth(bootstrap_auth_config(
-                &codex_home,
-                &presentation.bootstrap_config,
-            )?),
+            embedded_network_policy.bind_bootstrap_auth(bootstrap_auth.clone()),
             presentation
                 .bootstrap_config
                 .config_layer_stack
@@ -437,7 +504,6 @@ pub(super) async fn run_main_inner(
         screen,
     )?;
 
-    let implicit_connection = !cli.cloud.enabled && explicit_remote_endpoint.is_none();
     let default_daemon = if implicit_connection && reuse_implicit_local_daemon {
         startup_draft
             .run_until(maybe_probe_default_daemon_socket(&codex_home))
@@ -554,6 +620,10 @@ pub(super) async fn run_main_inner(
     let custom_oss_provider = model_provider_override
         .as_deref()
         .is_some_and(|provider| !daemon_startup::is_builtin_oss_provider(provider));
+    let overrides_block_discovery = may_reconnect && !custom_oss_provider;
+    if cli.oss && !hint_on_stderr {
+        finish_migration_hint(overrides_block_discovery);
+    }
     if implicit_connection && daemon_exclusion.is_none() && custom_oss_provider {
         daemon_exclusion = Some(daemon_startup::CUSTOM_OSS_PROVIDER_EXCLUSION);
         app_server_target = AppServerTarget::Embedded;
@@ -618,14 +688,17 @@ pub(super) async fn run_main_inner(
         LocalSettings::from_layers(&config.codex_home, &config.config_layer_stack)?;
     startup_draft.apply_settings(&local_settings, config.cwd.as_path());
 
+    // Workspace policy can change the backend for requests, but not its own discovery URL.
+    let policy_auth = app_server_target.auth_config_for_cloud_loader(AuthConfig {
+        chatgpt_base_url: bootstrap_auth.chatgpt_base_url,
+        ..config.auth_config()
+    });
     let mut cloud_config_bundle = if workload_identity_selected {
         cloud_config_bundle
     } else {
         startup_draft
             .run_until(managed_config_bundle_loader_for_storage(
-                embedded_network_policy.bind_bootstrap_auth(
-                    app_server_target.auth_config_for_cloud_loader(config.auth_config()),
-                ),
+                embedded_network_policy.bind_bootstrap_auth(policy_auth.clone()),
                 config.config_layer_stack.requirements_toml(),
                 /*enable_codex_api_key_env*/ false,
                 cloud_config_bundle.config_server_resolution(),
@@ -647,7 +720,7 @@ pub(super) async fn run_main_inner(
                 &embedded_network_policy,
             ))
             .await?
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+            .map_err(startup_io_error)?;
         config = destination;
         cloud_config_bundle = bundle;
         if app_server_target.uses_embedded_network_policy() {
@@ -665,8 +738,6 @@ pub(super) async fn run_main_inner(
         && implicit_connection
         && !cli.no_daemon
         && !app_server_target.uses_remote_workspace();
-    let overrides_block_discovery =
-        implicit_connection && overrides_block_initial_discovery && !custom_oss_provider;
     let wizard_possible = auto_start_daemon
         && (daemon_exclusion.is_none() || overrides_block_discovery)
         && [Feature::GcpSetupWizard, Feature::GatewaySetupWizard]
@@ -794,7 +865,7 @@ pub(super) async fn run_main_inner(
             .map_err(std::io::Error::other)?,
     );
 
-    remove_legacy_tui_log_file(config.codex_home.as_path());
+    remove_legacy_tui_log_file(local_settings.codex_home.as_path());
 
     let otel_originator = originator().value;
     let otel = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -942,27 +1013,12 @@ pub(super) async fn run_main_inner(
         launch_tags
     };
     let launch_telemetry = daemon_telemetry::Launch(Some(launch_telemetry));
-    let state_db = startup_draft
-        .run_until(init_state_db_for_app_server_target(
-            &config,
-            &app_server_target,
-        ))
-        .await??;
-    let config_toml_log_dir_configured = config
-        .config_layer_stack
-        .effective_config()
-        .as_table()
-        .is_some_and(|table| table.contains_key("log_dir"))
-        || config
-            .config_layer_stack
-            .requirements_toml()
-            .log_dir
-            .is_some();
 
     set_default_client_residency_requirement(config.enforce_residency.value());
 
-    // The initial approval preset is validated against the selected thread's config.
-    if cli.initial_approval_preset.is_none()
+    // Resume verifies the actual roots returned by the server, including read-only ones.
+    if !(cli.resume_picker || cli.resume_last || cli.resume_session_id.is_some())
+        && cli.initial_approval_preset.is_none()
         && let Some(warning) = add_dir_warning_message(
             &cli.add_dir,
             &config.permissions.effective_permission_profile(),
@@ -1007,9 +1063,10 @@ pub(super) async fn run_main_inner(
         }
     }
 
-    let (tui_file_layer, _tui_file_log_guard) = if config_toml_log_dir_configured {
-        let log_dir = config.log_dir.clone();
-        std::fs::create_dir_all(&log_dir)?;
+    // An unavailable optional text log must not prevent the server from
+    // recovering storage when the configured directories overlap.
+    let text_log = local_settings.log_dir.as_deref().map(|log_dir| {
+        crate::session_logs::create_log_root(log_dir)?;
         let mut log_file_opts = OpenOptions::new();
         log_file_opts.create(true).append(true);
 
@@ -1022,11 +1079,17 @@ pub(super) async fn run_main_inner(
             log_file_opts.mode(0o600);
         }
 
-        let log_file = log_file_opts.open(log_dir.join(TUI_LOG_FILE_NAME))?;
+        log_file_opts.open(log_dir.join(TUI_LOG_FILE_NAME))
+    });
+    let (text_log, text_log_error) = match text_log.transpose() {
+        Ok(file) => (file, None),
+        Err(err) => (None, Some(err)),
+    };
+    let (tui_file_layer, _tui_file_log_guard) = if let Some(log_file) = text_log {
         let (non_blocking, guard) = non_blocking(log_file);
         let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             EnvFilter::new(
-                "codex_core=info,codex_tui=info,codex_rmcp_client=info,codex_realtime_webrtc=warn",
+                "codex_core=info,codex_plugin_materialization=info,codex_tui=info,codex_rmcp_client=info,codex_realtime_webrtc=warn",
             )
         });
         let file_layer = tracing_subscriber::fmt::layer()
@@ -1045,66 +1108,35 @@ pub(super) async fn run_main_inner(
 
     let feedback = codex_feedback::CodexFeedback::new();
     let feedback_layer = feedback.logger_layer();
+    let (session_logs, _log_guard) = crate::session_logs::start(local_settings.log_root());
     let feedback_metadata_layer = feedback.metadata_layer();
 
-    if cli.oss && model_provider_override.is_some() {
-        // We're in the oss section, so provider_id should be Some
-        // Let's handle None case gracefully though just in case
-        let provider_id = match model_provider_override.as_ref() {
-            Some(id) => id,
-            None => {
-                error!("OSS provider unexpectedly not set when oss flag is used");
-                return Err(std::io::Error::other(
-                    "OSS provider not set but oss flag was used",
-                ));
-            }
-        };
+    // Local launches that can fall back to embedded must wait for storage.
+    if !app_server_target.uses_embedded_network_policy()
+        && let Some(provider_id) = model_provider_override.as_deref()
+    {
         startup_draft.flush_pending_events().await?;
-        startup_draft
-            .tui_mut()
-            .with_restored(crate::tui::TerminalHandoff::Restore, || async {
-                // Provider setup may print progress or block in an external downloader.
-                // Restore ordinary signal handling so Ctrl+C can interrupt that process.
-                crossterm::terminal::disable_raw_mode()?;
-                ensure_oss_provider_ready(
-                    provider_id,
-                    config.model_providers.get(provider_id),
-                    config.model.as_deref(),
-                    config.http_client_factory(),
-                )
-                .await
-            })
-            .await?;
+        prepare_oss_provider(startup_draft.tui_mut(), &config, provider_id).await?;
     }
 
     let otel_logger_layer = otel.as_ref().and_then(|o| o.logger_layer());
 
     let otel_tracing_layer = otel.as_ref().and_then(|o| o.tracing_layer());
 
-    let log_db = state_db
-        .clone()
-        .map(|state_db| log_db::start(state_db, std::sync::Arc::new(feedback.clone())));
-    let log_db_layer = log_db
-        .clone()
-        .map(|layer| layer.with_filter(log_db::default_filter()));
-
+    let (embedded_storage, embedded_layer) = EmbeddedStorage::with_log_layer();
     let _ = tracing_subscriber::registry()
         .with(tui_file_layer)
         .with(feedback_layer)
+        .with(session_logs)
         .with(feedback_metadata_layer)
-        .with(log_db_layer)
+        .with(embedded_layer)
         .with(otel_logger_layer)
         .with(otel_tracing_layer)
         .with(tracing_subscriber::filter::filter_fn(safe_to_log))
         .try_init();
-    if let Some(error) = state_db.as_ref().and_then(|db| db.diagnostic_logs_error()) {
-        tracing::warn!(
-            event.name = "diagnostic_database_unavailable",
-            error,
-            "diagnostic database unavailable"
-        );
+    if let Some(err) = text_log_error {
+        tracing::warn!("Could not open the configured TUI text log: {err}");
     }
-
     if let Err(err) = screen_reader_result {
         tracing::warn!("Could not save screen-reader detection: {err}");
     }
@@ -1124,11 +1156,11 @@ pub(super) async fn run_main_inner(
         overrides,
         cli_kv_overrides,
         cloud_config_bundle,
+        policy_auth.chatgpt_base_url,
         feedback,
-        log_db,
-        state_db,
         environment_manager,
         embedded_network_policy,
+        embedded_storage,
         cloud_preview_available,
         managed_worktree.clone(),
         daemon_startup_warning,
@@ -1137,10 +1169,7 @@ pub(super) async fn run_main_inner(
         startup_draft,
     ))
     .await
-    .map_err(|err| {
-        err.downcast::<std::io::Error>()
-            .unwrap_or_else(|err| std::io::Error::other(err.to_string()))
-    });
+    .map_err(startup_io_error);
 
     if let Some(worktree) = managed_worktree.as_ref() {
         worktree.report_startup_failure();

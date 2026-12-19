@@ -14,6 +14,8 @@ pub(crate) struct CloudReplayCorrections {
     pub(crate) steer_receipts: crate::app_server_session::CloudSteerReceipts,
     /// Original saved row, if any, before overlaying a view-only fragment.
     pub(crate) local_fragments: HashMap<String, Option<codex_app_server_protocol::ThreadItem>>,
+    /// Reply ID to its turn and the next prompt or answer observed before disconnect.
+    pub(crate) discarded_fragments: HashMap<String, (String, Option<String>)>,
     pub(crate) items: std::collections::HashSet<String>,
     /// A newer live start can move the replay boundary past this turn before
     /// its answer has a cell. Recover its items without replaying its lifecycle.
@@ -233,10 +235,48 @@ impl ChatWidget {
                     .unwrap_or_default();
             self.intercepted_cloud_completion = Some((id, Some(response)));
         }
-        // Commit the current fragment before correcting it in its original position.
+        // Drop a superseded stream before finalization can print its uncommitted tail.
+        for (id, (turn, before_item)) in &corrected.discarded_fragments {
+            let key = (turn.clone(), id.clone());
+            let emitted_cells =
+                if self.transcript.active_streamed_agent_message.as_ref() == Some(&key) {
+                    self.transcript.active_streamed_agent_message = None;
+                    self.stream_controller.take().map(|controller| {
+                        self.clear_active_stream_tail();
+                        self.note_stream_consolidation_queued();
+                        controller.emitted_cells()
+                    })
+                } else {
+                    None
+                };
+            // Empty partials have an order but no prefix to send into the next recovery.
+            if let Some(seen) = &mut self.transcript.replayed_cloud_text {
+                self.transcript.response_order += 1;
+                let items = seen.entry(turn.clone()).or_default();
+                let position = before_item
+                    .as_ref()
+                    .and_then(|next| items.get(next))
+                    .filter(|(_, rank)| *rank > 0)
+                    .map_or(self.transcript.response_order, |(_, rank)| rank - 1);
+                let (partial, _) = items.entry(id.clone()).or_insert((None, position));
+                *partial = Some(String::new());
+            }
+            if self.transcript.last_flushed_agent_message.as_ref() == Some(&key) {
+                self.transcript.last_flushed_agent_message = None;
+            }
+            // Keep this protection across reconnects until the completion or a full replay.
+            self.transcript.recovered_cloud_partials.insert(key.clone());
+            self.app_event_tx.send(AppEvent::DiscardCloudFragment {
+                item: key,
+                before_item: before_item.clone(),
+                emitted_cells,
+            });
+            if emitted_cells.is_some() {
+                self.finish_answer_stream();
+            }
+        }
         self.flush_answer_stream_with_separator();
         self.transcript.interrupted_cloud_order.clear();
-        self.transcript.recovered_cloud_partials.clear();
         // Keep the neighbors of a view-only reply for the next disconnect.
         if !corrected.local_fragments.is_empty() {
             for turn in &turns {
@@ -436,7 +476,8 @@ impl ChatWidget {
             }
             // Defer terminal transcript rows until their page loads. Active
             // turns must restore their lifecycle even before any items are available.
-            if matches!(turn.status, TurnStatus::Completed | TurnStatus::Interrupted)
+            if (matches!(turn.status, TurnStatus::Completed | TurnStatus::Interrupted)
+                || (turn.status == TurnStatus::Failed && self.cloud_connection_pending()))
                 && turn.items_view == codex_app_server_protocol::TurnItemsView::NotLoaded
                 && turn.items.is_empty()
                 && !was_active
@@ -502,6 +543,13 @@ impl ChatWidget {
                         && !recovery
                             .as_ref()
                             .is_some_and(|r| r.corrected.local_fragments.contains_key(item.id())));
+                if restore_running && let ThreadItemPayload::Sleep(sleep) = &item {
+                    if entry.started_at_ms.is_some() && !finished {
+                        self.turn_lifecycle.sleep_item_id = Some(sleep.id.clone());
+                    } else if self.turn_lifecycle.sleep_item_id.as_ref() == Some(&sleep.id) {
+                        self.turn_lifecycle.sleep_item_id = None;
+                    }
+                }
                 let reply = matches!(&item, ThreadItemPayload::AgentMessage { .. });
                 let rendered = recovery.is_some()
                     && self.transcript.has_replayed_cloud_text(&turn_id, item.id());
@@ -510,7 +558,7 @@ impl ChatWidget {
                         .recovered_cloud_partials
                         .insert((turn_id.clone(), item.id().to_owned()));
                 }
-                if self.thread_stream_disconnected
+                if (self.thread_stream_disconnected || self.cloud_connection_pending())
                     && (entry.completed_at_ms.is_some() || entry.started_at_ms.is_none())
                     && status == TurnStatus::InProgress
                     && let ThreadItemPayload::AgentMessage {
@@ -552,11 +600,13 @@ impl ChatWidget {
                     let in_page = inside_rendered_page || (previous && prompt);
                     let gap = earlier && !known && in_page && (reply || prompt);
                     inside_rendered_page |= known;
+                    // The cloud cursor can include the start of a call whose result we missed.
                     if !update_reply
                         && !prior.corrected.local_fragments.contains_key(item.id())
                         && !prior.corrected.items.contains(item.id())
                         && !gap
                         && (earlier || known)
+                        && !self.completes_pending_mcp_call(&item, &turn_id)
                     {
                         continue;
                     }
@@ -712,7 +762,7 @@ impl ChatWidget {
                 ..
             } => {
                 if !changes.is_empty() {
-                    self.on_patch_apply_begin(file_update_changes_to_display(changes));
+                    self.on_patch_apply_begin(changes);
                 }
             }
             item => {
@@ -773,6 +823,7 @@ impl ChatWidget {
                 }
             }
             ThreadItemPayload::AgentMessage {
+                file_environment,
                 id,
                 text,
                 phase,
@@ -784,6 +835,7 @@ impl ChatWidget {
                 if self.complete_realtime_delegated_agent_item(
                     &turn_id,
                     &ThreadItemPayload::AgentMessage {
+                        file_environment: file_environment.clone(),
                         moderation: None,
                         id: id.clone(),
                         text: text.clone(),
@@ -798,6 +850,7 @@ impl ChatWidget {
                 }
                 self.on_agent_message_item_completed(
                     AgentMessageItem {
+                        file_environment,
                         moderation: None,
                         id,
                         content: vec![AgentMessageContent::Text { text }],
@@ -860,8 +913,17 @@ impl ChatWidget {
             item @ ThreadItemPayload::McpToolCall {
                 status: codex_app_server_protocol::McpToolCallStatus::InProgress,
                 ..
-            } => self.on_mcp_tool_call_started(item),
-            item @ ThreadItemPayload::McpToolCall { .. } => self.on_mcp_tool_call_completed(item),
+            } => self.on_mcp_tool_call_started(item, turn_id.clone()),
+            item @ ThreadItemPayload::McpToolCall { .. } => {
+                if self
+                    .transcript
+                    .mcp_calls
+                    .get(item.id())
+                    .is_none_or(|pending| pending.turn_id == turn_id)
+                {
+                    self.on_mcp_tool_call_completed(item);
+                }
+            }
             ThreadItemPayload::WebSearch(item) => {
                 self.on_web_search_begin(item.id.clone());
                 self.on_web_search_end(
@@ -871,8 +933,8 @@ impl ChatWidget {
                         .unwrap_or(codex_app_server_protocol::WebSearchAction::Other),
                 );
             }
-            ThreadItemPayload::ImageView { id, path } => {
-                self.on_view_image_tool_call(id, path);
+            ThreadItemPayload::ImageView { id, path, path_uri } => {
+                self.on_view_image_tool_call(id, path, path_uri.as_ref());
             }
             ThreadItemPayload::ImageGeneration(item) => {
                 self.on_image_generation_end(&turn_id, item);
@@ -888,23 +950,9 @@ impl ChatWidget {
             ThreadItemPayload::ContextCompaction { id } => {
                 self.on_context_compaction_completed(&id, from_replay);
             }
-            ThreadItemPayload::FunctionCallOutput {
-                name,
-                namespace,
-                output,
-                ..
-            } => {
-                if let Some((source_thread_id, prompt)) =
-                    crate::dynamic_tools::parse_delegated_tool_output(
-                        &name,
-                        namespace.as_deref(),
-                        &output,
-                    )
-                {
-                    self.add_to_history(history_cell::DelegatedMessageCell::new(
-                        &source_thread_id,
-                        prompt,
-                    ));
+            ThreadItemPayload::FunctionCallOutput { .. } => {
+                if let Some(cell) = history_cell::DeliveredPromptCell::from_tool_output(&item) {
+                    self.add_to_history(cell);
                 }
             }
             ThreadItemPayload::HookPrompt { .. } => {

@@ -22,6 +22,7 @@ use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::Settings;
+use codex_protocol::error::CodexErr;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ImageReference;
 use codex_protocol::models::PermissionProfile;
@@ -112,7 +113,7 @@ const GLOBAL_AGENTS_FILENAME: &str = "AGENTS.md";
 const GLOBAL_AGENTS_OVERRIDE_FILENAME: &str = "AGENTS.override.md";
 const NEW_GLOBAL_INSTRUCTIONS: &str = "new global instructions";
 const OLD_GLOBAL_INSTRUCTIONS: &str = "old global instructions";
-const REMOTE_V2_SUMMARY: &str = "global-instructions-remote-v2-summary";
+pub(super) const REMOTE_V2_SUMMARY: &str = "global-instructions-remote-v2-summary";
 
 fn ev_exec_command_call(call_id: &str, command: &str) -> serde_json::Value {
     ev_function_call(
@@ -394,7 +395,7 @@ fn replacement_history_from_rollout(path: &Path) -> Result<Vec<Value>> {
     replacement_history.ok_or_else(|| anyhow!("expected rollout replacement history"))
 }
 
-fn remote_v2_compaction_response() -> String {
+pub(super) fn remote_v2_compaction_response() -> String {
     responses::sse(vec![
         json!({
             "type": "response.output_item.done",
@@ -1422,10 +1423,6 @@ async fn reasoning_effort_override_remote_v2_compaction_resets_pinned_effort(
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let medium = json!({
-        "type": "configuration_update",
-        "reasoning": {"effort": "medium"},
-    });
     let high = json!({
         "type": "configuration_update",
         "reasoning": {"effort": "high"},
@@ -1435,7 +1432,7 @@ async fn reasoning_effort_override_remote_v2_compaction_resets_pinned_effort(
         "reasoning": {"effort": "low"},
     });
     let retained = if fail_compaction {
-        vec![medium.clone(), high.clone()]
+        vec![high.clone()]
     } else {
         vec![]
     };
@@ -1444,9 +1441,9 @@ async fn reasoning_effort_override_remote_v2_compaction_resets_pinned_effort(
     assert_eq!(
         updates,
         [
-            vec![medium.clone()],
-            vec![medium.clone(), high.clone()],
-            vec![medium, high],
+            vec![],
+            vec![high.clone()],
+            vec![high],
             retained.clone(),
             retained,
             changed,
@@ -3292,6 +3289,7 @@ async fn pre_sampling_compact_runs_when_comp_hash_changes() {
         .with_model(previous_model)
         .with_config(move |config| {
             config.model_provider = model_provider;
+            config.model_auto_compact_token_limit = Some(30_000);
             set_test_compact_prompt(config);
         });
     let test = builder.build(&server).await.expect("build test codex");
@@ -3309,9 +3307,10 @@ async fn pre_sampling_compact_runs_when_comp_hash_changes() {
     })
     .await;
 
+    // The prompt alone exceeds the soft limit. Don't summarize the switch summary again.
     test.codex
         .start_or_steer_turn(disabled_permission_user_turn(
-            "after switch",
+            "after switch".repeat(12_000),
             test.cwd.path().to_path_buf(),
             next_model.to_string(),
         ))
@@ -3948,11 +3947,13 @@ async fn pre_sampling_compact_replays_only_recoverable_errors(code: &str, recove
 
 /// Both compaction models keep the configured retry budget when the server supplies advice,
 /// including the selected model's final attempt.
-#[test_case::test_case(2; "selected_model_recovers")]
-#[test_case::test_case(3; "selected_model_exhausts_retries")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test_case::test_case(2, false; "selected_model_recovers")]
+#[test_case::test_case(3, false; "selected_model_exhausts_retries")]
+#[test_case::test_case(3, true; "websocket_cooldown_expires_during_compaction")]
+#[tokio::test]
 async fn pre_sampling_compact_advised_errors_fall_back_then_retry_on_selected_model(
     selected_model_failures: usize,
+    expire_websocket_cooldown: bool,
 ) {
     skip_if_no_network!();
 
@@ -3987,6 +3988,17 @@ async fn pre_sampling_compact_advised_errors_fall_back_then_retry_on_selected_mo
         overload.clone(),
         overload.clone(),
     ];
+    if expire_websocket_cooldown {
+        // The first turn exhausts WebSocket retries. Hold the old model's HTTP retry
+        // until we advance past the cooldown, before switching compaction models.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v1/responses"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(4) // Startup prewarm, first attempt and two retries.
+            .mount(&server)
+            .await;
+        responses[1] = overload.clone().insert_header("Retry-After", "30");
+    }
     responses.extend(vec![overload; selected_model_failures]);
     if selected_model_failures < 3 {
         responses.extend([
@@ -3999,6 +4011,7 @@ async fn pre_sampling_compact_advised_errors_fall_back_then_retry_on_selected_mo
     }
     let request_log = mount_response_sequence(&server, responses).await;
     let mut model_provider = openai_model_provider(&server);
+    model_provider.supports_websockets = expire_websocket_cooldown;
     model_provider.request_max_retries = Some(0);
     model_provider.stream_max_retries = Some(2);
     let test = test_codex()
@@ -4043,6 +4056,18 @@ async fn pre_sampling_compact_advised_errors_fall_back_then_retry_on_selected_mo
         )
         .await
         .expect("submit selected-model turn");
+    if expire_websocket_cooldown {
+        // HTTP retries report a stream disconnect with the overload in additional_details.
+        let overload_details = Some(CodexErr::ServerOverloaded.to_string());
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::StreamError(error) if error.additional_details == overload_details)
+        })
+        .await;
+        assert_eq!(request_log.requests().len(), 2); // First turn and the 503 from compaction.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_mins(5)).await;
+        tokio::time::resume();
+    }
     if selected_model_failures < 3 {
         assert_compaction_uses_turn_lifecycle_id(&test.codex).await;
     } else {
@@ -4186,11 +4211,13 @@ async fn manual_local_compaction_retries_only_when_the_error_allows_it() -> Resu
     Ok(())
 }
 
-#[test_case::test_case(openai_model_provider; "remote")]
-#[test_case::test_case(local_compaction_provider; "local")]
+#[test_case::test_case(openai_model_provider, false; "remote")]
+#[test_case::test_case(local_compaction_provider, false; "local")]
+#[test_case::test_case(openai_model_provider, true; "async compaction with async submit hook")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupt_during_pre_turn_compaction_network_wait_preserves_prompt(
     provider: fn(&MockServer) -> ModelProviderInfo,
+    with_async_hook: bool,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -4202,7 +4229,26 @@ async fn interrupt_during_pre_turn_compaction_network_wait_preserves_prompt(
     provider.base_url = Some(format!("http://{}/v1", socket.local_addr()?));
     provider.request_max_retries = Some(0);
     provider.stream_max_retries = Some(0);
-    let test = test_codex()
+    let mut builder = test_codex();
+    if with_async_hook {
+        builder = builder
+            .with_pre_build_hook(|home| {
+                let hooks = json!({"hooks": {
+                    "UserPromptSubmit": [{"hooks": [{
+                        "type": "command", "command": "exit 0", "async": true
+                    }]}]
+                }});
+                fs::write(home.join("hooks.json"), hooks.to_string()).expect("write hooks.json");
+            })
+            .with_config(|config| {
+                config
+                    .features
+                    .enable(Feature::AsyncCompaction)
+                    .expect("enable async compaction");
+                trust_discovered_hooks(config);
+            });
+    }
+    let test = builder
         .with_config(move |config| {
             config.model_provider = provider;
             config.model_auto_compact_token_limit = Some(100);
@@ -6062,7 +6108,8 @@ async fn auto_compact_body_after_prefix_ignores_starting_window_prefix() {
     ]);
     let second_turn = sse(vec![
         ev_assistant_message("m2", SECOND_LARGE_REPLY),
-        ev_completed_with_usage("r2", /*input_tokens*/ 700, /*output_tokens*/ 50),
+        // 695 - 600 = 95 body tokens. PREFIX_FREE_THREE adds five more.
+        ev_completed_with_usage("r2", /*input_tokens*/ 645, /*output_tokens*/ 50),
     ]);
     let auto_compact_turn = sse(vec![
         ev_assistant_message("m3", AUTO_SUMMARY_TEXT),
@@ -6339,7 +6386,7 @@ async fn auto_compact_accounts_for_encrypted_reasoning(continuation: ContinueThr
             .with_config(|config| {
                 config.model = Some("gpt-5.5".to_string());
                 set_test_compact_prompt(config);
-                config.model_auto_compact_token_limit = Some(81);
+                config.model_auto_compact_token_limit = Some(82);
             })
     };
     let mut test = builder()
@@ -6376,13 +6423,13 @@ async fn auto_compact_accounts_for_encrypted_reasoning(continuation: ContinueThr
         }
     }
 
-    for user in ["BELOW_COMPACT_LIMIT", "AT_COMPACT_LIMIT"] {
+    for user in ["a", "b"] {
         test.submit_text_turn(user).await.expect("submit user turn");
     }
 
     let requests = request_log.requests();
     // Responses Lite includes retained reasoning in its usage without a header.
-    // 80 must remain below the limit; 81 must trigger compaction before turn 4.
+    // The one-token inputs bring 80 and 81 recorded tokens to 81 and 82.
     assert_eq!(
         requests
             .iter()
@@ -6463,7 +6510,77 @@ async fn auto_compact_accounts_for_unreported_reasoning(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// TODO(ccunningham): Update once pre-turn compaction includes incoming user input.
+async fn large_first_input_has_no_history_to_compact() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let requests = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("m1", FINAL_REPLY),
+            ev_completed_with_tokens("r1", /*total_tokens*/ 80),
+        ]),
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| config.model_auto_compact_token_limit = Some(200))
+        .build_with_auto_env(&server)
+        .await?;
+    let incoming = "NEW_INPUT_".repeat(100);
+    test.submit_text_turn(&incoming).await?;
+    assert!(
+        requests
+            .single_request()
+            .message_input_texts("user")
+            .contains(&incoming)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_prompt_preserves_injected_instructions() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let requests = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_assistant_message("seed", FIRST_REPLY),
+                ev_completed_with_tokens("r1", /*total_tokens*/ 2_000),
+            ]),
+            sse(vec![
+                ev_assistant_message("answer", FINAL_REPLY),
+                ev_completed("r2"),
+            ]),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| config.model_auto_compact_token_limit = Some(5_000))
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_text_turn("first").await?;
+    let instruction = "Use the new workspace.";
+    test.codex
+        .inject_response_items_for_turn(vec![serde_json::from_value(json!({
+            "type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": instruction}]
+        }))?])
+        .await?;
+    let prompt = "word".repeat(3_500);
+    test.submit_text_turn(&prompt).await?;
+    let requests = requests.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .message_input_texts("developer")
+            .iter()
+            .any(|text| text == instruction)
+    );
+    assert!(requests[1].message_input_texts("user").contains(&prompt));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_request_shape_pre_turn_compaction_including_incoming_user_message() {
     skip_if_no_network!();
 
@@ -6475,7 +6592,8 @@ async fn snapshot_request_shape_pre_turn_compaction_including_incoming_user_mess
     ]);
     let sse2 = sse(vec![
         ev_assistant_message("m2", "SECOND_REPLY"),
-        ev_completed_with_tokens("r2", /*total_tokens*/ 500),
+        // Only the three tokens of USER_THREE bring the next request to 200.
+        ev_completed_with_tokens("r2", /*total_tokens*/ 197),
     ]);
     let sse3 = sse(vec![
         ev_assistant_message("m3", "PRE_TURN_SUMMARY"),
@@ -6527,7 +6645,7 @@ async fn snapshot_request_shape_pre_turn_compaction_including_incoming_user_mess
         .start_or_steer_turn(TurnInputRequest::user_input(vec![
             UserInput::Image {
                 image: ImageReference::Inline {
-                    image_url: image_url.clone(),
+                    image_url: Arc::from(image_url.as_str()),
                 },
                 detail: None,
             },

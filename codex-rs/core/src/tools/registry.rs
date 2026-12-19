@@ -24,6 +24,7 @@ use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 use crate::tools::control_tool_analytics::ControlToolCallGuard;
 use crate::tools::flat_tool_name;
+use crate::tools::handlers::mcp_resource_spec::mcp_resource_tool_namespace;
 use crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE;
 use crate::tools::handlers::request_tool_namespace;
 use crate::tools::hook_names::HookToolName;
@@ -68,6 +69,8 @@ pub(crate) type ToolTelemetryTags = Vec<(&'static str, String)>;
 pub use codex_tools::ToolExecutor;
 pub use codex_tools::ToolExposure;
 
+pub(crate) const RESERVED_EXTERNAL_TOOL_NAMES: &[&str] = &["exec_command", "shell_command"];
+
 /// Typed runtime contract for locally executed tools.
 ///
 /// Implementers provide the shared `ToolExecutor` behavior plus optional
@@ -85,6 +88,11 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
 
     /// Returns a shared spec when both the spec and search metadata are immutable.
     fn immutable_spec(&self) -> Option<&Arc<ToolSpec>> {
+        None
+    }
+
+    /// Return a separate spec only when the JavaScript binding differs from the direct tool.
+    fn code_mode_spec(&self) -> Option<ToolSpec> {
         None
     }
 
@@ -161,7 +169,7 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         };
 
         Some(PreToolUsePayload {
-            tool_name: function_hook_tool_name(invocation),
+            tool_name: function_hook_tool_name(&invocation.tool_name),
             tool_input: function_hook_tool_input(arguments),
         })
     }
@@ -438,13 +446,24 @@ pub(crate) struct RegisteredTool {
 }
 
 impl RegisteredTool {
-    /// Direct declarations and Code Mode read this spec; execution uses the runtime.
+    /// Direct declarations and Code Mode without an override use this spec.
     pub(crate) fn spec(&self) -> Arc<ToolSpec> {
         self.model_spec
             .as_ref()
             .or_else(|| self.runtime.immutable_spec())
             .cloned()
             .unwrap_or_else(|| Arc::new(self.runtime.spec()))
+    }
+
+    pub(crate) fn code_mode_spec_override(&self) -> Option<ToolSpec> {
+        let mut spec = self.runtime.code_mode_spec()?;
+        // Keep the same per-step description prefix on both declarations.
+        if let Some(ToolSpec::Function(direct)) = self.model_spec.as_deref()
+            && let ToolSpec::Function(nested) = &mut spec
+        {
+            nested.description.clone_from(&direct.description);
+        }
+        Some(spec)
     }
 
     /// Runtime caches describe the original spec, so cannot serve an overridden one.
@@ -622,7 +641,7 @@ impl ToolRegistry {
             return false;
         }
         if tool_name.is_default_namespace()
-            && matches!(tool_name.name.as_str(), "exec_command" | "shell_command")
+            && RESERVED_EXTERNAL_TOOL_NAMES.contains(&tool_name.name.as_str())
         {
             tracing::warn!(tool_name = %tool_name, "skipping external tool with reserved name");
             if self.tools.contains_key(&tool_name) {
@@ -790,7 +809,11 @@ impl ToolRegistry {
             &state.invocation
         } else {
             standalone = crate::agent::host::InvocationReservation::default();
-            standalone.reserve(&invocation.session, &invocation.turn, &invocation.call_id)?;
+            standalone.reserve(
+                &invocation.session,
+                &invocation.step_context.turn,
+                &invocation.call_id,
+            )?;
             &standalone
         };
         let cancellation_token = invocation.cancellation_token.clone();
@@ -800,10 +823,21 @@ impl ToolRegistry {
             .step_context
             .session_telemetry
             .clone()
-            .with_product_sku(invocation.turn.config.apps_mcp_product_sku.as_deref());
+            .with_product_sku(
+                invocation
+                    .step_context
+                    .turn
+                    .config
+                    .apps_mcp_product_sku
+                    .as_deref(),
+            );
         // TODO(anp): Reconcile these tags with TurnEnvironment::sandbox_context
         // instead of reporting the thread-wide backend for environment-scoped tools.
-        let sandbox_tags = invocation.turn.turn_metadata_state.sandbox_tags;
+        let sandbox_tags = invocation
+            .step_context
+            .turn
+            .turn_metadata_state
+            .sandbox_tags;
 
         {
             let mut active = invocation
@@ -960,7 +994,7 @@ impl ToolRegistry {
                 event.name = "codex.guardian_probe_comparison",
                 stage = "tool",
                 thread_id = %invocation.session.thread_id,
-                turn_id = %invocation.turn.sub_id,
+                turn_id = %invocation.step_context.turn.sub_id,
                 call_id = %invocation.call_id,
                 model = %invocation.step_context.settings.model_info.slug,
                 guardian_context_mode = crate::context::GuardianContextMode::from_history(conversation_history.as_ref()).as_str(),
@@ -1199,7 +1233,12 @@ async fn handle_any_tool(
     };
     super::user_messaging::capture_delivery(registered_tool, &invocation, &result, call_state);
     if result.result.contains_external_context()
-        && invocation.turn.config.memories.disable_on_external_context
+        && invocation
+            .step_context
+            .turn
+            .config
+            .memories
+            .disable_on_external_context
     {
         state_db::mark_thread_memory_mode_polluted(
             invocation.session.services.state_db.as_deref(),
@@ -1282,7 +1321,7 @@ async fn apply_post_tool_use(
     .await?;
     record_additional_contexts(
         &invocation.session,
-        &invocation.turn,
+        &invocation.step_context.turn,
         outcome.additional_contexts.clone(),
     )
     .or_cancel_tool(&invocation.cancellation_token)
@@ -1301,10 +1340,10 @@ fn function_post_tool_use_payload(
     if !result.success_for_logging() {
         return None;
     }
-    let tool_name = function_hook_tool_name(invocation);
+    let tool_name = function_hook_tool_name(&invocation.tool_name);
     let hooks = with_tool_environment_hooks(
         &invocation.session,
-        &invocation.turn,
+        &invocation.step_context.turn,
         &invocation.step_context.environments,
         &invocation.environments.hook_ids(),
         /*tool_cwd*/ None,
@@ -1340,26 +1379,28 @@ fn function_post_tool_use_payload(
     })
 }
 
-fn function_hook_tool_name(invocation: &ToolInvocation) -> HookToolName {
-    // Preserve hook names across request tool namespace moves.
-    if let Some(namespace) = request_tool_namespace(&invocation.tool_name.name)
-        && invocation.tool_name.namespace.as_deref() == Some(namespace)
+pub(crate) fn function_hook_tool_name(tool_name: &ToolName) -> HookToolName {
+    // Preserve hook names for built-ins moved out of the default namespace.
+    let name = &tool_name.name;
+    if let Some(namespace) =
+        request_tool_namespace(name).or_else(|| mcp_resource_tool_namespace(name))
+        && tool_name.namespace.as_deref() == Some(namespace)
     {
-        return HookToolName::new(invocation.tool_name.name.as_str());
+        return HookToolName::new(name.as_str());
     }
-    if invocation.tool_name.name == "spawn_agent"
-        && (invocation.tool_name.is_default_namespace()
-            || invocation.tool_name.namespace.as_deref() == Some(MULTI_AGENT_V1_NAMESPACE))
+    if name == "spawn_agent"
+        && (tool_name.is_default_namespace()
+            || tool_name.namespace.as_deref() == Some(MULTI_AGENT_V1_NAMESPACE))
     {
         return HookToolName::spawn_agent();
     }
 
     // Goal hooks predate the goals namespace. Keep their matchers and payload names stable.
-    if is_goal_tool(&invocation.tool_name) {
-        return HookToolName::new(invocation.tool_name.name.as_str());
+    if is_goal_tool(tool_name) {
+        return HookToolName::new(name.as_str());
     }
 
-    HookToolName::new(flat_tool_name(&invocation.tool_name).into_owned())
+    HookToolName::new(flat_tool_name(tool_name).into_owned())
 }
 
 fn function_hook_tool_input(arguments: &str) -> Value {

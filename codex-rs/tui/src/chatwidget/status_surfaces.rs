@@ -520,8 +520,34 @@ impl ChatWidget {
         &self.current_cwd
     }
 
+    /// The thread's single server-local environment. The server itself may be remote.
+    pub(crate) fn server_local_workspace(&self) -> Option<PathUri> {
+        self.default_environment_cwd
+            .as_ref()
+            .filter(|cwd| cwd.is_server_local)?
+            .path
+            .to_inferred_path_uri()
+    }
+
+    pub(crate) fn has_preview_workspace(&self) -> bool {
+        self.server_local_workspace().is_some_and(|path| {
+            path.infer_path_convention().is_some_and(|style| {
+                style == codex_utils_path_uri::PathConvention::Posix
+                    || style == codex_utils_path_uri::PathConvention::native()
+            })
+        })
+    }
+
     pub(crate) fn session_workspace_roots(&self) -> &[PathUri] {
         &self.current_workspace_roots
+    }
+
+    pub(crate) fn fork_parent_permissions(&self) -> Option<ConfirmedPermissions> {
+        let mut parent = self.confirmed_permissions.as_deref()?.clone();
+        // The display snapshot can describe a foreign executor. Only the app server's
+        // own roots can be sent back as native thread/fork paths.
+        parent.roots.clone_from(&self.current_workspace_roots);
+        Some(parent)
     }
 
     pub(super) fn status_line_workspace_cwd(&self) -> PathBuf {

@@ -34,11 +34,15 @@ impl FileSystemPolicyProjection {
     }
 }
 
-/// Compatibility queries keep configured roots separate from launch restrictions.
+/// Compatibility queries keep configured roots. Enforcement also considers the
+/// process scratch grants supplied by Seatbelt.
 #[derive(Clone, Copy)]
 pub(super) enum RootResolution<'a> {
     Compatibility(FileSystemPolicyProjection),
-    Policy(FileSystemPolicyProjection),
+    Policy {
+        projection: FileSystemPolicyProjection,
+        scratch: &'a [AbsolutePathBuf],
+    },
     PrepareLinuxMounts {
         implicit_tmpdir_root: Option<&'a Path>,
     },
@@ -47,8 +51,15 @@ pub(super) enum RootResolution<'a> {
 impl<'a> RootResolution<'a> {
     pub(super) fn projection(self) -> FileSystemPolicyProjection {
         match self {
-            Self::Compatibility(p) | Self::Policy(p) => p,
+            Self::Compatibility(p) | Self::Policy { projection: p, .. } => p,
             Self::PrepareLinuxMounts { .. } => FileSystemPolicyProjection::LinuxMounts,
+        }
+    }
+
+    pub(super) fn scratch(self) -> &'a [AbsolutePathBuf] {
+        match self {
+            Self::Policy { scratch, .. } => scratch,
+            Self::Compatibility(_) | Self::PrepareLinuxMounts { .. } => &[],
         }
     }
 }
@@ -94,15 +105,24 @@ impl FileSystemSandboxPolicy {
                 }
             }
         }
-        policy.resolve_roots(cwd, RootResolution::Policy(projection))
+        policy
+            .resolve_roots(
+                cwd,
+                RootResolution::Policy {
+                    projection,
+                    scratch: &[],
+                },
+            )
+            .map(|(resolved, _)| resolved)
     }
 
     /// Resolve Linux mounts with the literal path that was granted only by the launch's `:tmpdir` rules.
+    /// Return read rules outside the logical writable mounts for matching against their physical destinations.
     pub fn resolve_for_linux_mounts(
         &self,
         cwd: &Path,
         implicit_tmpdir_root: Option<&Path>,
-    ) -> io::Result<ResolvedFileSystemPermissions> {
+    ) -> io::Result<(ResolvedFileSystemPermissions, Vec<AbsolutePathBuf>)> {
         self.resolve_roots(
             cwd,
             RootResolution::PrepareLinuxMounts {
@@ -111,11 +131,11 @@ impl FileSystemSandboxPolicy {
         )
     }
 
-    fn resolve_roots(
+    pub(super) fn resolve_roots(
         &self,
         cwd: &Path,
         resolution: RootResolution<'_>,
-    ) -> io::Result<ResolvedFileSystemPermissions> {
+    ) -> io::Result<(ResolvedFileSystemPermissions, Vec<AbsolutePathBuf>)> {
         let projection = resolution.projection();
         let implicit_tmpdir_root = if let RootResolution::PrepareLinuxMounts {
             implicit_tmpdir_root,
@@ -125,6 +145,7 @@ impl FileSystemSandboxPolicy {
         } else {
             None
         };
+        let mut unassigned_reads = Vec::new();
         let mut resolved = ResolvedFileSystemPermissions {
             has_full_disk_read_access: self.has_full_disk_read_access(),
             has_full_disk_write_access: self.has_full_disk_write_access(),
@@ -136,11 +157,11 @@ impl FileSystemSandboxPolicy {
             glob_scan_max_depth: self.glob_scan_max_depth,
         };
         if resolved.has_full_disk_read_access && resolved.has_full_disk_write_access {
-            return Ok(resolved);
+            return Ok((resolved, unassigned_reads));
         }
         let entries = self.resolved_entries_with_bound_tmpdir(cwd, implicit_tmpdir_root);
-        if entries.is_empty() {
-            return Ok(resolved);
+        if entries.is_empty() && resolution.scratch().is_empty() {
+            return Ok((resolved, unassigned_reads));
         }
 
         let context = LocalPolicyContext::new(cwd);
@@ -152,15 +173,16 @@ impl FileSystemSandboxPolicy {
                 resolved.readable_roots = Self::readable_roots(&entries, matching);
             }
             if !resolved.has_full_disk_write_access
-                && entries.iter().any(|entry| entry.access.can_write())
+                && (!resolution.scratch().is_empty()
+                    || entries.iter().any(|entry| entry.access.can_write()))
             {
-                resolved.writable_roots =
+                (resolved.writable_roots, unassigned_reads) =
                     self.writable_roots(cwd, &entries, matching, resolution)?;
             }
         }
         // If the matcher couldn't be prepared, withhold grants but keep explicit denials.
         resolved.unreadable_roots =
             Self::unreadable_roots(cwd, &entries, matching.as_ref(), projection);
-        Ok(resolved)
+        Ok((resolved, unassigned_reads))
     }
 }

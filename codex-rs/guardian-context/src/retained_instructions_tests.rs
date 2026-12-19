@@ -6,6 +6,7 @@ use codex_history::VerifiedAnswer;
 use codex_history::VerifiedQuestionAnswer;
 use codex_thread_context_ids_test_support::thread_context_ids;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 
 #[test]
 fn instructions_preserve_source_order_and_whole_records() {
@@ -839,7 +840,7 @@ fn transcript_original_requires_complete_source_proof_and_survives_budgeting() {
             .filter(|section| section.id == "conversation_transcript")
             .flat_map(|section| match &section.delivery {
                 SectionDelivery::UserContent(items) => items.as_slice(),
-                SectionDelivery::Message(_) => &[],
+                SectionDelivery::Message(_) | SectionDelivery::DeveloperEntries(_) => &[],
             })
             .filter_map(|item| item.source.as_ref().map(|source| &source.id))
             .collect::<Vec<_>>();
@@ -896,7 +897,7 @@ fn coalesced_repl_text_cannot_attest_to_host_omission_delivery() {
             }),
             Budgeted::required(ContentItem::InputImage {
                 image: codex_protocol::models::ImageReference::Inline {
-                    image_url: "data:image/png;base64,AA==".to_owned(),
+                    image_url: Arc::from("data:image/png;base64,AA=="),
                 },
                 detail: None,
             }),

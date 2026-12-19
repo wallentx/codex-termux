@@ -127,7 +127,7 @@ fn mixed_image_labels_preserve_existing_placeholders_without_duplicates() {
             Some(placeholder.to_string()),
         )],
         vec![PathBuf::from("one.png"), PathBuf::from("two.png")],
-        vec!["https://example.test/remote.png".to_string()],
+        vec![Arc::from("https://example.test/remote.png")],
     );
 
     insta::assert_snapshot!(ratatui::text::Text::from(cell.display_lines(/*width*/ 40)));
@@ -142,6 +142,15 @@ fn sanitizer_borrows_clean_text_and_removes_control_sequences() {
         ("\x1b[31mbefore", "before"),
         ("before\x1b[31m", "before"),
         ("before\x1b[31", "before"),
+        ("\x1b]8;;https://example.com\x07help\x1b]8;;\x07", "help"),
+        (
+            "\u{9d}8;;https://example.com\u{9c}help\u{9d}8;;\u{9c}",
+            "help",
+        ),
+        (
+            "\u{9b}31mhttps://example.com\u{9b}0m",
+            "https://example.com",
+        ),
         ("\x07[31m", "[31m"),
         ("\x07", ""),
     ] {

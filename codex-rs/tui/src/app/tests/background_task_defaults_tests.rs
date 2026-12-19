@@ -726,9 +726,6 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
     app.app_server_target = AppServerTarget::Remote {
         endpoint: crate::resolve_remote_addr("ws://127.0.0.1:8765")?,
     };
-    let state_db =
-        crate::init_state_db_for_app_server_target(&server_config, &AppServerTarget::Embedded)
-            .await?;
     let client = crate::start_embedded_app_server(
         codex_arg0::Arg0DispatchPaths::default(),
         server_config,
@@ -737,10 +734,9 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
         /*strict_config*/ false,
         CloudConfigBundleLoader::default(),
         codex_feedback::CodexFeedback::new(),
-        /*log_db*/ None,
-        state_db,
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
         Default::default(),
+        &mut codex_app_server_client::EmbeddedStorage::default(),
     )
     .await?;
     let mut server = AppServerSession::new(
@@ -755,7 +751,13 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
         display_label: "server-only".into(),
     };
     let started = server
-        .start_thread_in_directory(&app.local_settings, &app.config, Some(&selection), &[])
+        .start_thread_in_directory(
+            &app.local_settings,
+            &app.config,
+            Some(&selection),
+            &[],
+            /*persistent_available*/ false,
+        )
         .await?;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
@@ -771,7 +773,7 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
             .config_ref()
             .permissions
             .active_permission_profile(),
-        None
+        Some(ActivePermissionProfile::new(":workspace"))
     );
     let thread_id = app.chat_widget.thread_id().expect("new session");
     let other = server.start_thread(&app.config).await?.session.thread_id;
@@ -974,6 +976,8 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
         }))?]).await?;
         app.threads.overview.blank_sessions.remove(&id);
     }
+    app.cli_kv_overrides
+        .push(("approval_policy".into(), "never".into()));
     for profile_id in [":read-only", ":workspace"] {
         app.select_agents_overview_thread(&mut tui, &mut server, first)
             .await?;
@@ -1011,6 +1015,7 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
                 .await?;
             let starts = recorded_params(&requests, "thread/start");
             let params = starts.last().unwrap();
+            assert!(params["config"].get("approval_policy").is_none());
             assert_eq!(
                 (&params["permissions"], &params["approvalsReviewer"]),
                 (&serde_json::json!(profile_id), &serde_json::json!("user"))
@@ -1083,7 +1088,7 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
         ),
         (
             &serde_json::Value::Null,
-            &serde_json::json!("on-request"),
+            &serde_json::Value::Null,
             &serde_json::json!("gpt-5.5")
         )
     );
@@ -1095,6 +1100,7 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
 #[tokio::test]
 async fn command_center_new_checkout_and_worktree_preserve_source_and_default_branch() -> Result<()>
 {
+    use codex_protocol::config_types::TrustLevel;
     use codex_worktree::CreateWorktree;
     use codex_worktree::WorktreeManager;
     use codex_worktree::WorktreeSettings;
@@ -1300,7 +1306,7 @@ async fn command_center_new_checkout_and_worktree_preserve_source_and_default_br
                     base: Some("main".into()),
                 })
                 .unwrap();
-            let (mut failed_server, _, failed_proxy) = start_recording_app_server_with_history(
+            let (mut failed_server, log, failed_proxy) = start_recording_app_server_with_history(
                 &app.config,
                 HistoryCapabilities::ThreadStartFails,
                 /*blocked_thread_list*/ None,
@@ -1332,6 +1338,50 @@ async fn command_center_new_checkout_and_worktree_preserve_source_and_default_br
                 "command_center_retained_worktree_error",
                 rendered.replace(&unused.root.display().to_string(), "<worktree>")
             );
+            // Both a failed source reload and revoked trust must stop thread/start.
+            let config = dunce::canonicalize(&source)?
+                .join(".codex")
+                .join("config.toml");
+            std::fs::create_dir(source.join(".codex"))?;
+            for (snapshot, trust) in [
+                (
+                    "command_center_changed_worktree_source",
+                    TrustLevel::Untrusted,
+                ),
+                (
+                    "command_center_invalid_worktree_source",
+                    TrustLevel::Trusted,
+                ),
+            ] {
+                crate::legacy_core::config::set_project_trust_level(
+                    &home,
+                    &unused.source_cwd,
+                    trust,
+                )
+                .map_err(std::io::Error::other)?;
+                if trust == TrustLevel::Trusted {
+                    std::fs::write(&config, "model = [")?;
+                }
+                log.lock().unwrap().clear();
+                app.start_agents_overview_session(
+                    &mut tui,
+                    &mut failed_server,
+                    Some(unused.cwd.clone()),
+                    Some((manager.clone(), unused.clone())),
+                    /*startup_draft*/ None,
+                )
+                .await?;
+                assert!(recorded_params(&log, "thread/start").is_empty());
+                let rendered = crate::chatwidget::tests::helpers::render_bottom_popup(
+                    &app.chat_widget,
+                    /*width*/ 500,
+                );
+                let rendered = rendered
+                    .replace(&unused.root.display().to_string(), "<worktree>")
+                    .replace(&unused.source_cwd.display().to_string(), "<source>")
+                    .replace(&config.display().to_string(), "<config>");
+                insta::assert_snapshot!(snapshot, rendered);
+            }
             failed_server.shutdown().await?;
             failed_proxy.await??;
         }

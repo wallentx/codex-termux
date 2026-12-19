@@ -685,6 +685,7 @@ async fn config_reads_complete_alongside_skills_list_request() -> Result<()> {
     let config_request_id = mcp
         .send_config_read_request(ConfigReadParams {
             include_layers: false,
+            exclude_origins: None,
             cwd: None,
         })
         .await?;
@@ -1395,6 +1396,7 @@ async fn skills_changed_notification_is_emitted_after_skill_change() -> Result<(
             project_id: None,
             daybreak_enabled: None,
             daybreak_program_propagation_enrolled: None,
+            isolated_dynamic_tools: false,
             dynamic_tools: None,
             environments: None,
             selected_capability_roots: None,

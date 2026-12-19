@@ -1,6 +1,9 @@
 #[cfg(any(not(debug_assertions), test))]
 pub(crate) fn is_newer(latest: &str, current: &str) -> Option<bool> {
-    match (parse_version(latest), parse_version(current)) {
+    match (
+        crate::termux_update::parse_release_version(latest),
+        crate::termux_update::parse_release_version(current),
+    ) {
         (Some(l), Some(c)) => Some(l > c),
         _ => None,
     }
@@ -17,6 +20,23 @@ pub(crate) fn extract_version_from_latest_tag(latest_tag_name: &str) -> anyhow::
 #[cfg(any(not(debug_assertions), test))]
 pub(crate) fn is_source_build_version(version: &str) -> bool {
     parse_version(version) == Some((0, 0, 0))
+}
+
+/// Older daemons treat the preference as unconditional. Source builds have no release order.
+pub(crate) fn daemon_supports_search_mcp(client: &str, server: Option<&str>) -> bool {
+    let Some(server) = server else {
+        return false;
+    };
+    if client == "0.0.0" {
+        return server == client;
+    }
+    match (
+        semver::Version::parse(client),
+        semver::Version::parse(server),
+    ) {
+        (Ok(client), Ok(server)) => server.cmp_precedence(&client).is_ge(),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +78,26 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
+    fn search_mcp_requires_a_compatible_daemon() {
+        for (client, server, expected) in [
+            ("0.9.0", Some("0.9.0"), true),
+            ("0.9.0", Some("0.10.0"), true),
+            ("0.10.0", Some("0.9.0"), false),
+            ("0.10.0", Some("0.10.0-alpha.1"), false),
+            ("0.10.0", Some("unknown"), false),
+            ("0.10.0", None, false),
+            ("0.0.0", Some("0.0.0"), true),
+            ("0.0.0", Some("0.10.0"), false),
+        ] {
+            assert_eq!(
+                daemon_supports_search_mcp(client, server),
+                expected,
+                "{client} / {server:?}"
+            );
+        }
+    }
+
+    #[test]
     fn extracts_version_from_latest_tag() {
         assert_eq!(
             extract_version_from_latest_tag("rust-v1.5.0").expect("failed to parse version"),
@@ -72,8 +112,11 @@ mod tests {
 
     #[test]
     fn prerelease_version_is_not_considered_newer() {
-        assert_eq!(is_newer("0.11.0-beta.1", "0.11.0"), None);
-        assert_eq!(is_newer("1.0.0-rc.1", "1.0.0"), None);
+        assert_eq!(is_newer("0.11.0-beta.1", "0.11.0"), Some(false));
+        assert_eq!(is_newer("1.0.0-rc.1", "1.0.0"), Some(false));
+        assert_eq!(is_newer("0.141.0-alpha.7", "0.141.0-alpha.5"), Some(true));
+        assert_eq!(is_newer("0.141.0-alpha.7", "0.140.0"), Some(true));
+        assert_eq!(is_newer("0.141.0-alpha.7", "0.141.0"), Some(false));
     }
 
     #[test]

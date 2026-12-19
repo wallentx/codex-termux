@@ -2,6 +2,43 @@
 
 use super::*;
 
+// Text-only fixtures still check the argv produced by the native renderer.
+impl BwrapArgs {
+    pub(crate) fn render(mut self, native_fd_binds: bool) -> std::io::Result<Self> {
+        let proc_self_fd_access = self.proc_self_fd_access;
+        let synthetic_mount_targets = std::mem::take(&mut self.synthetic_mount_targets);
+        let (argv, preserved_files) = self.render_argv(native_fd_binds)?;
+        Ok(Self {
+            args: argv.into_iter().map(|s| s.into_string().unwrap()).collect(),
+            mounts: Vec::new(),
+            proc_self_fd_access,
+            preserved_files,
+            registry: None,
+            synthetic_mount_targets,
+        })
+    }
+}
+
+fn create_filesystem_args(
+    policy: &FileSystemSandboxPolicy,
+    cwd: &Path,
+    options: BwrapOptions<'_>,
+) -> Result<BwrapArgs> {
+    let plan = super::create_filesystem_args(policy, cwd, options)?;
+    Ok(plan.render(/*native_fd_binds*/ true)?)
+}
+
+pub(super) fn create_bwrap_command_args(
+    command: Vec<String>,
+    policy: &FileSystemSandboxPolicy,
+    cwd: &Path,
+    command_cwd: &Path,
+    options: BwrapOptions<'_>,
+) -> Result<BwrapArgs> {
+    let plan = super::create_bwrap_command_args(command, policy, cwd, command_cwd, options)?;
+    Ok(plan.render(/*native_fd_binds*/ true)?)
+}
+
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::FileSystemAccessMode;
 use codex_protocol::protocol::FileSystemPath;
@@ -78,7 +115,8 @@ fn proc_self_fd_access_follows_masks_and_the_final_proc_mount() {
         ("/proc/cpuinfo", false, ProcAccess::Inherited),
         ("/proc/self/environ", false, ProcAccess::Inherited),
         ("/proc/self/fd", false, ProcAccess::Hidden),
-        ("/proc", true, ProcAccess::Fresh),
+        ("/proc", false, ProcAccess::Hidden),
+        ("/etc/passwd", true, ProcAccess::Fresh),
     ] {
         let mut policy = FileSystemSandboxPolicy::read_only();
         let denied_path = AbsolutePathBuf::from_absolute_path(denied).expect("absolute path");
@@ -86,6 +124,12 @@ fn proc_self_fd_access_follows_masks_and_the_final_proc_mount() {
             denied_path.into(),
             FileSystemAccessMode::Deny,
         ));
+        if denied == "/proc" {
+            let error = create_filesystem_args(&policy, Path::new("/"), BwrapOptions::default())
+                .unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("deny-read path /proc with a fresh procfs"));
+        }
         let plan = create_filesystem_args(
             &policy,
             Path::new("/"),
@@ -147,12 +191,12 @@ fn full_disk_write_proxy_only_keeps_full_filesystem_but_unshares_network() {
             "--bind-try".to_string(),
             "/dev/shm".to_string(),
             "/dev/shm".to_string(),
+            "--proc".to_string(),
+            "/proc".to_string(),
             "--unshare-user".to_string(),
             "--unshare-ipc".to_string(),
             "--unshare-pid".to_string(),
             "--unshare-net".to_string(),
-            "--proc".to_string(),
-            "/proc".to_string(),
             "--cap-drop".to_string(),
             "ALL".to_string(),
             "--".to_string(),
@@ -234,7 +278,7 @@ fn full_disk_write_with_unreadable_glob_still_wraps_and_masks_match() {
 
 #[cfg(unix)]
 #[test]
-fn restricted_policy_chdirs_to_canonical_command_cwd() {
+fn only_restricted_filesystems_chdir_to_canonical_command_cwd() {
     let temp_dir = TempDir::new().expect("temp dir");
     let real_root = temp_dir.path().join("real");
     let real_subdir = real_root.join("subdir");
@@ -266,14 +310,25 @@ fn restricted_policy_chdirs_to_canonical_command_cwd() {
         },
     ]);
 
-    let args = create_bwrap_command_args(
-        vec!["/bin/true".to_string()],
-        &policy,
-        sandbox_policy_cwd.as_path(),
-        &command_cwd,
-        BwrapOptions::default(),
-    )
-    .expect("create bwrap args");
+    let wrap = |policy: &FileSystemSandboxPolicy| {
+        create_bwrap_command_args(
+            vec!["/bin/true".to_string()],
+            policy,
+            sandbox_policy_cwd.as_path(),
+            &command_cwd,
+            BwrapOptions {
+                // Managed networking needs bubblewrap even with full disk access.
+                network_mode: BwrapNetworkMode::ProxyOnly,
+                ..Default::default()
+            },
+        )
+        .expect("create bwrap args")
+    };
+    let full = wrap(&FileSystemSandboxPolicy::unrestricted());
+    assert!(full.args.iter().any(|arg| arg == "--unshare-net"));
+    assert!(!full.args.iter().any(|arg| arg == "--chdir"));
+
+    let args = wrap(&policy);
     let canonical_sandbox_cwd = path_to_string(
         &real_root
             .canonicalize()
@@ -650,7 +705,7 @@ fn transient_empty_preserved_file_uses_empty_file_bind_data() {
     );
     let metadata = std::fs::symlink_metadata(&dot_git).expect("stat .git");
     assert!(
-        !args.synthetic_mount_targets[0].should_remove_after_bwrap(&metadata),
+        args.synthetic_mount_targets[0].matches(&metadata),
         "pre-existing empty preserved files must not be cleaned up as synthetic targets",
     );
 }
@@ -793,6 +848,62 @@ fn ignores_missing_writable_roots() {
             .expect_err("never mount a lossy replacement name");
         assert!(err.to_string().contains("UTF-8"), "{err}");
     }
+}
+
+#[test]
+fn inaccessible_denial_is_only_harmless_outside_the_mounts() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let temp = TempDir::new().unwrap();
+    let root = AbsolutePathBuf::try_from(temp.path()).unwrap();
+    let hidden = root.join("hidden");
+    fs::DirBuilder::new().mode(0o000).create(&hidden).unwrap();
+    let denied = hidden.join("private");
+    if !fs::metadata(&denied).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+        return; // Privileged test runners can traverse the directory.
+    }
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let mut policy = FileSystemSandboxPolicy::restricted(vec![
+        FileSystemSandboxEntry::new(work.clone().into(), FileSystemAccessMode::Read),
+        FileSystemSandboxEntry::new(denied.into(), FileSystemAccessMode::Deny),
+    ]);
+    create_filesystem_args(&policy, &work, BwrapOptions::default()).unwrap();
+    policy.entries.push(FileSystemSandboxEntry::new(
+        hidden.clone().into(),
+        FileSystemAccessMode::Read,
+    ));
+    let result = create_filesystem_args(&policy, &work, BwrapOptions::default());
+    fs::remove_dir(hidden).unwrap();
+    assert!(result.is_err());
+}
+
+#[test_case::test_case("settings", &["settings/one", "settings/two"]; "shared missing parent")]
+#[test_case::test_case(".aws", &[".aws/credentials-dir"]; "missing protected parent")]
+fn missing_denials_share_one_visible_mask(parent: &str, denied: &[&str]) {
+    let temp = TempDir::new().unwrap();
+    let workspace = AbsolutePathBuf::try_from(temp.path()).unwrap();
+    let mut policy = FileSystemSandboxPolicy::workspace_write(
+        std::slice::from_ref(&workspace),
+        /*exclude_tmpdir_env_var*/ true,
+        /*exclude_slash_tmp*/ true,
+    );
+    for path in denied {
+        policy.entries.push(FileSystemSandboxEntry::new(
+            workspace.join(path).into(),
+            FileSystemAccessMode::Deny,
+        ));
+    }
+    let plan = create_filesystem_args(&policy, temp.path(), BwrapOptions::default()).unwrap();
+    let parent = temp.path().join(parent);
+    let targets: Vec<_> = plan
+        .synthetic_mount_targets
+        .iter()
+        .map(SyntheticMountTarget::path)
+        .filter(|path| path.starts_with(&parent))
+        .collect();
+    assert_eq!(targets, vec![parent.as_path()]);
+    assert_empty_directory_mounted_read_only(&plan.args, &parent);
 }
 
 #[test]
@@ -950,6 +1061,7 @@ fn non_utf8_daemon_socket_mask_path_is_rejected() {
         finish_bind(
             &mut Vec::new(),
             &mut proc_self_fd_access,
+            Path::new("/"),
             Path::new("/"),
             &BTreeSet::from([daemon_directory]),
         )
@@ -1491,6 +1603,120 @@ fn assert_bind_data_uses_distinct_preserved_fds(args: &BwrapArgs) {
 }
 
 #[test]
+fn helper_rejects_plans_with_synthetic_metadata_targets() -> Result<()> {
+    let temp = TempDir::new()?;
+    let workspace = temp.path();
+    let secret = workspace.join("secret");
+    std::fs::write(&secret, b"secret")?;
+    let policy = FileSystemSandboxPolicy::restricted(vec![
+        FileSystemSandboxEntry::new(
+            AbsolutePathBuf::from_absolute_path(workspace)?.into(),
+            FileSystemAccessMode::Write,
+        ),
+        FileSystemSandboxEntry::new(
+            AbsolutePathBuf::from_absolute_path(&secret)?.into(),
+            FileSystemAccessMode::Deny,
+        ),
+    ]);
+    let plan = create_filesystem_plan(
+        &policy,
+        workspace,
+        BwrapOptions::default(),
+        /*previous*/ None,
+    )?;
+    assert!(!plan.args.synthetic_mount_targets.is_empty());
+    assert!(plan.args.preserved_files.is_empty());
+    assert!(crate::helper_mounts::MountSnapshot::from_plan(&plan.args, plan.masks).is_none());
+    let launch = plan.args.render(/*native_fd_binds*/ true)?;
+    assert_file_masked(&launch.args, &secret);
+    Ok(())
+}
+
+#[test]
+fn helper_launch_rechecks_masked_file_parent_identity() -> Result<()> {
+    let directory = TempDir::new()?;
+    let cwd = directory.path();
+    let parent = cwd.join("config");
+    let incoming = cwd.join("incoming");
+    std::fs::create_dir(&parent)?;
+    std::fs::create_dir(&incoming)?;
+    let secret = parent.join("secret");
+    std::fs::write(&secret, "private")?;
+    std::fs::hard_link(&secret, incoming.join("secret"))?;
+    let mut policy = FileSystemSandboxPolicy::read_only();
+    policy.entries.push(FileSystemSandboxEntry::new(
+        AbsolutePathBuf::from_absolute_path(&secret)?.into(),
+        FileSystemAccessMode::Deny,
+    ));
+    let plan = create_filesystem_plan(
+        &policy,
+        cwd,
+        BwrapOptions::default(),
+        /*previous*/ None,
+    )?;
+    let expected = crate::helper_mounts::MountSnapshot::from_plan(&plan.args, plan.masks)
+        .expect("stable plan")
+        .digest()
+        .expect("digest");
+    let options = BwrapOptions {
+        expected_helper_mounts: Some(&expected),
+        ..Default::default()
+    };
+
+    // Creating an unrelated sibling changes the directory's ctime but not its identity.
+    std::fs::write(parent.join("other"), "unrelated")?;
+    create_filesystem_args(&policy, cwd, options)?;
+    // Both names already refer to the same inode. Only the parent changes.
+    std::fs::rename(&parent, cwd.join("old"))?;
+    std::fs::rename(incoming, parent)?;
+    let error = create_filesystem_args(&policy, cwd, options).expect_err("stale file mask");
+    assert!(error.to_string().contains("mounts changed"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn helper_launch_rechecks_globs_and_root_identity_before_mounting() -> Result<()> {
+    let directory = TempDir::new()?;
+    let cwd = directory.path();
+    let root = cwd.join("readable");
+    std::fs::create_dir(&root)?;
+    let policy = FileSystemSandboxPolicy::restricted(vec![
+        FileSystemSandboxEntry::new(
+            AbsolutePathBuf::from_absolute_path(&root)?.into(),
+            FileSystemAccessMode::Read,
+        ),
+        unreadable_glob_entry(format!("{}/*.env", root.display())),
+    ]);
+    let plan = create_filesystem_plan(
+        &policy,
+        cwd,
+        BwrapOptions::default(),
+        /*previous*/ None,
+    )?;
+    let expected = crate::helper_mounts::MountSnapshot::from_plan(&plan.args, plan.masks)
+        .expect("stable plan")
+        .digest()
+        .expect("digest");
+    let options = BwrapOptions {
+        expected_helper_mounts: Some(&expected),
+        ..Default::default()
+    };
+    create_filesystem_args(&policy, cwd, options)?;
+    let secret = root.join("new.env");
+    std::fs::write(&secret, b"secret")?;
+    let error = create_filesystem_args(&policy, cwd, options).expect_err("new glob match");
+    assert!(error.to_string().contains("mounts changed"), "{error}");
+    std::fs::remove_file(secret)?;
+    create_filesystem_args(&policy, cwd, options)?;
+
+    std::fs::rename(&root, cwd.join("original"))?;
+    std::fs::create_dir(&root)?;
+    let error = create_filesystem_args(&policy, cwd, options).expect_err("stale mount plan");
+    assert!(error.to_string().contains("mounts changed"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn unreadable_globs_expand_existing_matches_with_configured_depth() {
     let temp_dir = TempDir::new().expect("temp dir");
     let root_env = temp_dir.path().join(".env");
@@ -1608,13 +1834,14 @@ fn unreadable_glob_traversal_errors_fail_closed() {
     fs::set_permissions(&denied, fs::Permissions::from_mode(0o0)).expect("deny traversal");
     // Keep the denied directory within the scan depth: ignore versions differ
     // on whether parallel walks report errors at the depth boundary.
-    let results = [None, Some(2)].map(|max_depth| {
-        expand_unreadable_globs(
-            &[format!("{}/**/*.env", temp.path().display())],
-            temp.path(),
-            max_depth,
-        )
-    });
+    let results =
+        [("*.env", None), ("**/*.env", None), ("**/*.env", Some(2))].map(|(glob, max_depth)| {
+            expand_unreadable_globs(
+                &[format!("{}/{glob}", temp.path().display())],
+                temp.path(),
+                max_depth,
+            )
+        });
     fs::set_permissions(&denied, fs::Permissions::from_mode(0o700)).expect("restore traversal");
     for result in results {
         let error = result.expect_err("incomplete scans must fail").to_string();
@@ -1656,18 +1883,20 @@ fn unreadable_globs_follow_symlink_roots() {
     let outside = temp_dir.path().join("outside.txt");
     fs::write(&outside, "public").expect("outside file");
     std::os::unix::fs::symlink(outside, root.join("alias.env")).expect("matching child symlink");
-    let paths = expand_unreadable_globs(
-        &[format!("{}/**/*.env", link.display())],
-        temp_dir.path(),
-        /*max_depth*/ None,
-    )
-    .expect("expand deny glob");
     let expected = [secret, link.join(".env")]
         .into_iter()
         .map(|path| AbsolutePathBuf::from_absolute_path_checked(path).expect("absolute path"))
         .collect::<Vec<_>>();
 
-    assert_eq!(paths, expected);
+    for glob in ["*.env", "**/*.env"] {
+        let paths = expand_unreadable_globs(
+            &[format!("{}/{glob}", link.display())],
+            temp_dir.path(),
+            /*max_depth*/ None,
+        )
+        .expect("expand deny glob");
+        assert_eq!(paths, expected);
+    }
 }
 
 #[test]

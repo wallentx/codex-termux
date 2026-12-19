@@ -1,5 +1,7 @@
 use crate::TransportError;
 use crate::error::ApiError;
+use crate::error::STRONG_SESSION_GUIDANCE;
+use crate::error::STRONG_SESSION_REQUIRED;
 use crate::error::parse_terminal_provider_error;
 use crate::rate_limits::parse_promo_message;
 use crate::rate_limits::parse_rate_limit_for_limit;
@@ -43,6 +45,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
         | ApiError::RateLimit(_)
         | ApiError::InvalidRequest { .. }
         | ApiError::AccessProgramNotEnabled { .. }
+        | ApiError::StrongSessionRequired { .. }
         | ApiError::InvalidAudioInput { .. }
         | ApiError::ModelNotFound { .. }
         | ApiError::InvalidPrompt { .. }
@@ -101,6 +104,9 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
         ApiError::InvalidRequest { message } => CodexErr::InvalidRequest(message),
         ApiError::AccessProgramNotEnabled { message } => {
             CodexErrorDetails::AccessProgramNotEnabled(ProviderRejection::Stream(message)).into()
+        }
+        ApiError::StrongSessionRequired { message } => {
+            CodexErrorDetails::StrongSessionRequired(ProviderRejection::Stream(message)).into()
         }
         ApiError::InvalidAudioInput { message, kind } => {
             CodexErr::new(CodexErrorDetails::InvalidAudioInput { message, kind })
@@ -233,10 +239,11 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                 } else if status == http::StatusCode::INTERNAL_SERVER_ERROR {
                     CodexErr::InternalServerError
                 } else if status == http::StatusCode::TOO_MANY_REQUESTS {
-                    if let Ok(err) = serde_json::from_str::<UsageErrorResponse>(&body_text) {
-                        if err.error.error_type.as_deref() == Some("usage_limit_reached") {
+                    let code = provider_error.and_then(|error| error.get("code")?.as_str());
+                    if let Some(error) = provider_error {
+                        let error_type = error.get("type").and_then(Value::as_str);
+                        if error_type == Some("usage_limit_reached") {
                             let limit_id = response_headers.and_then(CodexHeaderMap::active_limit);
-                            let promo_message = headers.as_ref().and_then(parse_promo_message);
                             let rate_limit_reached_type =
                                 headers.as_ref().and_then(parse_rate_limit_reached_type);
                             let rate_limits = headers
@@ -244,30 +251,47 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                                 .and_then(|map| parse_rate_limit_for_limit(map, limit_id))
                                 .map(|mut snapshot| {
                                     snapshot.rate_limit_reached_type = rate_limit_reached_type;
-                                    snapshot
+                                    Box::new(snapshot)
                                 });
-                            let resets_at = err
-                                .error
-                                .resets_at
-                                .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0));
-                            return CodexErr::UsageLimitReached(UsageLimitReachedError {
-                                plan_type: err.error.plan_type,
-                                resets_at,
-                                limit_window_minutes: err
-                                    .error
-                                    .limit_window_minutes
-                                    .as_ref()
-                                    .and_then(Value::as_u64)
-                                    .and_then(|minutes| u16::try_from(minutes).ok()),
-                                rate_limits: rate_limits.map(Box::new),
-                                promo_message,
-                                rate_limit_reached_type,
-                            });
-                        } else if err.error.error_type.as_deref() == Some("usage_not_included") {
+                            if code == Some("spend_limit_reached") {
+                                let message = error
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .filter(|message| !message.trim().is_empty())
+                                    .unwrap_or("You've reached your spend limit. Contact your administrator for more access.")
+                                    .to_owned();
+                                let rate_limits = rate_limits.filter(|snapshot| {
+                                    crate::rate_limits::has_rate_limit_data(snapshot)
+                                        || snapshot.rate_limit_reached_type.is_some()
+                                });
+                                return CodexErrorDetails::GatewaySpendLimitExceeded {
+                                    message,
+                                    rate_limits,
+                                }
+                                .into();
+                            }
+                            if let Ok(usage) = UsageLimitMetadata::deserialize(error) {
+                                let resets_at = usage.resets_at.and_then(|seconds| {
+                                    DateTime::<Utc>::from_timestamp(seconds, 0)
+                                });
+                                return CodexErr::UsageLimitReached(UsageLimitReachedError {
+                                    plan_type: usage.plan_type,
+                                    resets_at,
+                                    limit_window_minutes: usage
+                                        .limit_window_minutes
+                                        .as_ref()
+                                        .and_then(Value::as_u64)
+                                        .and_then(|minutes| u16::try_from(minutes).ok()),
+                                    rate_limits,
+                                    promo_message: headers.as_ref().and_then(parse_promo_message),
+                                    rate_limit_reached_type,
+                                });
+                            }
+                        } else if error_type == Some("usage_not_included") {
                             return CodexErr::UsageNotIncluded;
-                        } else if err.error.error_type.as_deref() == Some("insufficient_quota")
+                        } else if error_type == Some("insufficient_quota")
                             || matches!(
-                                err.error.code.as_deref(),
+                                code,
                                 Some(
                                     "insufficient_quota"
                                         | "credit_balance_exhausted"
@@ -279,7 +303,6 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                         }
                     }
 
-                    let code = provider_error.and_then(|error| error.get("code")?.as_str());
                     let subreason = (code == Some("route_rate_limit_exceeded"))
                         .then_some(CodexErrorSubreason::RouteRateLimitExceeded);
                     CodexErr::RetryLimit(RetryLimitReachedError {
@@ -292,7 +315,7 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                     })
                     .with_subreason(subreason)
                 } else {
-                    let response = UnexpectedResponseError {
+                    let mut response = UnexpectedResponseError {
                         status,
                         user_message: api_error_user_message(status, &body_text),
                         body: body_text,
@@ -319,6 +342,17 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                             http::StatusCode::FORBIDDEN,
                             Some("invalid_workspace_selected" | "codex_workspace_access_denied"),
                         ) => CodexErrorDetails::WorkspaceAccessDenied(response).into(),
+                        (http::StatusCode::FORBIDDEN, Some(STRONG_SESSION_REQUIRED)) => {
+                            response.user_message = Some(
+                                response
+                                    .extract_error_message()
+                                    .unwrap_or_else(|| STRONG_SESSION_GUIDANCE.to_owned()),
+                            );
+                            CodexErrorDetails::StrongSessionRequired(ProviderRejection::Http(
+                                response,
+                            ))
+                            .into()
+                        }
                         (http::StatusCode::FORBIDDEN, Some("access_program_not_enabled")) => {
                             CodexErrorDetails::AccessProgramNotEnabled(ProviderRejection::Http(
                                 response,
@@ -396,15 +430,7 @@ fn extract_x_error_json_code(headers: &CodexHeaderMap) -> Option<String> {
 }
 
 #[derive(Debug, Deserialize)]
-struct UsageErrorResponse {
-    error: UsageErrorBody,
-}
-
-#[derive(Debug, Deserialize)]
-struct UsageErrorBody {
-    code: Option<String>,
-    #[serde(rename = "type")]
-    error_type: Option<String>,
+struct UsageLimitMetadata {
     plan_type: Option<PlanType>,
     resets_at: Option<i64>,
     limit_window_minutes: Option<Value>,
