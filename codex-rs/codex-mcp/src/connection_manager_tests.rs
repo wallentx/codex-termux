@@ -810,6 +810,48 @@ async fn cleanup_skips_only_an_unrequested_private_local_stdio_connection() {
 }
 
 #[tokio::test]
+async fn status_catalog_waits_only_for_in_flight_startup() -> anyhow::Result<()> {
+    let key = McpServerKey::unscoped("docs");
+    let store = OAuthCredentialsStoreMode::default();
+    let config = serde_json::from_value(serde_json::json!({ "command": "docs" }))?;
+    let (client, mut started, release) = create_gated_async_managed_client(
+        create_test_managed_client(vec![create_test_tool("docs", "search")]).await,
+    );
+    let mut manager = McpConnectionSet::empty(/*prefix_mcp_tool_names*/ true);
+    manager.insert_test_client("docs", client);
+    let connection = Arc::get_mut(&mut manager.servers.get_mut(&key).unwrap().connection).unwrap();
+    connection.identity = Some(reusable_server_identity(
+        "docs",
+        &config,
+        &reusable_server_runtime_context(),
+    ));
+    let (trigger, _receiver) = watch::channel(/*init*/ false);
+    connection.startup_trigger = Some(trigger.clone());
+
+    assert!(!manager.has_reusable_status_catalog(&key, store).await);
+    assert!(!*trigger.borrow());
+
+    // The thread requests the client, but the server hasn't finished initializing yet.
+    let mut startup = Box::pin(manager.servers[&key].connection.client());
+    assert!(futures::poll!(&mut startup).is_pending());
+    started.try_recv()?;
+    assert!(manager.has_reusable_status_catalog(&key, store).await);
+    let mut status = Box::pin(crate::mcp::collect_mcp_server_status_snapshot_from_manager(
+        &manager,
+        HashMap::new(),
+        HashSet::from([key.clone()]),
+        crate::McpSnapshotDetail::ToolsAndAuthOnly,
+    ));
+    assert!(futures::poll!(&mut status).is_pending());
+
+    release.send(()).expect("release startup");
+    let snapshot = status.await;
+    assert_eq!(snapshot.server_infos[&key], startup.await?.server_info);
+    assert!(snapshot.tools_by_server[&key].contains_key("search"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn connection_statuses_observe_clients_without_starting_them() {
     use codex_protocol::mcp::McpServerConnectionStatus as Status;
 
@@ -3436,6 +3478,45 @@ async fn capture_binding_exposes_cached_tools_before_startup() {
             .collect::<Vec<_>>(),
         vec!["client_local_tool"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn capture_binding_counts_apps_inventory_wait_toward_optional_startup_grace() {
+    let mut config = crate::mcp::tests::test_mcp_config(std::env::temp_dir());
+    config.apps_early_resource_discovery = true;
+    let grace = config.optional_mcp_startup_grace;
+    let config = Arc::new(config);
+    for apps_delay in [grace / 2, grace * 2] {
+        let mut manager = McpConnectionSet::empty(/*prefix_mcp_tool_names*/ false);
+        manager.config = Some(Arc::clone(&config));
+        let apps_key = McpServerKey::unscoped(CODEX_APPS_MCP_SERVER_NAME);
+        let (mut apps, _apps_started, release_apps) = create_gated_async_managed_client(
+            create_test_managed_client(vec![create_test_tool(apps_key.name(), "echo")]).await,
+        );
+        apps.is_codex_apps_mcp_server = true;
+        manager.insert_test_client(apps_key.name(), apps);
+        let apps_view = manager.servers.get_mut(&apps_key).unwrap();
+        Arc::get_mut(&mut apps_view.connection)
+            .unwrap()
+            .initialized_apps = Some(watch::channel(None).1);
+        let (optional, _optional_started, _hold_optional) =
+            create_gated_async_managed_client(create_test_managed_client(vec![]).await);
+        manager.insert_test_client("optional", optional);
+        let manager = Arc::new(manager);
+
+        let started = tokio::time::Instant::now();
+        let mut inventory = manager
+            .begin_apps_inventory_wait()
+            .expect("cold Apps")
+            .client;
+        assert!(futures::poll!(&mut inventory).is_pending());
+        tokio::time::advance(apps_delay).await;
+        release_apps.send(()).unwrap();
+        inventory.await.expect("Apps startup");
+        let binding = capture_binding(&manager).await;
+        assert_eq!(started.elapsed(), apps_delay.max(grace));
+        assert!(binding.prepare_call(&apps_key, "echo").is_some());
+    }
 }
 
 #[tokio::test(start_paused = true)]
