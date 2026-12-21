@@ -350,7 +350,10 @@ use self::session::SessionSettingsCommit;
 pub(crate) use self::session::SessionSettingsUpdate;
 pub(crate) use self::step_activation::LiveTurn;
 pub(crate) use self::step_activation::ProposedSettings;
+pub(crate) use self::step_activation::SettingsDestination;
 pub(crate) use self::step_activation::SettingsOutcome;
+pub use self::step_activation::ThreadSettingsPersistence;
+pub(crate) use self::step_activation::await_settings_host;
 #[cfg(test)]
 use self::turn::AssistantMessageStreamParsers;
 use self::turn::PreparedToolRecommendations;
@@ -5370,7 +5373,13 @@ impl Session {
         communication: &crate::PendingAgentMessage,
         config: &Config,
     ) -> ResponseItem {
-        let mut response_item = communication.to_model_input_item();
+        Self::annotate_agent_message(communication.to_model_input_item(), config)
+    }
+
+    pub(crate) fn annotate_agent_message(
+        mut response_item: ResponseItem,
+        config: &Config,
+    ) -> ResponseItem {
         if let ResponseItem::AgentMessage {
             content,
             internal_chat_message_metadata_passthrough,
