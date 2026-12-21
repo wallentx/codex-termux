@@ -2467,6 +2467,7 @@ dependencies = [
  "codex-state",
  "codex-uds",
  "codex-utils-absolute-path",
+ "codex-utils-file-lock",
  "codex-utils-home-dir",
  "codex-utils-path",
  "codex-utils-rustls-provider",
@@ -2530,6 +2531,7 @@ dependencies = [
  "codex-sandboxing",
  "codex-utils-absolute-path",
  "codex-utils-cargo-bin",
+ "codex-utils-file-lock",
  "codex-utils-home-dir",
  "codex-utils-pty",
  "codex-windows-sandbox",
@@ -3584,6 +3586,7 @@ dependencies = [
  "clap",
  "codex-execpolicy-rules",
  "codex-utils-absolute-path",
+ "codex-utils-file-lock",
  "multimap",
  "pretty_assertions",
  "serde",
@@ -5114,6 +5117,7 @@ dependencies = [
  "codex-state",
  "codex-utils-absolute-path",
  "codex-utils-cargo-bin",
+ "codex-utils-file-lock",
  "codex-utils-image",
  "codex-utils-output-truncation",
  "codex-utils-path",
@@ -5165,6 +5169,7 @@ dependencies = [
  "codex-http-client",
  "codex-login",
  "codex-utils-absolute-path",
+ "codex-utils-file-lock",
  "codex-utils-redacted-string",
  "ed25519-dalek",
  "futures",
@@ -5805,6 +5810,10 @@ dependencies = [
 
 [[package]]
 name = "codex-utils-elapsed"
+version = "0.0.0"
+
+[[package]]
+name = "codex-utils-file-lock"
 version = "0.0.0"
 
 [[package]]
