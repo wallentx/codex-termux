@@ -31,11 +31,7 @@ async fn shared_review_requires_the_same_workspace_even_when_the_reuse_key_match
         let mut params = test_review_params().await;
         reviewer.session = Arc::clone(&params.parent_session);
         if changed_cwd {
-            let crate::environment_selection::TurnEnvironmentState::Ready(env) =
-                &mut params.parent_context.environments.environments[0]
-            else {
-                panic!("expected a ready local environment");
-            };
+            let env = params.parent_context.environments.ready_mut(/*index*/ 0);
             env.selection.cwd = env.selection.cwd.join("other").unwrap();
         }
         let setup = setup::prepare_review(params).await.unwrap().setup();
@@ -230,14 +226,14 @@ async fn test_review_session() -> (
             },
             cancel_token: CancellationToken::new(),
             reuse_key,
-            state: Mutex::new(GuardianReviewState {
+            state: Arc::new(Mutex::new(GuardianReviewState {
                 conversation: ConversationState::default(),
                 fresh_parent_checkpoint: false,
                 transcript_history_version: 0,
                 transcript_source: None,
                 last_admitted_node_repl_response_sequence: 0,
                 pending_node_repl_evidence_admission: None,
-            }),
+            })),
         },
         tx_event,
         rx_sub,

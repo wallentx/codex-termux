@@ -1851,6 +1851,190 @@ async fn cloud_recovery_discards_a_reply_cut_short_by_steers() -> Result<()> {
     Ok(())
 }
 
+fn question_item(id: ThreadId, request: &str) -> ServerNotification {
+    let mut item = test_agent_message(request, "Which way?");
+    if let ThreadItemPayload::AgentMessage { questions, .. } = &mut item {
+        *questions = Some(vec![codex_app_server_protocol::AsyncUserInputQuestion {
+            title: "Which way?".into(),
+            options: None,
+        }]);
+    }
+    completed_item(id, "current", item)
+}
+
+fn start_question_draft(chat: &mut crate::chatwidget::ChatWidget, id: ThreadId) {
+    chat.handle_server_notification(
+        turn_started_notification(id, "current"),
+        /*replay_kind*/ None,
+    );
+    chat.apply_external_edit("main draft".into());
+    for request in ["started", "untouched"] {
+        chat.handle_server_notification(question_item(id, request), /*replay_kind*/ None);
+    }
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    chat.handle_paste("North".into());
+}
+
+#[tokio::test]
+async fn cloud_question_draft_survives_a_partial_preload_until_its_outcome_arrives() {
+    let mut app = make_test_app().await;
+    let id = ThreadId::new();
+    app.configure_test_session(test_thread_session(id, test_path_buf("/tmp/project")));
+    let chat = &mut app.chat_widget;
+    start_question_draft(chat, id);
+    chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
+    chat.begin_cloud_connection(id, /*thread_name*/ None);
+    let mut store = ThreadEventStore::new(THREAD_EVENT_CHANNEL_CAPACITY);
+    store.set_session(
+        test_thread_session(id, test_path_buf("/tmp/project")),
+        vec![test_turn("older", TurnStatus::Completed, vec![])],
+    );
+    app.replay_thread_snapshot(store.snapshot(), /*resume_restored_queue*/ false);
+    let chat = &mut app.chat_widget;
+    chat.finish_cloud_connection(id);
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    assert!(render_bottom_popup(chat, /*width*/ 80).contains("North"));
+    chat.handle_server_notification(
+        turn_completed_notification(id, "current", TurnStatus::Interrupted),
+        /*replay_kind*/ None,
+    );
+    assert!(!chat.needs_question_answer_history());
+    assert_eq!(chat.composer_text_with_pending(), "main draft");
+}
+
+#[tokio::test]
+async fn replayed_start_and_question_cannot_reopen_a_settled_turn() {
+    let interrupted = Turn {
+        items_view: codex_app_server_protocol::TurnItemsView::NotLoaded,
+        ..test_turn("current", TurnStatus::Interrupted, vec![])
+    };
+    for turns in [
+        vec![test_turn("current", TurnStatus::Failed, vec![])],
+        vec![interrupted.clone()],
+        vec![
+            interrupted,
+            test_turn("newer", TurnStatus::InProgress, vec![]),
+        ],
+    ] {
+        let mut app = make_test_app().await;
+        let id = ThreadId::new();
+        app.configure_test_session(test_thread_session(id, test_path_buf("/tmp/project")));
+        start_question_draft(&mut app.chat_widget, id);
+        // Restore an idle widget with a retained draft; a stale start must not restart it.
+        app.chat_widget.handle_server_notification(
+            turn_completed_notification(id, "current", TurnStatus::Completed),
+            /*replay_kind*/ None,
+        );
+        let mut store = ThreadEventStore::new(THREAD_EVENT_CHANNEL_CAPACITY);
+        store.input_state = app.chat_widget.capture_thread_input_state();
+        let newer = turns.len() > 1;
+        store.set_turns(turns);
+        store.push_notification(turn_started_notification(id, "current"));
+        store.push_notification(question_item(id, "late"));
+        app.chat_widget = make_chatwidget_manual_with_sender().await.0;
+        app.replay_thread_snapshot(store.snapshot(), /*resume_restored_queue*/ false);
+        assert!(!app.chat_widget.needs_question_answer_history());
+        assert_eq!(app.chat_widget.is_agent_turn_running(), newer);
+        assert_eq!(app.chat_widget.last_turn_id(), newer.then_some("newer"));
+    }
+}
+
+#[tokio::test]
+async fn superseded_question_draft_still_suppresses_a_replayed_skip() {
+    let mut app = make_test_app().await;
+    let id = ThreadId::new();
+    app.configure_test_session(test_thread_session(id, test_path_buf("/tmp/project")));
+    let chat = &mut app.chat_widget;
+    chat.handle_server_notification(question_item(id, "skipped"), /*replay_kind*/ None);
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    chat.handle_key_event(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+    assert!(!chat.needs_question_answer_history());
+    start_question_draft(chat, id);
+    let mut store = ThreadEventStore::new(THREAD_EVENT_CHANNEL_CAPACITY);
+    store.input_state = chat.capture_thread_input_state();
+    store.push_notification(question_item(id, "skipped"));
+    store.push_notification(turn_started_notification(id, "newer"));
+    app.chat_widget = make_chatwidget_manual_with_sender().await.0;
+    app.replay_thread_snapshot(store.snapshot(), /*resume_restored_queue*/ false);
+    assert!(!app.chat_widget.needs_question_answer_history());
+    app.chat_widget
+        .handle_server_notification(question_item(id, "skipped"), /*replay_kind*/ None);
+    assert!(!app.chat_widget.needs_question_answer_history());
+}
+
+#[tokio::test]
+async fn question_replay_keeps_drafts_only_for_the_same_successful_turn() {
+    for (turn, status) in [
+        ("current", TurnStatus::Completed),
+        ("current", TurnStatus::Failed),
+        ("current", TurnStatus::Interrupted),
+        ("newer", TurnStatus::Completed),
+    ] {
+        for cloud in [false, true] {
+            let (mut app, _events, mut ops) = make_test_app_with_channels().await;
+            let id = ThreadId::new();
+            app.configure_test_session(test_thread_session(id, test_path_buf("/tmp/project")));
+            let chat = &mut app.chat_widget;
+            start_question_draft(chat, id);
+            let mut store = ThreadEventStore::new(THREAD_EVENT_CHANNEL_CAPACITY);
+            if cloud {
+                chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
+                chat.begin_cloud_connection(id, /*thread_name*/ None);
+                store.set_turns(vec![Turn {
+                    started_at: Some(0),
+                    ..test_turn("current", TurnStatus::InProgress, vec![])
+                }]);
+            } else {
+                // The saved panel already survived completion. Older events must not expire it.
+                chat.handle_server_notification(
+                    turn_completed_notification(id, "current", TurnStatus::Completed),
+                    /*replay_kind*/ None,
+                );
+                store.input_state = chat.capture_thread_input_state();
+                let (widget, _tx, _rx, new_ops) = make_chatwidget_manual_with_sender().await;
+                app.chat_widget = widget;
+                ops = new_ops;
+                // A bounded buffer can retain only the completion after evicting the start.
+                if turn == "newer" {
+                    store.push_notification(turn_started_notification(id, "older"));
+                    store.push_notification(question_item(id, "during-switch"));
+                } else if status == TurnStatus::Completed {
+                    store.set_turns(vec![test_turn("older", TurnStatus::Completed, vec![])]);
+                }
+            }
+            let keep = turn == "current" && status == TurnStatus::Completed;
+            // Even without its start event, an explicitly later turn supersedes the draft.
+            let mut completion = turn_completed_notification(id, turn, status.clone());
+            if turn == "newer"
+                && let ServerNotification::TurnCompleted(done) = &mut completion
+            {
+                done.turn.started_at = Some(1);
+            }
+            store.push_notification(completion);
+            app.replay_thread_snapshot(store.snapshot(), /*resume_restored_queue*/ false);
+            let chat = &mut app.chat_widget;
+            if cloud {
+                // The connection handoff collapses the panel. Reopen it to check the draft.
+                chat.finish_cloud_connection(id);
+                chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+            }
+            let panel = render_bottom_popup(chat, /*width*/ 80);
+            assert_eq!(chat.needs_question_answer_history(), keep);
+            assert!(!panel.contains("1 of 2"), "{panel}");
+            assert_eq!(
+                panel.contains("North"),
+                keep,
+                "cloud={cloud} {status:?} {turn} {panel}"
+            );
+            assert_eq!(chat.composer_text_with_pending(), "main draft");
+            assert!(
+                !std::iter::from_fn(|| ops.try_recv().ok())
+                    .any(|op| matches!(op, Op::UserTurn { .. }))
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
     use codex_app_server_client::CloudOperation;
@@ -1967,10 +2151,7 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
             title: title.into(),
             options: None,
         };
-        let mut questions = vec![question(title)];
-        if check_drafts {
-            questions.extend(["First note?", "Second note?"].map(question));
-        }
+        let questions = vec![question(title)];
         chat.handle_server_notification(
             ServerNotification::ItemCompleted(ItemCompletedNotification::new(
                 id.to_string(),
@@ -1984,6 +2165,7 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
                     memory_citation: None,
                     delivery: None,
                     questions: Some(questions),
+                    intelligent_ui: None,
                 },
                 /*started_at_ms*/ None,
                 /*completed_at_ms*/ 1,
@@ -2027,6 +2209,16 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
             answer_locally(&mut app);
             if check_drafts {
                 let chat = &mut app.chat_widget;
+                // Later questions keep their own drafts while the submitted batch awaits a receipt.
+                let mut notes = reply("notes");
+                if let ThreadItemPayload::AgentMessage { questions, .. } = &mut notes {
+                    *questions = Some(vec![question("First note?"), question("Second note?")]);
+                }
+                chat.handle_server_notification(
+                    completed_item(id, "active", notes),
+                    /*replay_kind*/ None,
+                );
+                chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
                 chat.handle_paste("typed first".into());
                 chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
                 chat.handle_paste("typed second".into());
@@ -2055,7 +2247,7 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
             let mut rows: Vec<_> = history.items.iter().rev().map(|item| {
                 serde_json::json!({"turnId": history.id, "item": item, "outputDeferred": false})
             }).collect();
-            // Older clients can settle the whole question message, including both unsent notes.
+            // Older clients can settle the whole source message.
             let key = question_id.as_str();
             let remote_id = if check_drafts { "question" } else { key };
             let remote = AnsweredQuestion::new(remote_id, title, "remote")
@@ -2257,10 +2449,14 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
                 }
             }
             if check_drafts {
-                let draft = app.chat_widget.composer_text_with_pending();
-                for text in ["Keep this draft", "typed first", "typed second"] {
-                    assert!(draft.contains(text), "missing {text} in {draft}");
+                let chat = &mut app.chat_widget;
+                assert_eq!(chat.composer_text_with_pending(), "Keep this draft");
+                for text in ["typed first", "typed second"] {
+                    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+                    let panel = render_bottom_popup(chat, /*width*/ 80);
+                    assert!(panel.contains(text), "missing {text} in {panel}");
                 }
+                chat.handle_key_event(KeyCode::Esc.into());
             }
             assert!(!app.pending_open_resume_picker);
             let events: Vec<_> = std::iter::from_fn(|| app_events.try_recv().ok()).collect();
@@ -3292,6 +3488,7 @@ async fn cloud_resume_picker_case(prefix: Option<&'static str>) -> Result<()> {
                 })
                 .to_vec()
         }),
+        intelligent_ui: None,
     };
     let stored = agent_item("stored-item", "Canonical response", None);
     let commentary = agent_item(
@@ -3919,12 +4116,17 @@ async fn cloud_resume_picker_case(prefix: Option<&'static str>) -> Result<()> {
     assert!(app.chat_widget.thread_stream_disconnected);
     app.chat_widget
         .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
-    for text in ["west", "small"] {
+    for (title, text) in QUESTION_TITLES.into_iter().zip(["west", "small"]) {
+        assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains(title));
         app.chat_widget.handle_paste(text.into());
         app.chat_widget.handle_key_event(KeyCode::Enter.into());
     }
     let queued = app.chat_widget.queued_user_message_texts();
-    assert!(queued.ends_with(&[answer(0, "west"), answer(1, "small")]));
+    assert_eq!(queued.len(), 2);
+    assert_eq!(
+        crate::async_question_reply::display_text(&queued[1]).as_deref(),
+        Some("> Region?\n\nwest\n\n> Size?\n\nsmall")
+    );
     app.handle_app_server_event(
         &server,
         AppServerEvent::ThreadStreamReconnected(original.to_string()),
@@ -4960,6 +5162,7 @@ pub(super) enum HistoryCapabilities {
     LegacyDynamicToolsAndHistory,
     ForkHydrationFails,
     ReadAfterResumeFails,
+    FirstOverviewReadFails,
     ItemsListFails,
     ItemsAndSummaryTurnsFail,
     ThreadListFails,
@@ -5099,6 +5302,7 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
         let mut inventories = usize::from(failed_thread_name == Some("background"));
         let mut reject_detach = false;
         let mut reject_thread_list = history_capabilities == HistoryCapabilities::ThreadListFails;
+        let mut reject_overview_read = false;
         loop {
             let frame = tokio::select! {
                 frame = websocket.next() => frame,
@@ -5160,6 +5364,10 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                     }
                     let request_id = request.id.clone();
                     let params = request.params.as_ref();
+                    if request.method == "thread/loaded/list" {
+                        reject_overview_read =
+                            history_capabilities == HistoryCapabilities::FirstOverviewReadFails;
+                    }
                     let legacy_history = matches!(
                         history_capabilities,
                         HistoryCapabilities::LegacyOnly
@@ -5215,6 +5423,8 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                         || (history_capabilities == HistoryCapabilities::ItemsAndSummaryTurnsFail
                             && request.method == "thread/turns/list"
                             && params.is_some_and(|params| params["itemsView"] == "summary"))))
+                        || (request.method == "thread/read"
+                            && std::mem::take(&mut reject_overview_read))
                         || (history_capabilities == HistoryCapabilities::ReadAfterResumeFails
                             && request.method == "thread/read"
                             && request_sink
@@ -7866,6 +8076,8 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
             memory_citation: None,
             delivery: None,
             questions: None,
+            content_format: None,
+            rendering: None,
         })
     }));
     items.extend([
@@ -8070,6 +8282,8 @@ async fn transcript_alt_beginning_loads_every_older_history_page() -> Result<()>
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                content_format: None,
+                rendering: None,
             }),
             started_at_ms: None,
             completed_at_ms: 0,
@@ -8491,6 +8705,8 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                content_format: None,
+                rendering: None,
             }),
             started_at_ms: None,
             completed_at_ms: 0,
@@ -8898,6 +9114,10 @@ async fn agents_overview_seeds_loaded_threads_when_recent_listing_is_unavailable
             vec!["recency_at", "recency_at", "updated_at", "updated_at"],
         ),
         (
+            HistoryCapabilities::FirstOverviewReadFails,
+            vec!["recency_at", "recency_at"],
+        ),
+        (
             HistoryCapabilities::ThreadListFails,
             vec!["recency_at", "recency_at", "recency_at"],
         ),
@@ -8912,7 +9132,34 @@ async fn agents_overview_seeds_loaded_threads_when_recent_listing_is_unavailable
             LoaderOverrides::default(),
         )
         .await?;
-        let started = app_server.start_thread(&app.config).await?;
+        if capabilities == HistoryCapabilities::ThreadListFails {
+            // Saved turns alone do not establish a task during discovery.
+            for mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
+                let hidden = create_history_rollout(&app.config, mode, /*preview*/ "")?;
+                let model = app.resume_model_settings(&app.config);
+                app_server
+                    .resume_thread(&app.local_settings, app.config.clone(), hidden, model)
+                    .await?;
+            }
+        }
+        let fail_read = capabilities == HistoryCapabilities::FirstOverviewReadFails;
+        let id = if fail_read {
+            // A name makes this editor a task, even without a preview in recent history.
+            let id = app_server
+                .start_thread(&app.config)
+                .await?
+                .session
+                .thread_id;
+            app_server.thread_set_name(id, "Named task".into()).await?;
+            id
+        } else {
+            let id = create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "Saved task")?;
+            let model = app.resume_model_settings(&app.config);
+            app_server
+                .resume_thread(&app.local_settings, app.config.clone(), id, model)
+                .await?;
+            id
+        };
         app.app_server_target = AppServerTarget::LocalDaemon {
             allow_embedded_fallback: true,
             endpoint: crate::RemoteAppServerEndpoint::UnixSocket {
@@ -8922,8 +9169,11 @@ async fn agents_overview_seeds_loaded_threads_when_recent_listing_is_unavailable
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.app_event_tx = AppEventSender::new(tx);
         for attempt in 0..2 {
-            if attempt == 0 {
+            if attempt == 0 && !fail_read {
                 app.refresh_agents_overview_threads(&app_server);
+            } else if attempt == 1 && fail_read {
+                // A failed read must retry without a notification or reopening the overview.
+                assert!(app.agents_overview.active_refresh.is_some());
             } else {
                 app.open_agents_overview(&app_server);
             }
@@ -8933,6 +9183,10 @@ async fn agents_overview_seeds_loaded_threads_when_recent_listing_is_unavailable
                 panic!("expected overview result")
             };
             app.apply_agents_overview_thread_refresh(&app_server, request_id, result);
+            if fail_read && attempt == 0 {
+                assert!(app.threads.overview.threads.is_empty());
+                continue;
+            }
             assert_eq!(
                 app.threads
                     .overview
@@ -8940,7 +9194,7 @@ async fn agents_overview_seeds_loaded_threads_when_recent_listing_is_unavailable
                     .keys()
                     .copied()
                     .collect::<Vec<_>>(),
-                vec![started.session.thread_id]
+                vec![id]
             );
             let initial_list_failed =
                 attempt == 0 && capabilities == HistoryCapabilities::ThreadListFails;
@@ -8960,7 +9214,7 @@ async fn agents_overview_seeds_loaded_threads_when_recent_listing_is_unavailable
                     AppServerEvent::ServerNotification(Box::new(
                         ServerNotification::ThreadStatusChanged(
                             codex_app_server_protocol::ThreadStatusChangedNotification {
-                                thread_id: started.session.thread_id.to_string(),
+                                thread_id: id.to_string(),
                                 status: codex_app_server_protocol::ThreadStatus::Idle,
                             },
                         ),
@@ -8969,6 +9223,21 @@ async fn agents_overview_seeds_loaded_threads_when_recent_listing_is_unavailable
                 .await;
                 assert!(app.agents_overview.active_refresh.is_none());
             }
+        }
+        if capabilities == HistoryCapabilities::ThreadListFails {
+            let rows = &app.threads.overview.threads;
+            let titles = app
+                .agents_overview
+                .visible_thread_ids
+                .iter()
+                .map(|id| rows[id].as_ref().unwrap().preview.as_str())
+                .collect::<Vec<_>>();
+            insta::assert_snapshot!(format!("{titles:?}"), @r#"["Saved task"]"#);
+        }
+        if fail_read {
+            assert_eq!(recorded_params(&requests, "thread/loaded/list").len(), 1);
+            assert_eq!(app.agents_overview.visible_thread_ids, [id]);
+            assert_eq!(recorded_params(&requests, "thread/read").len(), 2);
         }
         let list_requests = recorded_params(&requests, "thread/list");
         let mut sort_keys = list_requests
@@ -10443,7 +10712,7 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                     codex_app_server_protocol::ThreadStartedNotification { thread: thread.clone() },
                 ));
                 let retained_thread = ThreadId::new();
-                let mut retained = thread;
+                let mut retained = thread.clone();
                 retained.id = retained_thread.to_string();
                 retained.name = Some("Other conversation".to_string());
                 app.threads.overview.threads.insert(retained_thread, Some(retained));
@@ -10482,6 +10751,8 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                     Ok(saved["tui"]["default_hosts"].clone().try_into()?)
                 };
                 assert!(app.backend_draft().is_some());
+                let stale_request = uuid::Uuid::new_v4();
+                app.agents_overview.active_refresh = Some((stale_request, source));
                 app.start_new_session_on_other_backend(
                     &mut tui,
                     &mut backends,
@@ -10490,6 +10761,19 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                 )
                 .await
                 .expect("switch the named conversation with its draft");
+                // The source's response may already be queued when the switch succeeds.
+                app.apply_agents_overview_thread_refresh(
+                    backends.session_at(backends.registered_slot(source)),
+                    stale_request,
+                    Ok(crate::app_event::AgentsOverviewThreadRefresh {
+                        cleared_unread: Vec::new(),
+                        threads: [(thread_id, Some((thread, false, None)))].into(),
+                        last_messages: Default::default(),
+                        recent_seed_complete: true,
+                        discovery: None,
+                        pinned_thread_ids: None,
+                    }),
+                );
                 assert_eq!(app.selected_backend_id(), destination);
                 expected_defaults.get_mut(&project_key).unwrap().insert(
                     "chatgpt:user-a".to_string(), "remote.work".to_string(),
@@ -11065,6 +11349,8 @@ async fn command_center_read_only_open_requests_and_failure_preservation() -> Re
                             memory_citation: None,
                             delivery: None,
                             questions: None,
+                            content_format: None,
+                            rendering: None,
                         }),
                         started_at_ms: None,
                         completed_at_ms: 0,

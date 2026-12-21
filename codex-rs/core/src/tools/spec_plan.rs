@@ -37,6 +37,7 @@ use crate::tools::handlers::ViewImageHandler;
 use crate::tools::handlers::WaitForEnvironmentHandler;
 use crate::tools::handlers::WriteStdinHandler;
 use crate::tools::handlers::extension_tools::ExtensionToolAdapter;
+use crate::tools::handlers::get_additional_context::GetAdditionalContext;
 use crate::tools::handlers::list_agent_models::ListAgentModelsHandler;
 use crate::tools::handlers::mcp_resource_spec::DEFERRED_MCP_RESOURCE_TOOLS;
 use crate::tools::handlers::mcp_resource_spec::MCP_RESOURCE_NAMESPACE;
@@ -1489,7 +1490,7 @@ fn standalone_web_search_enabled(turn_context: &TurnContext, model_info: &ModelI
 
 fn tool_environment_mode(environments: &TurnEnvironmentSnapshot) -> ToolEnvironmentMode {
     // Keep environment selectors stable as selected attachments change readiness.
-    ToolEnvironmentMode::from_count(environments.environments.len())
+    ToolEnvironmentMode::from_count(environments.registrations().len())
 }
 
 fn should_include_windows_shell_guidance(environments: &TurnEnvironmentSnapshot) -> bool {
@@ -1699,6 +1700,23 @@ fn add_core_utility_tools(
             ),
             exposure,
         );
+    }
+
+    if features.enabled(Feature::AdditionalContextGetter)
+        && !crate::guardian::is_basic_session_source(&turn_context.session_source)
+    {
+        let code_mode = GetAdditionalContext::CodeMode;
+        let exposure = context.exposure_when_discoverable(registry, &code_mode.tool_name());
+        let handler = if exposure == ToolExposure::Deferred {
+            code_mode
+        } else {
+            GetAdditionalContext::NativeSearch
+        };
+        let exposure =
+            tool_exposure_with_namespace_override(turn_context, handler.tool_name(), exposure);
+        if exposure.is_deferred() {
+            registry.add_with_exposure(handler, exposure);
+        }
     }
 
     if features.enabled(Feature::RequestPermissionsTool) {

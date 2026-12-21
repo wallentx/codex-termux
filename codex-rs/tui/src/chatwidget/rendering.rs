@@ -221,6 +221,16 @@ impl BlockedThreadNotice<'_> {
 }
 
 impl ChatWidget {
+    /// Leave temporary hints and clickable warnings visible.
+    pub(crate) fn link_preview_area(&self, mut row: Rect) -> Option<Rect> {
+        if let Some(warning) = self.bottom_pane.warning_notice_area()
+            && row.intersects(warning)
+        {
+            row.width = warning.x.saturating_sub(row.x).saturating_sub(1);
+        }
+        self.bottom_pane.can_preview_link().then_some(row)
+    }
+
     pub(crate) fn prepare_composer_images(
         &mut self,
         protocol: Option<crate::pets::ImageProtocol>,
@@ -446,6 +456,7 @@ impl ChatWidget {
             } else {
                 self.ambient_pet_wrap_reserved_cols()
             };
+            options.hide_questions = !self.can_show_question_editor();
             options.rendered_selection = Some(&self.rendered_selection);
             options.image_previews = self.composer_images.as_ref();
             if self.turn_lifecycle.agent_turn_running
@@ -472,6 +483,11 @@ impl ChatWidget {
                 != crate::bottom_pane::CommandPopupPlacement::AboveComposer;
             if options.dot_reply_panel && self.dot_reply.is_some() {
                 options.max_height = options.max_height.map(|rows| rows.saturating_sub(2).max(3));
+            }
+            if let Some(questions) = self.bottom_pane.questions.as_ref().filter(|q| q.expanded) {
+                questions
+                    .queue_on_submit
+                    .set(self.should_queue_question_answer());
             }
             let bottom_pane = self.bottom_pane.backdrop_with_options(options);
             let above_composer = if self.quick_dial_menu && !options.floating_shortcuts {

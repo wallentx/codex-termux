@@ -73,6 +73,8 @@ pub use codex_thread::TurnAdmissionState;
 pub use guardian::GuardianInferenceContext;
 pub use guardian::ScoreAuthorization as GuardianScoreAuthorization;
 pub use guardian::guardian_policy_model;
+pub use session::cyber_fallback::cyber_fallback_enabled;
+pub use session::cyber_fallback::cyber_fallback_supported_provider;
 pub use session::prompts::ReplyTo;
 pub use session::turn_context::TurnContext;
 pub use thread_startup_metadata::ThreadStartupMetadata;
@@ -148,6 +150,7 @@ pub use utils::path_utils;
 pub(crate) mod plugins;
 pub use plugins::plugins_manager_for_config;
 pub use plugins::plugins_manager_for_config_with_runtime;
+pub use plugins::plugins_manager_for_config_with_runtime_role;
 #[doc(hidden)]
 pub(crate) mod prompt_debug;
 #[doc(hidden)]
@@ -308,6 +311,7 @@ pub use client_common::ResponseEvent;
 pub use client_common::ResponseStream;
 pub use code_mode_host::ProcessOwnedGrpcCodeModeSessionProvider;
 pub use codex_prompts::REVIEW_PROMPT;
+pub use codex_runtime_agent_instance::RuntimeRole;
 pub use codex_runtime_agent_instance::resolve_installation_id;
 pub use compact::content_items_to_text;
 pub use current_time::SleepFuture;

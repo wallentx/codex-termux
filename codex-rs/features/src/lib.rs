@@ -157,6 +157,8 @@ pub enum Feature {
     ContentItemKinds,
     /// Render client-supplied untrusted context as standalone named tool outputs.
     UntrustedAsToolOutput,
+    /// Defer WorldState sections and additional context to a turn-scoped getter.
+    AdditionalContextGetter,
     /// Record model-attempted tool calls in internal Responses metadata.
     ExecutedToolCallMetadata,
     /// Record executed tool calls and attach eligible connector results to their metadata.
@@ -364,6 +366,8 @@ pub enum Feature {
     CommandSessionsWorldState,
     /// Track top-level tool definitions in world state and emit incremental context updates.
     IncrementalTools,
+    /// Withdraw and restore unchanged direct tool namespaces by name.
+    DirectToolNamespaceUpdates,
     /// Publish incremental tool declarations on regular Amazon Bedrock Responses.
     IncrementalToolsLegacy,
     /// Suppress the model ID announcement in incremental context after a model switch.
@@ -1495,6 +1499,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: true,
     },
     FeatureSpec {
+        id: Feature::AdditionalContextGetter,
+        audience: Audience::General,
+        key: "additional_context_getter",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::UntrustedAsToolOutput,
         audience: Audience::General,
         key: "untrusted_as_tool_output",
@@ -2243,6 +2254,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "incremental_tools",
         stage: Stage::Stable,
         default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::DirectToolNamespaceUpdates,
+        audience: Audience::General,
+        key: "direct_tool_namespace_updates",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::IncrementalToolsLegacy,

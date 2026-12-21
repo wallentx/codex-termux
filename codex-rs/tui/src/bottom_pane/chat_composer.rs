@@ -147,7 +147,8 @@
 //!
 //! # Question Draft Recovery
 //!
-//! Live terminal turns recover typed, unsubmitted question answers into the main composer.
+//! Unsubmitted answers stay in the question panel on success and expire on failure or interruption.
+//! Recovery here is only for previously submitted answers with uncertain delivery.
 //! Each recovered answer follows its original question as a Markdown blockquote, with blank lines
 //! separating questions, answers, and existing text. The append flushes buffered input and dismisses
 //! unused sparkle eligibility. The separator and recovered answer form one Vim edit; large answers
@@ -475,6 +476,7 @@ pub(crate) use self::footer_state::CommandPopupPlacement;
 use self::footer_state::ComposerLayout;
 pub(crate) use self::footer_state::ComposerRenderOptions;
 use self::footer_state::FooterState;
+pub(crate) use self::footer_state::TranscriptFocus;
 pub(crate) use self::footer_state::TranscriptFooter;
 use self::history_search::HistorySearchSession;
 use self::popup_state::ActivePopup;
@@ -796,7 +798,7 @@ impl ChatComposer {
 
         let mut this = Self {
             enhanced_keys_supported,
-            draft: DraftState::new(default_keymap.clone()),
+            draft: DraftState::new(default_keymap.clone(), app_event_tx.ambiguous_width),
             popups: Box::default(),
             picker_usage: PickerUsage::default(),
             app_event_tx,
@@ -1491,6 +1493,11 @@ impl ChatComposer {
         self.draft.textarea.is_vim_enabled()
     }
 
+    pub(super) fn can_show_interrupt_hint(&self, key: ShortcutHint) -> bool {
+        !matches!(key, ShortcutHint::Single(binding)
+            if binding.parts().0 == KeyCode::Esc && self.is_agent_command())
+    }
+
     pub(super) fn is_agent_command(&self) -> bool {
         !self.draft.is_bash_mode
             && parse_slash_name(self.draft.textarea.text())
@@ -1763,6 +1770,10 @@ impl ChatComposer {
     /// Update the placeholder text without changing input enablement.
     pub(crate) fn set_placeholder_text(&mut self, placeholder: String) {
         self.placeholder_text = placeholder;
+    }
+
+    pub(super) fn blocks_direct_input(&self) -> bool {
+        self.blocks_direct_input
     }
 
     pub(crate) fn set_parent_owned_thread(&mut self) {
@@ -4671,7 +4682,9 @@ impl ChatComposer {
         &self,
         options: ComposerRenderOptions<'_>,
     ) -> SetCursorStyle {
-        if options.footer.is_some_and(|footer| footer.is_interactive)
+        if options
+            .footer
+            .is_some_and(TranscriptFooter::has_keyboard_focus)
             || self.draft.textarea.uses_vim_insert_cursor()
         {
             SetCursorStyle::SteadyBar
@@ -4876,7 +4889,7 @@ impl ChatComposer {
         }
         if let Some(selection) = options.rendered_selection
             && !self.popup_active()
-            && options.footer.is_none_or(|footer| !footer.is_interactive)
+            && options.footer.is_none_or(|footer| !footer.is_interactive())
         {
             let revision = (options.warning_count, self.footer_props().is_task_running);
             let changed = self.footer.selection_revision.replace(revision) != revision;
@@ -4891,7 +4904,11 @@ impl ChatComposer {
             let gray = crate::terminal_palette::best_color((128, 128, 128));
             if gray != Color::Reset {
                 block = block
-                    .borders(Borders::TOP | Borders::BOTTOM)
+                    .borders(if options.question_preview {
+                        Borders::BOTTOM
+                    } else {
+                        Borders::TOP | Borders::BOTTOM
+                    })
                     .border_style(gray);
             }
         }
@@ -5069,7 +5086,10 @@ impl ChatComposer {
         );
         if options.unfocused {
             buf.set_style(composer_rect, crate::style::quiet_workspace_style());
-        } else if options.footer.is_some_and(|footer| footer.is_interactive) {
+        } else if options
+            .footer
+            .is_some_and(TranscriptFooter::has_keyboard_focus)
+        {
             buf.set_style(composer_rect, Style::default().dim());
         }
     }

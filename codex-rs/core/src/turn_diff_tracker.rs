@@ -9,6 +9,7 @@ use codex_app_server_protocol::ThreadTurnMetadataFileEdit;
 use codex_apply_patch::AppliedPatchChange;
 use codex_apply_patch::AppliedPatchDelta;
 use codex_apply_patch::AppliedPatchFileChange;
+use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_utils_path_uri::PathUri;
 use codex_utils_path_uri::RegisteredPath;
 
@@ -41,6 +42,7 @@ struct RenderedDiff {
 /// mutations, without rereading the workspace filesystem.
 pub struct TurnDiffTracker {
     valid: bool,
+    prefix_environments: bool,
     display_roots_by_environment: HashMap<String, PathUri>,
     baseline_by_path: HashMap<RegisteredPath, TrackedContent>,
     current_by_path: HashMap<RegisteredPath, TrackedContent>,
@@ -48,7 +50,6 @@ pub struct TurnDiffTracker {
     next_revision: u64,
     rendered_diffs: HashMap<DiffCacheKey, Option<RenderedDiff>>,
     count_edits: bool,
-    edit_environment: Option<String>,
     unified_diff: Option<String>,
     #[cfg(test)]
     rendered_diff_count: std::cell::Cell<usize>,
@@ -58,6 +59,7 @@ impl Default for TurnDiffTracker {
     fn default() -> Self {
         Self {
             valid: true,
+            prefix_environments: false,
             display_roots_by_environment: HashMap::new(),
             baseline_by_path: HashMap::new(),
             current_by_path: HashMap::new(),
@@ -65,7 +67,6 @@ impl Default for TurnDiffTracker {
             next_revision: 0,
             rendered_diffs: HashMap::new(),
             count_edits: false,
-            edit_environment: None,
             unified_diff: None,
             #[cfg(test)]
             rendered_diff_count: std::cell::Cell::new(0),
@@ -78,19 +79,28 @@ impl TurnDiffTracker {
         Self::default()
     }
 
+    pub(crate) fn needs_display_root(&self, environment_id: &str) -> bool {
+        self.valid
+            && !self
+                .display_roots_by_environment
+                .contains_key(environment_id)
+    }
+
     /// Use each environment's first display root for the whole turn so a steer cannot
     /// change what an already published relative path refers to.
     pub(crate) fn update_environment_display_roots(
         &mut self,
         display_roots: impl IntoIterator<Item = (String, PathUri)>,
     ) {
-        let previous_environment_count = self.display_roots_by_environment.len();
         for (id, root) in display_roots {
             self.display_roots_by_environment.entry(id).or_insert(root);
         }
-        if self.display_roots_by_environment.len() != previous_environment_count
-            && !self.rendered_diffs.is_empty()
-        {
+        self.update_environment_count(self.display_roots_by_environment.len());
+    }
+
+    pub(crate) fn update_environment_count(&mut self, count: usize) {
+        if self.valid && count > 1 && !self.prefix_environments {
+            self.prefix_environments = true;
             // Adding an environment can add an environment ID prefix to existing headers.
             self.rendered_diffs.clear();
             self.refresh_unified_diff();
@@ -107,14 +117,8 @@ impl TurnDiffTracker {
             return;
         }
 
-        // A canceled edit can disappear from the diff but still share a patch path.
-        if self.count_edits {
-            self.count_edits = self
-                .edit_environment
-                .get_or_insert_with(|| environment_id.to_owned())
-                .as_str()
-                == environment_id;
-        }
+        // Compact edit rows have no owner. Keep nonlocal files in the full patch.
+        self.count_edits &= environment_id == LOCAL_ENVIRONMENT_ID;
         for change in delta.changes() {
             self.apply_change(environment_id, change);
         }
@@ -436,7 +440,7 @@ impl TurnDiffTracker {
             .get(path.environment_id.as_str())
             .and_then(|root| path.path.relative_path_from(root))
             .unwrap_or_else(|| path.path.inferred_native_path_string());
-        if self.display_roots_by_environment.len() > 1 && !path.environment_id.as_str().is_empty() {
+        if self.prefix_environments && !path.environment_id.as_str().is_empty() {
             format!("{}/{display}", path.environment_id)
         } else {
             display

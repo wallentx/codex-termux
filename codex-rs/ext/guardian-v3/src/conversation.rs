@@ -12,19 +12,19 @@ use codex_core::config::Config;
 use codex_core::guardian_review::GuardianReviewSession;
 use codex_core::guardian_review::OptionalReviewInputs;
 use codex_core::guardian_review::PreparedGuardianContext;
+use codex_core::guardian_review::ShadowTranscriptSource;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::IsolatedSessionExtensions;
 use codex_extension_api::SessionIsolation;
 use codex_extension_api::ToolName;
 use codex_extension_api::ToolPolicy;
 use codex_guardian_context::effective_input_token_limit;
-use codex_history::InitialHistory;
+use codex_guardian_reviewer::GuardianReviewForkSnapshot;
 use codex_message_board::AgentMessageBoard;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::InternalSessionSource;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TruncationPolicy;
-use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
 
 pub(super) struct Conversation {
@@ -66,18 +66,14 @@ impl Conversation {
         prepared: &PreparedGuardianContext,
         owner: &crate::ActorReviewer,
         binding: LiveRetrievalBinding,
-        stop: CancellationToken,
         shadow: bool,
-        fork_history: Option<InitialHistory>,
+        kind: GuardianReviewSessionKind,
+        snapshot: Option<GuardianReviewForkSnapshot>,
     ) -> anyhow::Result<Self> {
         let key = prepared.reuse_key(/*previous*/ None);
-        let kind = if fork_history.is_some() {
-            GuardianReviewSessionKind::EphemeralForked
-        } else {
-            GuardianReviewSessionKind::TrunkNew
-        };
-        let (mut options, state) = prepared.thread_options(kind, /*snapshot*/ None).await;
-        if shadow || fork_history.is_some() {
+        let stop = owner.lifetime.cancellation.child_token();
+        let (mut options, state) = prepared.thread_options(kind, snapshot).await;
+        if shadow || matches!(kind, GuardianReviewSessionKind::EphemeralForked) {
             options.config.ephemeral = true;
         }
         if shadow {
@@ -86,7 +82,6 @@ impl Conversation {
                 .thread_extension_init
                 .insert(codex_core::guardian_review::ShadowReviewSession);
         }
-        options.initial_history = fork_history.unwrap_or(InitialHistory::New);
         let mut registry = ExtensionRegistryBuilder::<Config>::default();
         crate::install_retrieval_tools(&mut registry);
         let persistent = owner.is_persistent();
@@ -148,7 +143,9 @@ impl Conversation {
         let runtime = prepared
             .bind_thread(&spawned.thread, key, state, stop)
             .await;
-        if let Some(replies) = spawned.thread.thread_extension_data().get::<Replies>() {
+        let data = spawned.thread.thread_extension_data();
+        if let Some(replies) = data.get::<Replies>() {
+            data.insert::<Arc<dyn ShadowTranscriptSource>>(replies.clone());
             inbox.bind_recipient(PostRecipient {
                 thread: Arc::downgrade(&spawned.thread),
                 policy,

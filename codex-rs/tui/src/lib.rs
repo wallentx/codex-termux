@@ -1194,6 +1194,8 @@ pub async fn run_main(
     loader_overrides: LoaderOverrides,
     explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
 ) -> std::io::Result<AppExitInfo> {
+    // Even a recovered daemon handshake error can install eyre's default handler.
+    color_eyre::install().map_err(std::io::Error::other)?;
     #[cfg(not(target_os = "linux"))]
     system_motion::initialize().await;
     startup_recovery::scope(async move {
@@ -1246,6 +1248,19 @@ pub async fn run_main(
     .await
 }
 
+fn draw_loading_sessions(tui: &mut Tui) -> std::io::Result<()> {
+    tui.draw(/*height*/ 1, |frame| {
+        frame.render_widget_ref(&resume_picker::loading_sessions_line(), frame.area());
+    })
+}
+
+fn clear_inline_loading(tui: &mut Tui, cli: &Cli) {
+    if cli.resume_picker && !tui.is_alt_screen_active() {
+        // Draw so the viewport follows the shell cursor after suspend/resume.
+        let _ = tui.draw(/*height*/ 0, |_| {});
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ratatui_app(
     mut cli: Cli,
@@ -1253,6 +1268,7 @@ async fn run_ratatui_app(
     loader_overrides: LoaderOverrides,
     strict_config: bool,
     mut app_server_target: AppServerTarget,
+    connection: Option<(AppServerClient, app_server_session::NetworkPolicy)>,
     remote_cwd_override: Option<PathBuf>,
     initial_config: Config,
     mut local_settings: LocalSettings,
@@ -1289,7 +1305,6 @@ async fn run_ratatui_app(
     let backend_id = crate::backend_id::BackendId::new();
     let uses_remote_workspace = app_server_target.uses_remote_workspace();
     let workload_identity_selected = is_workload_identity_selected();
-    color_eyre::install()?;
 
     tooltips::announcement::prewarm(initial_config.http_client_factory());
 
@@ -1336,8 +1351,13 @@ async fn run_ratatui_app(
     let launch_logs = requirements.log_dir.clone();
     let launch_cwd = initial_config.cwd.clone();
     let launch_storage = initial_config.sqlite_config().clone();
+    let (mut connected_client, network_policy) = connection.unzip();
+    let launch_policy = initial_config.application_network_policy.clone();
     let mut connect =
         async |target: &mut AppServerTarget, config: &Config, bundle: &CloudConfigBundleLoader| {
+            if let Some(client) = connected_client.take() {
+                return Ok(client);
+            }
             let mut config = config.clone();
             let requirements = config.config_layer_stack.requirements_toml();
             if config.cwd != launch_cwd && requirements.sqlite_home == launch_home {
@@ -1366,17 +1386,9 @@ async fn run_ratatui_app(
             )
             .await
         };
-    if cli.resume_picker {
-        tui.draw(/*height*/ 1, |frame| {
-            frame.render_widget_ref(&resume_picker::loading_sessions_line(), frame.area());
-        })?;
+    if cli.resume_picker && network_policy.is_none() {
+        draw_loading_sessions(&mut tui)?;
     }
-    let clear_inline_loading = |tui: &mut Tui| {
-        if cli.resume_picker && !tui.is_alt_screen_active() {
-            // Draw so the viewport follows the shell cursor after suspend/resume.
-            let _ = tui.draw(/*height*/ 0, |_| {});
-        }
-    };
     let startup_app_server = startup_draft
         .run_until(
             &mut tui,
@@ -1403,17 +1415,18 @@ async fn run_ratatui_app(
             .with_local_codex_home(&initial_config.codex_home)
         }
         Ok(Err(err)) => {
-            clear_inline_loading(&mut tui);
+            clear_inline_loading(&mut tui, &cli);
             terminal_restore_guard.restore_silently();
             return Err(err);
         }
         Err(err) => {
-            clear_inline_loading(&mut tui);
+            clear_inline_loading(&mut tui, &cli);
             terminal_restore_guard.restore_silently();
             return Err(err.into());
         }
     }
     .with_remote_cwd_override(remote_cwd_override.clone());
+    app_server_session.network_policy = network_policy;
     // A model pull can be expensive. Wait for embedded storage to open, including
     // when a daemon connection just fell back to the embedded server.
     if app_server_target.uses_embedded_network_policy()
@@ -1449,7 +1462,7 @@ async fn run_ratatui_app(
                 );
             }
             Err(err) => {
-                clear_inline_loading(&mut tui);
+                clear_inline_loading(&mut tui, &cli);
                 shutdown_startup_session(Some(app_server_session), &mut terminal_restore_guard)
                     .await;
                 return Err(err.into());
@@ -1472,7 +1485,7 @@ async fn run_ratatui_app(
             get_login_status(active_app_server, &initial_config),
         )
         .await;
-    clear_inline_loading(&mut tui);
+    clear_inline_loading(&mut tui, &cli);
     let (login_status, mut startup_account) = match login_status {
         Ok(Ok((login_status, account))) => (login_status, Some(account)),
         Ok(Err(err)) => {
@@ -1642,6 +1655,12 @@ async fn run_ratatui_app(
                             &config.codex_home,
                             &config.config_layer_stack,
                         )?;
+                        if let Some(session) = app_server.as_mut() {
+                            let rules = config.config_layer_stack.requirements_toml();
+                            session
+                                .update_local_network_policy(rules.application.as_ref())
+                                .await;
+                        }
                         config
                     } else {
                         initial_config
@@ -1659,8 +1678,8 @@ async fn run_ratatui_app(
     } else {
         initial_config
     };
-    if app_server_target.uses_embedded_network_policy() {
-        embedded_network_policy.bind_config(&mut config);
+    if app_server_target != AppServerTarget::Cloud {
+        config.application_network_policy = launch_policy.clone();
     }
     startup_draft.apply_settings(&local_settings, config.cwd.as_path());
     if !(cli.resume_picker || cli.fork_picker || cli.agents_overview)
@@ -1695,6 +1714,11 @@ async fn run_ratatui_app(
     }
 
     let use_fork = cli.fork_picker || cli.fork_last || cli.fork_session_id.is_some();
+    // Pickers can borrow the live connection that owns the network policy.
+    let picker_session = |server: &mut Option<AppServerSession>| match server {
+        Some(session) if session.network_policy.is_some() => Some(session.request_view()),
+        _ => server.take(),
+    };
     let mut session_selection = if cli.agents_overview {
         resume_picker::SessionSelection::AgentsOverview
     } else if use_fork {
@@ -1774,9 +1798,10 @@ async fn run_ratatui_app(
                 shutdown_startup_session(app_server.take(), &mut terminal_restore_guard).await;
                 return Err(err.into());
             }
-            let Some(app_server) = app_server.take() else {
+            let Some(app_server) = picker_session(&mut app_server) else {
                 unreachable!("app server should be initialized for --fork picker");
             };
+            startup_account = None;
             let picker_local_settings = local_settings.clone().for_tui(&tui);
             match resume_picker::run_fork_picker_with_app_server(
                 uses_remote_workspace_or_environment(&app_server_target, &environment_manager),
@@ -1869,9 +1894,10 @@ async fn run_ratatui_app(
             shutdown_startup_session(app_server.take(), &mut terminal_restore_guard).await;
             return Err(err.into());
         }
-        let Some(app_server) = app_server.take() else {
+        let Some(app_server) = picker_session(&mut app_server) else {
             unreachable!("app server should be initialized for --resume picker");
         };
+        startup_account = None;
         let picker_local_settings = local_settings.clone().for_tui(&tui);
         match resume_picker::run_resume_picker_with_app_server(
             uses_remote_workspace_or_environment(&app_server_target, &environment_manager),
@@ -1981,8 +2007,8 @@ async fn run_ratatui_app(
         local_settings =
             LocalSettings::from_layers(&config.codex_home, &config.config_layer_stack)?;
     }
-    if app_server_target.uses_embedded_network_policy() {
-        embedded_network_policy.bind_config(&mut config);
+    if app_server_target != AppServerTarget::Cloud {
+        config.application_network_policy = launch_policy.clone();
     }
     startup_draft.apply_settings(&local_settings, config.cwd.as_path());
 
@@ -1993,8 +2019,6 @@ async fn run_ratatui_app(
             shutdown_app_server_if_present(app_server.take()).await;
         }
     }
-    // Pinning a selected backend changes fallback eligibility, not the launch network policy.
-    let uses_embedded_network_policy = app_server_target.uses_embedded_network_policy();
     // A startup picker may consume its connection, but its selection keeps that backend.
     app_server_target.preserve_selected_backend(&session_selection);
     let mut app_server = match app_server {
@@ -2109,8 +2133,8 @@ async fn run_ratatui_app(
             .await;
             local_settings =
                 LocalSettings::from_layers(&config.codex_home, &config.config_layer_stack)?;
-            if uses_embedded_network_policy {
-                embedded_network_policy.bind_config(&mut config);
+            if app_server_target != AppServerTarget::Cloud {
+                config.application_network_policy = launch_policy.clone();
             }
             if config.model_provider_id != previous_provider
                 && matches!(app_server_target, AppServerTarget::Embedded)
@@ -2162,8 +2186,8 @@ async fn run_ratatui_app(
             startup_draft.update_session_selection(&mut tui, &session_selection)?;
         }
     }
-    if uses_embedded_network_policy {
-        embedded_network_policy.bind_config(&mut config);
+    if app_server_target != AppServerTarget::Cloud {
+        config.application_network_policy = launch_policy;
     }
     startup_draft.apply_settings(&local_settings, config.cwd.as_path());
 
@@ -2183,7 +2207,9 @@ async fn run_ratatui_app(
             crate::legacy_core::config::StatsigHostIdentity::LocalAccount
         };
         let mut config = config.clone();
-        codex_app_server_client::EmbeddedNetworkPolicy::default().activate(&mut config);
+        if app_server_target == AppServerTarget::Cloud {
+            codex_app_server_client::EmbeddedNetworkPolicy::default().activate(&mut config);
+        }
         config
             .start_statsig(crate::legacy_core::config::StatsigSurface::Tui, identity)
             .await
@@ -2462,30 +2488,32 @@ async fn run_ratatui_app(
             .config_server
             .is_none()
     {
-        // A daemon-backed resume can rebuild Config without the local transport handle.
-        let mut cloud_config = config.clone();
-        embedded_network_policy.bind_config(&mut cloud_config);
+        let cloud_config = config.clone();
         let loader_overrides = loader_overrides.clone();
         // Local startup never waits for optional discovery. The event loop owns the lookup
         // until the existing managed-policy deadline, or drops it when this session exits.
-        initial_backends.cloud_discovery = Some(boxed_future!(async move {
-            let client = cloud_backend::connect_cli(
-                &cloud_config,
-                loader_overrides,
-                strict_config,
-                codex_cloud_config::managed_config_bundle_loader_for_auth,
-            )
-            .await
-            .ok()?;
-            // The user may have switched accounts while policy was loading.
-            if let codex_app_server_client::AppServerRequestHandle::Cloud(handle) =
-                client.request_handle()
-                && handle.preview_login_is_current().await
-            {
-                return Some(Box::new((client, cloud_config)));
-            }
-            let _ = client.shutdown().await;
-            None
+        initial_backends.discover_cloud = Some(Box::new(move || {
+            let cloud_config = cloud_config.clone();
+            let loader_overrides = loader_overrides.clone();
+            boxed_future!(async move {
+                let client = cloud_backend::connect_cli(
+                    &cloud_config,
+                    loader_overrides,
+                    strict_config,
+                    codex_cloud_config::managed_config_bundle_loader_for_auth,
+                )
+                .await
+                .ok()?;
+                // The user may have switched accounts while policy was loading.
+                if let codex_app_server_client::AppServerRequestHandle::Cloud(handle) =
+                    client.request_handle()
+                    && handle.preview_login_is_current().await
+                {
+                    return Some(Box::new((client, cloud_config)));
+                }
+                let _ = client.shutdown().await;
+                None
+            })
         }));
     }
 

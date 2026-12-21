@@ -64,7 +64,9 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         multi_agent_tools_in_code_mode: None,
         code_mode_all_tools_schema: None,
         compress_skill_paths: None,
+        model_etag: None,
         pathless_host_skills: None,
+        injected_additional_context_keys: None,
     }
 }
 
@@ -136,6 +138,29 @@ fn missing_and_empty_templates_render_empty_but_retain_presence() {
                 ResolvedModelMessages::from_model(&model).instructions_template()
             ),
             (String::new(), template),
+        );
+    }
+}
+
+#[test]
+fn intelligent_ui_requires_a_complete_nonblank_guide_within_the_byte_limit() {
+    // A multibyte string distinguishes a UTF-8 byte budget from a character count.
+    let at_limit = "é".repeat(16 * 1024);
+    for (guide, expected) in [
+        (at_limit.clone(), Some(at_limit.as_str())),
+        (format!("{at_limit}x"), None),
+        ("  \n".to_string(), None),
+    ] {
+        let model = test_model(Some(ModelMessages {
+            intelligent_ui_instructions: Some(guide.into()),
+            ..Default::default()
+        }));
+        let messages = ResolvedModelMessages::from_model(&model);
+        assert_eq!(
+            messages
+                .intelligent_ui_instructions()
+                .map(codex_utils_cached_str::CodexCachedStr::as_str),
+            expected
         );
     }
 }

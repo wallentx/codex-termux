@@ -4,6 +4,7 @@
 pub use crate::guardian::GuardianReviewSession;
 pub use crate::guardian::GuardianReviewState;
 pub use crate::guardian::PreparedGuardianContext;
+pub use crate::guardian::ShadowTranscript;
 pub use crate::guardian::prepare_review_prewarm;
 pub use crate::mcp_tool_call::conversation_history::conversation_history_tools;
 
@@ -14,6 +15,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::GuardianResponseAttribution;
 use codex_protocol::protocol::RawResponseCompletedEvent;
 use codex_protocol::protocol::TokenUsage;
+use std::sync::Arc;
 use std::sync::Weak;
 
 /// Reviewers are pooled across turns, so only the requesting thread is bound here.
@@ -123,6 +125,8 @@ impl ShadowVariant {
 
 /// Kept out of the authoritative reviewer slot so routing and prewarming stay unchanged.
 pub struct ShadowReviewer {
+    /// A restarted shadow excludes activity from when Auto Review was off.
+    pub replay_actor_history: bool,
     pub variant: ShadowVariant,
     pub reviewer: std::sync::Arc<dyn AttachedReviewer>,
     /// Cancels in-flight shadows on intake failure, shutdown or leaving Auto Review.
@@ -209,10 +213,20 @@ pub trait ShadowMail: Send + Sync {
         start: codex_protocol::turn_input::TurnStartOptions,
         deny_threshold_basis_points: Option<u16>,
         action: Vec<codex_protocol::models::ResponseItem>,
+        transcript: Option<Arc<ShadowTranscript>>,
     ) -> codex_extension_api::ExtensionFuture<
         'a,
         codex_guardian_reviewer::GuardianReviewSessionOutcome,
     >;
+}
+
+/// Supplies the acting agent’s history for newly delivered review requests.
+/// Called before Core records the incoming mail, in mailbox order.
+pub trait ShadowTranscriptSource: Send + Sync {
+    fn transcript(
+        &self,
+        mail: &[&codex_protocol::protocol::InterAgentCommunication],
+    ) -> Option<Arc<ShadowTranscript>>;
 }
 
 // Leave space for the envelope when Core retains unsampled mail during compaction.

@@ -266,7 +266,9 @@ pub(super) fn hint_area(area: Rect) -> Rect {
 impl ChatComposer {
     pub(super) fn passive_hints(&self, options: ComposerRenderOptions<'_>) -> Option<Hints> {
         let mut hints = Hints::default();
-        if self.image_paste_is_current() && !options.footer.is_some_and(|f| f.is_interactive) {
+        if self.image_paste_is_current()
+            && !options.footer.is_some_and(TranscriptFooter::is_interactive)
+        {
             let reminder = self
                 .footer
                 .image_submit_blocked
@@ -357,8 +359,7 @@ impl ChatComposer {
             }
             let escape = KeyEvent::from(KeyCode::Esc);
             if let Some(key) = options.stream_interrupt_key
-                && !(matches!(key, key_hint::ShortcutHint::Single(binding) if binding.parts().0 == KeyCode::Esc)
-                    && self.is_agent_command())
+                && self.can_show_interrupt_hint(key)
             {
                 let label = if key.is_press(escape) && self.should_handle_vim_insert_escape(escape)
                 {

@@ -1407,10 +1407,9 @@ impl CodexThread {
         }
         Self::validate_item_retention(&items)?;
         let turn_context = self.session.history_injection_context().await?;
-        Ok(self
-            .session
+        self.session
             .inject_client_response_items(items, &turn_context)
-            .await?)
+            .await
     }
 
     fn validate_item_retention(items: &[InjectedResponseItem]) -> CodexResult<()> {
@@ -1886,18 +1885,19 @@ impl CodexThread {
             .await
     }
 
-    /// Returns tool inventories from eligible connections on the requested page.
+    /// Returns the requested inventory from eligible connections on the page.
     pub async fn matching_mcp_status_snapshot(
         &self,
         config: &codex_mcp::McpConfig,
         auth: Option<&codex_login::CodexAuth>,
         keys: &std::collections::HashSet<codex_mcp::McpServerKey>,
+        detail: codex_mcp::McpSnapshotDetail,
         context: &codex_mcp::McpRuntimeContext,
     ) -> codex_mcp::McpServerStatusSnapshot {
         self.session
             .services
             .mcp_runtime
-            .matching_status_snapshot(config, auth, keys, context)
+            .matching_status_snapshot(config, auth, keys, detail, context)
             .await
     }
 
