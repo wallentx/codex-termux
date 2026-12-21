@@ -479,7 +479,7 @@ impl App {
         let super::backend_sessions::InitialBackendSessions {
             initial: mut app_server,
             others: mut other_backends,
-            mut cloud_discovery,
+            mut discover_cloud,
         } = initial_backends;
         // Preserve singleton error propagation while releasing all sessions on multi-backend exits.
         macro_rules! startup_try {
@@ -506,7 +506,8 @@ impl App {
         }
         let (app_event_tx, mut app_event_rx) = unbounded_channel();
         let saved_openings = super::sidebar_loading::Openings::default();
-        let app_event_tx = AppEventSender::for_app(app_event_tx);
+        let app_event_tx = AppEventSender::for_app(app_event_tx)
+            .with_ambiguous_width(tui.terminal.ambiguous_width);
         #[cfg(target_os = "linux")]
         {
             tui.suspend_context.sleep = app_event_tx.system_sleep.linux.clone();
@@ -1679,10 +1680,12 @@ See the Codex keymap documentation for supported actions and examples."
             backends.set_preference_key(app.selected_backend_id(), "local");
         }
 
+        let discovered_cloud_id = crate::backend_id::BackendId::new();
+        let mut cloud_discovery = None;
         let mut parked_side_completions = HashMap::<_, Vec<AppEvent>>::new();
+        let mut previous_owner = app.selected_backend_id();
         let mut previous_view = app.chat_widget.view_id().clone();
         let update_shutdown = CancellationToken::new();
-        let mut notice_owner = app.selected_backend_id();
         let mut notice_poll_at = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut notice_fetch: Option<
             futures::future::BoxFuture<
@@ -1691,7 +1694,7 @@ See the Codex keymap documentation for supported actions and examples."
             >,
         > = Some(Box::pin(crate::gateway_organization_notice::read(
             backends
-                .session_at(backends.registered_slot(notice_owner))
+                .session_at(backends.registered_slot(previous_owner))
                 .request_handle(),
         )));
         let mut displayed_notice = None;
@@ -1702,6 +1705,9 @@ See the Codex keymap documentation for supported actions and examples."
             // Leave the hint for stderr if startup fails or the user exits from Agents.
             let mut awaiting_first_chat = true;
             loop {
+                if std::mem::take(&mut backends.rediscover_cloud) {
+                    cloud_discovery = discover_cloud.as_mut().map(|discover| discover());
+                }
                 if awaiting_first_chat && app.ready_for_migration_hint() {
                     awaiting_first_chat = false;
                     if let Some(hint) = crate::startup_recovery::take_migration_hint() {
@@ -1723,14 +1729,23 @@ See the Codex keymap documentation for supported actions and examples."
                         ),
                     ));
                 }
-                if managed_worktree.is_none() {
-                    app.release_abandoned_startup(&mut backends).await;
+                if managed_worktree.is_some()
+                    && let Some((_, id)) = app.threads.overview.unused_startup_thread.take()
+                {
+                    // The startup session owns the explicitly requested worktree.
+                    app.threads.overview.established_tasks.insert(id);
+                    app.repaint_agents_overview();
                 }
+                app.release_abandoned_startup(&mut backends).await;
                 let displayed_owner = app.selected_backend_id();
                 let displayed_session = backends.registered_slot(displayed_owner);
                 app.refresh_model_policy(backends.session_at(displayed_session));
-                if notice_owner != displayed_owner {
-                    notice_owner = displayed_owner;
+                if previous_owner != displayed_owner {
+                    let slot = backends.registered_slot(previous_owner);
+                    if reconnect.take().is_some() || !backends.accepts_requests(slot) {
+                        app.backend_disconnected(&mut backends, previous_owner);
+                    }
+                    previous_owner = displayed_owner;
                     app.chat_widget
                         .sync_gateway_organization_notice(/*notice*/ None);
                     displayed_notice = None;
@@ -1738,6 +1753,11 @@ See the Codex keymap documentation for supported actions and examples."
                     notice_fetch = Some(Box::pin(crate::gateway_organization_notice::read(
                         backends.session_at(displayed_session).request_handle(),
                     )));
+                }
+                if app.chat_widget.view_id() != &previous_view
+                    && let Some(parent) = app.sidebar_parent()
+                {
+                    app.recover_parked_fork(parent).await;
                 }
                 if let Some(params) = app
                     .chat_widget
@@ -1763,6 +1783,8 @@ See the Codex keymap documentation for supported actions and examples."
                     .then(|| backends.next_listening_backend(displayed_owner))
                     .flatten();
                 app.chat_widget.has_alternate_backend = alternate.is_some();
+                let local_session = backends.local_slot();
+                app.chat_widget.has_local_app_server = local_session.is_some();
                 let draft = multi_backend.then(|| app.backend_draft()).flatten();
                 let next_backend = draft.and(alternate);
                 let current_label = next_backend.and_then(|_| {
@@ -1872,7 +1894,9 @@ See the Codex keymap documentation for supported actions and examples."
                     let presentation = app.reconnect.presentation;
                     let wait_for_drain =
                         app.pending_startup_thread_start && backends.is_listening(displayed_owner);
-                    let attempt = app.prepare_reconnect(backends.session_at(displayed_session));
+                    let attempt = crate::boxed_future!(
+                        app.prepare_reconnect(backends.session_at(displayed_session))
+                    );
                     let future = Box::pin(async move {
                         if let reconnect::ReconnectPresentation::Startup(deadline) = presentation
                             && wait_for_drain
@@ -1884,7 +1908,7 @@ See the Codex keymap documentation for supported actions and examples."
                         }
                         attempt.await
                     });
-                    reconnect = Some((displayed_owner, future));
+                    reconnect = Some(future);
                 }
                 if let Err(err) = app.protect_new_view_input(&mut previous_view, tui, &app_event_rx)
                 {
@@ -1967,8 +1991,10 @@ See the Codex keymap documentation for supported actions and examples."
                 let has_queued_thread_events = app.ready_thread_event().is_some();
                 let can_read_terminal =
                     app.can_read_terminal_after_thread_switch(tui, &app_event_rx);
+                let current_root = app.task_root;
                 let thread_view = app.thread_views.current_mut();
                 let control = select! {
+                    () = app.threads.overview.wait_for_blank_release(current_root) => AppRunControl::Continue,
                     (key, result) = app.agents_overview.cloud_rows.next() => {
                         crate::boxed_future!(app.finish_cloud_row(tui, &mut backends, key, result)).await;
                         AppRunControl::Continue
@@ -2024,7 +2050,7 @@ See the Codex keymap documentation for supported actions and examples."
                         cloud_discovery = None;
                         if let Some(backend) = result {
                             let (client, config) = *backend;
-                            app.register_discovered_cloud(&mut backends, client, config);
+                            app.register_discovered_cloud(&mut backends, discovered_cloud_id, client, config);
                         }
                         AppRunControl::Continue
                     }
@@ -2123,6 +2149,8 @@ See the Codex keymap documentation for supported actions and examples."
                                 if cell.as_any().is::<history_cell::SessionInfoCell>()
                         );
                         let event_session = match &event {
+                            // Account-wide reports use the local server even while viewing a Cloud thread.
+                            AppEvent::OpenAnalytics { .. } => local_session.unwrap_or(displayed_session),
                             AppEvent::SideCreated { backend_id, .. } if *backend_id != displayed_owner => {
                                 parked_side_completions.entry(*backend_id).or_default().push(event);
                                 continue;
@@ -2241,16 +2269,25 @@ See the Codex keymap documentation for supported actions and examples."
                             app.handle_exit_mode(backends.session_at_mut(displayed_session), ExitMode::ShutdownFirst).await
                         }
                     }
-                    (owner, app_server_event) = backends.next_event(displayed_owner, paused_backend) => {
+                    update = backends.next_update(displayed_owner, paused_backend) => {
+                        use super::backend_sessions::BackendUpdate;
+                        let (owner, app_server_event) = match update {
+                            BackendUpdate::Reconnected(owner, result) => {
+                                if let Ok(connected) = result {
+                                    app.finish_background_reconnect(&mut backends, owner, *connected).await;
+                                    tui.frame_requester().schedule_frame();
+                                }
+                                continue;
+                            }
+                            BackendUpdate::Event(owner, event) => (owner, event),
+                        };
                         match app_server_event {
                             Some(event) if app.defer_side_startup_notification(&event) => {
                                 backends.defer_side_startup(event);
                             }
                             Some(event) if owner != displayed_owner || !app.reconnect.offline => {
                                 if matches!(&event.event, codex_app_server_client::AppServerEvent::Disconnected { .. }) {
-                                    app.disconnect_backend(owner);
-                                    app.cancel_dynamic_tools_for_backend(owner);
-                                    app.cancel_agents_overview_refresh(owner);
+                                    app.backend_disconnected(&mut backends, owner);
                                 }
                                 if let Some(slot) = backends.slot(owner) {
                                     match event {
@@ -2275,10 +2312,7 @@ See the Codex keymap documentation for supported actions and examples."
                             }
                             Some(_) => {}
                             None => {
-                                app.disconnect_backend(owner);
-                                app.cancel_dynamic_tools_for_backend(owner);
-                                app.cancel_agents_overview_refresh(owner);
-                                app.reset_agents_overview_discovery(owner);
+                                app.backend_disconnected(&mut backends, owner);
                                 if owner == displayed_owner {
                                     if app.reconnect.offline && app.pending_startup_thread_start {
                                         reconnect = None;
@@ -2318,15 +2352,11 @@ See the Codex keymap documentation for supported actions and examples."
                             Err(err) => break Err(err),
                         }
                     }
-                    (reconnect_owner, result) = async { match reconnect.as_mut() { Some((owner, future)) => (*owner, future.await), None => std::future::pending().await } }, if reconnect.is_some() && !has_pending_app_events => {
+                    result = async { match reconnect.as_mut() { Some(future) => future.await, None => std::future::pending().await } }, if reconnect.is_some() && !has_pending_app_events => {
                         reconnect = None;
                         match result {
-                            Ok(connected) if reconnect_owner != displayed_owner => {
-                                let _ = connected.session.shutdown().await;
-                            }
-                            Err(_) if reconnect_owner != displayed_owner => {}
                             Ok(connected) => {
-                                if let Err(err) = Box::pin(app.finish_reconnect(tui, backends.session_at_mut(displayed_session), &mut app_event_rx, connected, CODEX_CLI_VERSION)).await {
+                                if let Err(err) = crate::boxed_future!(app.finish_reconnect(tui, backends.session_at_mut(displayed_session), &mut app_event_rx, connected, CODEX_CLI_VERSION)).await {
                                     break Err(err);
                                 }
                                 backends.resume_events(displayed_owner);

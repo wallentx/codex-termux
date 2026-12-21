@@ -1317,6 +1317,8 @@ async fn keyboard_select_mode_preserves_the_draft_and_absorbs_enter_repeat() -> 
     .await?;
     assert!(app.transcript_view.is_select_mode());
     assert!(!app.transcript_view.is_search_editing());
+    app.render_owned_transcript(&mut tui, Size::new(/*width*/ 80, /*height*/ 24))?;
+    assert!(tui.terminal.hidden_cursor);
     for event in [
         TuiEvent::Paste("ignored".to_string()),
         TuiEvent::Key(KeyCode::Esc.into()),
@@ -2371,15 +2373,23 @@ async fn fullscreen_composer_mouse_copy_and_input_ownership() -> Result<()> {
         mouse(Up(Left), x + 3, y),
     ] {
         app.handle_owned_transcript_event(&mut tui, &mut server, &event)?;
+        app.render_owned_transcript(&mut tui, size)?;
+        let caret = tui.terminal.last_known_cursor_pos;
+        // The selection hint can move the draft by one row.
+        let mut draft = app.chat_widget.composer_text_with_pending();
+        if !tui.terminal.hidden_cursor && caret.y == row_containing(&tui, &draft) {
+            draft.insert(usize::from(caret.x - x), '│');
+        }
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(draft, @"hellox│ world");
+        }
     }
-    assert!(app.transcript_view.has_active_interaction());
+    assert!(app.transcript_view.has_selection_range());
     for event in &copy_events {
         assert!(!app.handle_composer_copy_event(&mut tui, event, |_, _| unreachable!()));
     }
 
-    // The selection hint can move the draft by one row.
-    app.render_owned_transcript(&mut tui, size)?;
-    let y = row_containing(&tui, "hellox world");
+    let y = tui.terminal.last_known_cursor_pos.y;
     // A fresh composer click takes ownership away from the transcript selection.
     app.handle_owned_transcript_event(&mut tui, &mut server, &mouse(Down(Left), x, y))?;
     assert!(!app.transcript_view.has_active_interaction());
@@ -2827,6 +2837,7 @@ async fn clickable_transcript_foreground_follows_mouse_motion() -> Result<()> {
         .await?;
     assert_eq!(render(&mut app, &mut tui)?[draft], rest[draft]);
 
+    let footer = |buf: &Buffer| buffer_text(buf).lines().next_back().unwrap().to_owned();
     let mut styles = Vec::new();
     let mut redraws = crate::tui::test_support::record_frame_requests(&mut tui);
     for (label, columns, modifiers) in [
@@ -2855,6 +2866,14 @@ async fn clickable_transcript_foreground_follows_mouse_motion() -> Result<()> {
             assert!(redraws.try_recv().is_ok(), "enter {name} at {pointer:?}");
             let hover = render(&mut app, &mut tui)?;
             assert_eq!(hover[plain], rest[plain]);
+            assert!(buffer_text(&hover).contains("1 warning"));
+            match label {
+                "guide" => assert!(footer(&hover).contains("https://example.com/docs")),
+                "日本語" => assert!(footer(&hover).contains("https://example.com/ja")),
+                "PR #42" => assert!(buffer_text(&hover).contains("  https://example.com/pull/42")),
+                "Running" | "1 warning" => assert_eq!(footer(&hover), footer(&rest)),
+                _ => {}
+            }
             for target in area.positions() {
                 assert_ne!(hover[target].fg, rest[target].fg, "{name} at {pointer:?}");
                 let mut hovered_cell = hover[target].clone();
@@ -2871,14 +2890,63 @@ async fn clickable_transcript_foreground_follows_mouse_motion() -> Result<()> {
             app.handle_tui_event(&mut tui, &mut server, move_to(plain, KeyModifiers::NONE))
                 .await?;
             let leave = render(&mut app, &mut tui)?;
+            assert_eq!(footer(&leave), footer(&rest));
             for target in area.positions() {
                 assert_eq!(leave[target], rest[target]);
             }
         }
     }
+    app.observe_pointer(&mut tui, &move_to(position("guide"), KeyModifiers::NONE));
+    app.chat_widget.show_paste_pending();
+    assert!(footer(&render(&mut app, &mut tui)?).contains("Review the draft"));
     insta::assert_snapshot!(styles.join("\n"));
     server.shutdown().await?;
     tui.set_owned_screen(/*owned*/ false)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn link_preview_tracks_repaint_without_mouse_motion() -> Result<()> {
+    let mut app = crate::app::test_support::make_test_app().await;
+    let size = Size::new(/*width*/ 54, /*height*/ 12);
+    let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    app.transcript_view.document_links = true;
+    crate::markdown_render::preferences::set_document_links(/*enabled*/ true);
+    app.chat_widget.apply_external_edit("draft".into());
+    app.chat_widget.set_status_line(Some("Ready".into()));
+    let mut previews = Vec::new();
+    let mut layout = None;
+    for text in [
+        "[Guide](./src/guide.rs#L3C2-L5C4)",
+        "[Guide](codex://threads/019e60fc-0518-7c21-9596-980fe97225ba)",
+        "[Guide](https://user:secret@example.org/docs?q=1#part)",
+        "[Guide](https://documents.trusted.example.a-very-long-subdomain.attacker.example/a)",
+        "Plain text",
+    ] {
+        app.transcript_cells = vec![Arc::new(history_cell::AgentMarkdownCell::new(
+            text.into(),
+            app.config.cwd.as_path(),
+        ))];
+        if layout.is_none() {
+            let bottom = app.render_owned_transcript(&mut tui, size)?;
+            layout = Some((bottom, tui.terminal.last_known_cursor_pos));
+            let (area, _) = app.transcript_view.visible_document_links().next().unwrap();
+            app.observe_pointer(&mut tui, &mouse(MouseEventKind::Moved, area.x, area.y));
+        }
+        let bottom = app.render_owned_transcript(&mut tui, size)?;
+        assert_eq!(layout, Some((bottom, tui.terminal.last_known_cursor_pos)));
+        let screen = buffer_text(tui.terminal.previous_buffer());
+        assert!(screen.contains("draft"));
+        previews.push(screen.lines().next_back().unwrap().to_owned());
+    }
+    insta::assert_snapshot!(previews.join("\n"), @"
+      ./src/guide.rs:3:2-5:4
+      codex://threads/019e60fc-0518-7c21-9596-980fe97225ba
+      https://example.org/docs?q=1#part
+      …sted.example.a-very-long-subdomain.attacker.example
+      Ready
+    ");
     Ok(())
 }
 

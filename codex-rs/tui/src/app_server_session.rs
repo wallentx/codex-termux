@@ -3,7 +3,7 @@
 //! This module owns the typed JSON-RPC calls needed by the TUI and keeps
 //! request/response plumbing out of `App` and `ChatWidget`.
 
-mod account;
+pub(crate) mod account;
 mod cloud_fork;
 pub(crate) use account::SessionAccount;
 #[cfg(test)]
@@ -15,6 +15,8 @@ mod external_agent_config;
 pub(crate) mod fs;
 mod history;
 mod models;
+mod network_policy;
+pub(crate) use network_policy::NetworkPolicy;
 pub(crate) mod provider_selection;
 #[cfg(test)]
 #[path = "app_server_session/provider_selection_tests.rs"]
@@ -69,6 +71,7 @@ use crate::status::StatusAccountDisplay;
 use crate::status::plan_type_display_name;
 use crate::terminal_visualization_instructions::with_terminal_visualization_instructions;
 use codex_app_server_client::AppServerClient;
+use codex_app_server_client::AppServerEvent;
 use codex_app_server_client::AppServerPath;
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_client::TypedRequestError;
@@ -93,6 +96,7 @@ use codex_app_server_protocol::ReviewDelivery;
 use codex_app_server_protocol::ReviewStartParams;
 use codex_app_server_protocol::ReviewStartResponse;
 use codex_app_server_protocol::ReviewTarget;
+use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::SessionSource;
 use codex_app_server_protocol::SkillsListParams;
 use codex_app_server_protocol::SkillsListResponse;
@@ -277,6 +281,12 @@ fn bootstrap_request_error(context: &'static str, err: TypedRequestError) -> col
     color_eyre::Report::new(err).wrap_err(message)
 }
 
+pub(crate) fn is_detached_cloud_thread_read(error: &TypedRequestError) -> bool {
+    matches!(error, TypedRequestError::Server { method, source }
+        if method == "thread/read"
+            && source.message == "Open this cloud conversation before reading its transcript.")
+}
+
 pub(crate) fn is_method_not_found(error: &TypedRequestError) -> bool {
     let TypedRequestError::Server { method, source } = error else {
         return false;
@@ -420,6 +430,7 @@ pub(crate) struct AppServerSession {
     /// Owns events and the connection lifetime for live sessions. Request-only views share the
     /// request handle below and have no connection owner.
     connection_owner: Option<AppServerClient>,
+    pub(crate) network_policy: Option<NetworkPolicy>,
     request_handle: AppServerRequestHandle,
     request_id_namespace: Option<Uuid>,
     next_request_id: i64,
@@ -731,6 +742,7 @@ impl AppServerSession {
         Self {
             backend_id,
             connection_owner,
+            network_policy: None,
             request_handle,
             request_id_namespace: None,
             next_request_id: 1,
@@ -1291,23 +1303,43 @@ impl AppServerSession {
     /// Used by both `bootstrap` (to populate the initial UI) and `get_login_status`
     /// (to check auth mode without the overhead of a full bootstrap).
     pub(crate) async fn read_account(&mut self) -> Result<GetAccountResponse> {
-        let account_request_id = self.next_request_id();
-        self.request_handle
-            .request_typed(ClientRequest::GetAccount {
-                request_id: account_request_id,
-                params: GetAccountParams {
-                    refresh_token: false,
-                },
-            })
+        let request_id = self.next_request_id();
+        account::read_account(&self.request_handle, request_id)
             .await
             .map_err(|err| bootstrap_request_error("account/read failed", err))
     }
 
     pub(crate) async fn next_event(&mut self) -> Option<AppServerSessionEvent> {
-        let event = self.connection_owner.as_mut()?.next_event().await?;
+        use codex_app_server_protocol::AccountUpdateReason;
+        let event = loop {
+            let event = self.connection_owner.as_mut()?.next_event().await;
+            if matches!(event, None | Some(AppServerEvent::Disconnected { .. }))
+                && let Some(network) = &self.network_policy
+            {
+                network.policy().invalidate();
+            }
+            let mut event = event?;
+            if let AppServerEvent::ServerNotification(notification) = &mut event
+                && let ServerNotification::AgentMessageDelta(delta) = notification.as_mut()
+            {
+                // Replay only counts text bytes. Discard UI patches before buffering.
+                delta.delta_encoded = None;
+                if delta.delta.is_empty() {
+                    // Keep reading. Returning None would signal a disconnect.
+                    continue;
+                }
+            }
+            break event;
+        };
         if let codex_app_server_client::AppServerEvent::ServerNotification(notification) = &event {
             match notification.as_ref() {
-                codex_app_server_protocol::ServerNotification::AccountUpdated(_) => {
+                codex_app_server_protocol::ServerNotification::AccountUpdated(update) => {
+                    if let Some(network) = &self.network_policy {
+                        if update.reason != Some(AccountUpdateReason::WorkspaceRoutingReady) {
+                            network.policy().invalidate();
+                        }
+                        tokio::spawn(network.refresh(self.request_handle()));
+                    }
                     self.chatgpt_identity = None;
                     self.default_model = None;
                     self.available_models.clear();
@@ -4036,6 +4068,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_discards_ui_patches_and_keeps_text_before_routing() {
+        use codex_app_server_protocol::AgentMessageDeltaNotification;
+
+        let (client, _commands, events) =
+            codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+        let mut session = AppServerSession::new(
+            crate::backend_id::BackendId::new(),
+            AppServerClient::Cloud(client),
+            ThreadParamsMode::Cloud,
+        );
+        let expected = AgentMessageDeltaNotification {
+            thread_id: ThreadId::new().to_string(),
+            turn_id: "turn".into(),
+            item_id: "answer".into(),
+            delta: "Hello".into(),
+            delta_encoded: None,
+        };
+        let send_delta = |text: &str| {
+            let mut delta = expected.clone();
+            delta.delta = text.into();
+            events
+                .send(AppServerEvent::ServerNotification(Box::new(
+                    ServerNotification::AgentMessageDelta(delta),
+                )))
+                .unwrap();
+        };
+        send_delta("");
+        assert!(session.next_event().now_or_never().is_none());
+
+        send_delta("Hello");
+        send_delta("");
+        drop(events);
+
+        let AppServerEvent::ServerNotification(notification) =
+            session.next_event().await.unwrap().event
+        else {
+            panic!("expected a notification");
+        };
+        let ServerNotification::AgentMessageDelta(delta) = *notification else {
+            panic!("expected a text delta");
+        };
+        assert_eq!(delta, expected);
+        assert!(session.next_event().await.is_none());
+    }
+
+    #[tokio::test]
     async fn bootstrap_reuses_prefetched_account_without_another_account_read() -> Result<()> {
         let codex_home = tempfile::tempdir()?;
         let mut config = build_config(&codex_home).await;
@@ -6098,6 +6176,7 @@ mod tests {
                                 memory_citation: None,
                                 delivery: None,
                                 questions: None,
+                                intelligent_ui: None,
                             },
                         ),
                     ],

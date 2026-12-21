@@ -1,9 +1,10 @@
 //! Project transcript interactions and page-loading feedback into the existing footer.
-//! Loading never inserts transcript rows; the owner schedules motion only while a page is pending.
+//! The footer yields loading feedback to the temporary row at the top of the viewport.
 //! Surface owners supply the latest shortcut because legacy pagers reserve Escape for editing.
 //! Known navigation labels style keys separately from prose; transcript and query text stay untouched.
 
 use super::*;
+use crate::bottom_pane::TranscriptFocus;
 use crate::bottom_pane::TranscriptFooter;
 use crate::footer_hint::first_fitting_line;
 use crate::key_hint::key_label_spans;
@@ -37,7 +38,7 @@ impl TranscriptView {
                 ]
                 .into(),
                 cursor_column: None,
-                is_interactive: true,
+                focus: TranscriptFocus::Keyboard,
             });
         }
         // A mouse-down anchor owns the gesture, but has no text to copy yet. Compare
@@ -58,7 +59,7 @@ impl TranscriptView {
                 ]
                 .into(),
                 cursor_column: Some(cursor),
-                is_interactive: true,
+                focus: TranscriptFocus::Keyboard,
             });
         }
         if !self.select_mode.is_some_and(|mode| mode.yank.is_some())
@@ -167,10 +168,10 @@ impl TranscriptView {
                 )
                 .into(),
                 cursor_column: None,
-                is_interactive: true,
+                focus: TranscriptFocus::Keyboard,
             });
         }
-        let pending = self.is_loading_history() || self.history == TranscriptHistoryState::Failed;
+        let pending = self.loading_in_footer() || self.history == TranscriptHistoryState::Failed;
         if has_selected_text {
             return Some(TranscriptFooter {
                 text: if self.tail_visible && !pending {
@@ -192,14 +193,14 @@ impl TranscriptView {
                 }
                 .into(),
                 cursor_column: None,
-                is_interactive: true,
+                focus: TranscriptFocus::NonModalSelection,
             });
         }
         if self.search.is_reading() && !pending && !self.is_activity_focused() {
             return Some(TranscriptFooter {
                 text: self.search.status_line(width, self.history).into(),
                 cursor_column: None,
-                is_interactive: false,
+                focus: TranscriptFocus::Passive,
             });
         }
         if self.is_activity_focused() && !pending {
@@ -218,7 +219,7 @@ impl TranscriptView {
             // Loading must not resize the composer or move its caret. Shorten secondary text
             // before clipping either shortcut; failed loads prioritize their retry action.
             if status.width() > usize::from(width) {
-                status = if self.is_loading_history() {
+                status = if self.loading_in_footer() {
                     let loading = if navigation.is_empty() {
                         if "↑ Loading…".width() <= usize::from(width) {
                             "Loading…"
@@ -264,7 +265,7 @@ impl TranscriptView {
                 )
                 .into(),
                 cursor_column: None,
-                is_interactive: false,
+                focus: TranscriptFocus::Passive,
             }
         })
     }
@@ -274,9 +275,9 @@ impl TranscriptView {
         navigation: &str,
         motion: MotionMode,
     ) -> Line<'static> {
-        if self.is_loading_history() {
+        if self.loading_in_footer() {
             let mut spans = vec!["↑ ".fg(accent_color())];
-            spans.extend(shimmer_text("Loading earlier messages…", motion));
+            spans.extend(shimmer_text(history_scroll::LOADING_MESSAGE, motion));
             if self.unseen_activity {
                 spans.push(" · New activity".dim());
             }
@@ -318,6 +319,12 @@ impl TranscriptView {
         spans.extend(history);
         spans.extend(navigation_line(navigation).spans);
         Line::from(spans)
+    }
+
+    pub(crate) fn loading_in_footer(&self) -> bool {
+        self.is_loading_history()
+            && self.loading_area.is_empty()
+            && (!self.waiting_for_older_page() || self.area.height <= 1)
     }
 
     pub(crate) fn is_loading_history(&self) -> bool {

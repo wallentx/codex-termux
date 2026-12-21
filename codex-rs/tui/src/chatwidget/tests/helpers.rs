@@ -52,9 +52,9 @@ pub(crate) fn normalize_working_snapshot(text: String) -> String {
     let text = normalize_snapshot_paths(text)
         .replace("◦ Working", "• Working")
         .replace("◦ Wor…", "• Wor…");
-    regex_lite::Regex::new(r"• Working \(\d+s")
+    regex_lite::Regex::new(r"Working \((?:\d+h )?(?:\d+m )?\d+s")
         .expect("valid working timer pattern")
-        .replace_all(&text, "• Working (0s")
+        .replace_all(&text, "Working (0s")
         .into_owned()
 }
 
@@ -650,6 +650,28 @@ pub(super) fn handle_model_verification(
     );
 }
 
+pub(super) fn start_agent_message(chat: &mut ChatWidget, text: &str, phase: Option<MessagePhase>) {
+    chat.handle_server_notification(
+        ServerNotification::ItemStarted(ItemStartedNotification::new(
+            thread_id(chat),
+            "turn-1".into(),
+            AppServerThreadItemPayload::AgentMessage {
+                file_environment: None,
+                moderation: None,
+                id: "msg-1".into(),
+                text: text.into(),
+                phase,
+                memory_citation: None,
+                delivery: None,
+                questions: None,
+                intelligent_ui: None,
+            },
+            /*started_at_ms*/ 0,
+        )),
+        /*replay_kind*/ None,
+    );
+}
+
 pub(crate) fn handle_agent_message_delta(chat: &mut ChatWidget, delta: impl Into<String>) {
     chat.handle_server_notification(
         ServerNotification::AgentMessageDelta(
@@ -662,6 +684,7 @@ pub(crate) fn handle_agent_message_delta(chat: &mut ChatWidget, delta: impl Into
                     .unwrap_or_else(|| "turn-1".to_string()),
                 item_id: "msg-1".to_string(),
                 delta: delta.into(),
+                delta_encoded: None,
             },
         ),
         /*replay_kind*/ None,
@@ -883,9 +906,11 @@ pub(super) fn handle_image_generation_end(
                 },
                 transparent_background: None,
                 failure: None,
+                saved_path_uri: saved_path
+                    .as_ref()
+                    .map(|path| Box::new(crate::test_support::local_image_uri(path.as_path()))),
                 saved_path: saved_path.map(Into::into),
                 saved_path_display: None,
-                saved_path_uri: None,
                 input_images: Vec::new(),
                 imagegen_request_id: None,
                 generation_id: None,
@@ -948,6 +973,7 @@ pub(super) fn replay_agent_message(
             memory_citation: None,
             delivery: None,
             questions: None,
+            intelligent_ui: None,
         },
         "turn-1".to_string(),
         replay_kind,
@@ -981,6 +1007,7 @@ pub(super) fn replay_agent_message_delta(
                 turn_id: "turn-1".to_string(),
                 item_id: "msg-1".to_string(),
                 delta: delta.into(),
+                delta_encoded: None,
             },
         ),
         Some(replay_kind),
@@ -1108,6 +1135,7 @@ pub(crate) fn complete_assistant_message(
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,

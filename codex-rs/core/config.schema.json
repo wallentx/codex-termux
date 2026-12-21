@@ -825,6 +825,9 @@
           "default": null,
           "description": "Optional feature toggles scoped to this profile.",
           "properties": {
+            "additional_context_getter": {
+              "type": "boolean"
+            },
             "agent_message_board": {
               "type": "boolean"
             },
@@ -1055,6 +1058,9 @@
               "type": "boolean"
             },
             "deferred_tool_world_state": {
+              "type": "boolean"
+            },
+            "direct_tool_namespace_updates": {
               "type": "boolean"
             },
             "elevated_windows_sandbox": {
@@ -8641,6 +8647,9 @@
       "default": null,
       "description": "Centralized feature flags (new). Prefer this over individual toggles.",
       "properties": {
+        "additional_context_getter": {
+          "type": "boolean"
+        },
         "agent_message_board": {
           "type": "boolean"
         },
@@ -8871,6 +8880,9 @@
           "type": "boolean"
         },
         "deferred_tool_world_state": {
+          "type": "boolean"
+        },
+        "direct_tool_namespace_updates": {
           "type": "boolean"
         },
         "elevated_windows_sandbox": {

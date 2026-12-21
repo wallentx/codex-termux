@@ -942,6 +942,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
             }
         }
 
+        codex_rmcp_client::trace_mcp_oauth_shutdown("in_process");
         drop(pending_event);
         drop(writer_rx);
         drop(process_reply_rx);
@@ -1392,6 +1393,7 @@ mod tests {
                     memory_citation: None,
                     delivery: Some(AgentMessageDelivery::Async),
                     questions: None,
+                    intelligent_ui: None,
                 },
                 /*started_at_ms*/ None,
                 /*completed_at_ms*/ 0

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
@@ -8,31 +7,21 @@ use std::sync::PoisonError;
 
 use async_channel::Receiver;
 use async_channel::Sender;
-use codex_environment_id::EnvironmentIdPair;
-use codex_environment_id::RegisteredEnvironmentId;
 use codex_exec_server::Environment;
-use codex_exec_server::EnvironmentConnectionState;
 use codex_exec_server::EnvironmentInfo;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::ExecServerError;
 use codex_exec_server::SelectedCapabilityRootsStatus;
 use codex_protocol::capabilities::CapabilityRootLocation;
-use codex_protocol::capabilities::EnvironmentCapabilityRoots;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::items::MessageFileEnvironment;
-use codex_protocol::models::PermissionProfile;
-use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EnvironmentConfig;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::TurnEnvironmentRequest;
 use codex_protocol::protocol::TurnEnvironmentSelection;
-use codex_skills_extension::EnvironmentSkillRequirements;
-use codex_state::SessionModelIdMapping;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use futures::FutureExt;
 use futures::StreamExt;
@@ -56,7 +45,13 @@ use crate::shell_snapshot::ShellSnapshot;
 use crate::shell_snapshot::SnapshotCredentialBrokerState;
 
 mod attachment;
+mod state;
+
 pub(crate) use attachment::EnvironmentAttachment;
+pub(crate) use state::EnvironmentStatus;
+pub(crate) use state::ResolveEnvError;
+pub use state::TurnEnvironmentSnapshot;
+pub(crate) use state::TurnEnvironmentState;
 
 // Reject pathological selected cwd values at the environment-selection boundary.
 const MAX_TURN_ENVIRONMENT_CWD_BYTES: usize = 8 * 1024;
@@ -489,64 +484,6 @@ fn registered_environment(manager: &EnvironmentManager, id: &str) -> Option<Arc<
     })
 }
 
-impl TurnEnvironmentState {
-    /// Reuse completed startup without resolving a pending owner's configuration.
-    fn inherit_startup(
-        self,
-        requested: &TurnEnvironmentSelection,
-        executor: &Environment,
-        shell_snapshot: &ShellSnapshot,
-    ) -> (
-        Option<TurnEnvironmentResolution>,
-        Option<PendingConfiguration>,
-    ) {
-        let wants_ready = matches!(
-            requested.config,
-            EnvironmentConfigState::Ready(_) | EnvironmentConfigState::FromThread
-        );
-        let rebuild = !executor.is_remote() && shell_snapshot.should_rebuild_inherited();
-        let mut ready = match self {
-            Self::Ready(env) if wants_ready => ResolvedEnvironment {
-                shell: env.shell,
-                user_home_dir: env.user_home_dir,
-                executor_platform_os: env.executor_platform_os,
-                temporary_directories: env.temporary_directories,
-                shell_snapshot: env.shell_snapshot,
-                shell_snapshot_builder: shell_snapshot.clone(),
-                shell_snapshot_cache: Arc::default(),
-                shell_snapshot_v2_supported: env.shell_snapshot_v2_supported,
-                installed_config: None,
-            },
-            Self::Starting(starting)
-                if wants_ready
-                    && matches!(starting.selection.config, EnvironmentConfigState::Ready(_)) =>
-            {
-                let Some(Ok(mut ready)) = starting.resolution.now_or_never() else {
-                    return (None, None);
-                };
-                ready.shell_snapshot_builder = shell_snapshot.clone();
-                ready.shell_snapshot_cache = Arc::default();
-                ready.installed_config = None;
-                ready
-            }
-            Self::Starting(starting)
-                if matches!(requested.config, EnvironmentConfigState::Pending) =>
-            {
-                return (None, starting.owner_configuration());
-            }
-            _ => return (None, None),
-        };
-        if rebuild {
-            ready.shell_snapshot = futures::future::ready(None).boxed().shared();
-            ready.shell_snapshot_v2_supported = false;
-        }
-        (
-            Some(futures::future::ready(Ok(ready)).boxed().shared()),
-            None,
-        )
-    }
-}
-
 impl ThreadEnvironments {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_selections(
@@ -562,40 +499,30 @@ impl ThreadEnvironments {
         if let Some(discovery) = &executor_discovery {
             discovery.ensure_capacity(selections.len());
         }
-        let mut captured: HashMap<_, _> = inherited
-            .environments
-            .into_iter()
-            .map(|env| (env.selection().environment_id.clone(), env))
-            .collect();
+        let mut captured = inherited.into_states_by_id();
         let mut delegated_ids = HashSet::new();
         let mut seen = HashSet::with_capacity(selections.len());
         let build = |requested: &TurnEnvironmentSelection| {
             let id = &requested.environment_id;
-            let captured_binding = captured.remove(id).and_then(|env| {
-                let executor = match &env {
-                    TurnEnvironmentState::Ready(env) => &env.attachment.environment,
-                    TurnEnvironmentState::Starting(env) => &env.attachment.environment,
-                    TurnEnvironmentState::Failed { .. } => return None,
-                };
-                Some((Arc::clone(executor), env))
-            });
-            let (executor, inherited) = match captured_binding {
-                Some((executor, env)) => {
-                    delegated_ids.insert(id.clone());
-                    (executor, Some(env))
-                }
-                None => (registered_environment(&environment_manager, id)?, None),
+            let (executor, resolution, owner, binding_id) = if let Some(parent_env) =
+                captured.remove(id)
+                && let Some(executor) = parent_env.executor_for_child().cloned()
+            {
+                delegated_ids.insert(id.clone());
+                let (resolution, owner) = parent_env.inherit_startup(requested, &shell_snapshot);
+                (executor, resolution, owner, Some(Arc::new(())))
+            } else {
+                (
+                    registered_environment(&environment_manager, id)?,
+                    None,
+                    None,
+                    None,
+                )
             };
-            let binding_id = inherited.as_ref().map(|_| Arc::new(()));
             let (selection, config_origin) =
                 resolve_selection_config(requested.clone(), &thread_defaults);
             let (attachment, guard, _) = EnvironmentAttachment::new(id, executor);
             let detach_on_drop = Arc::new(guard);
-            // A workspace override keeps the executor but needs its own startup.
-            let (resolution, owner) = inherited
-                .filter(|env| env.selection().has_same_workspace(requested))
-                .map(|env| env.inherit_startup(requested, &attachment.environment, &shell_snapshot))
-                .unwrap_or_default();
             Some(if let Some(resolution) = resolution {
                 SelectedTurnEnvironment {
                     selection,
@@ -1428,34 +1355,28 @@ impl ThreadEnvironments {
 
     fn snapshot_state(state: &Mutex<ThreadEnvironmentsState>) -> TurnEnvironmentSnapshot {
         // Keep the startup results, but not the senders that would keep removed Pending work alive.
-        let environments = state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .environments
-            .iter()
-            .map(|environment| {
-                TurnEnvironmentState::Starting(StartingTurnEnvironment {
-                    selection: environment.selection.clone(),
-                    config_origin: environment.config_origin,
-                    resolution: environment.resolution.clone(),
-                    attachment: Arc::clone(&environment.attachment),
-                    owner_config_result: if matches!(
-                        environment.selection.config,
-                        EnvironmentConfigState::Pending
-                    ) {
-                        environment.owner_config_result.clone().or_else(|| {
-                            environment
-                                .pending_completion
-                                .as_ref()
-                                .map(pending_configuration)
-                        })
-                    } else {
-                        None
-                    },
-                })
-            })
-            .collect();
-        TurnEnvironmentSnapshot { environments }
+        let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        TurnEnvironmentSnapshot::from_starting(state.environments.iter().map(|environment| {
+            StartingTurnEnvironment {
+                selection: environment.selection.clone(),
+                config_origin: environment.config_origin,
+                resolution: environment.resolution.clone(),
+                attachment: Arc::clone(&environment.attachment),
+                owner_config_result: if matches!(
+                    environment.selection.config,
+                    EnvironmentConfigState::Pending
+                ) {
+                    environment.owner_config_result.clone().or_else(|| {
+                        environment
+                            .pending_completion
+                            .as_ref()
+                            .map(pending_configuration)
+                    })
+                } else {
+                    None
+                },
+            }
+        }))
     }
 
     /// Applies the same startup policy to an already captured selection without adopting newer ones.
@@ -1463,7 +1384,7 @@ impl ThreadEnvironments {
         name = "environments.snapshot",
         skip_all,
         fields(
-            environment_count = snapshot.environments.len(),
+            environment_count = snapshot.registrations().len(),
             non_blocking = non_blocking_snapshots,
         )
     )]
@@ -1487,445 +1408,6 @@ impl ThreadEnvironments {
 
     pub(crate) fn environment_manager(&self) -> Arc<EnvironmentManager> {
         Arc::clone(&self.environment_manager)
-    }
-}
-
-/// Model-visible status. An admitted environment stays selected during a transport outage.
-#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum EnvironmentStatus {
-    Starting,
-    Available,
-    Failed,
-    Reconnecting,
-    Offline,
-}
-
-impl EnvironmentStatus {
-    pub(crate) fn attached(environment: &Environment) -> Self {
-        match environment
-            .subscribe_connection_state()
-            .map(|state| *state.borrow())
-        {
-            None | Some(EnvironmentConnectionState::Connected) => Self::Available,
-            Some(EnvironmentConnectionState::Recovering) => Self::Reconnecting,
-            Some(EnvironmentConnectionState::Disconnected) => Self::Offline,
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Starting => "starting",
-            Self::Available => "ready",
-            Self::Failed => "failed",
-            Self::Reconnecting => "reconnecting",
-            Self::Offline => "offline",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum TurnEnvironmentState {
-    Ready(TurnEnvironment),
-    Starting(StartingTurnEnvironment),
-    /// Unavailable for execution, but still selected when evaluating permissions.
-    Failed {
-        // Keep the input form so connection failure doesn't hide whether config comes from the thread.
-        selection: TurnEnvironmentSelection,
-        required_skills: Vec<String>,
-        error: String,
-    },
-}
-
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum ResolveEnvError {
-    #[error("No execution environment is selected for this turn.")]
-    NoSelection,
-    #[error("environment_id is required when multiple environments are selected.")]
-    TargetRequired,
-    #[error("unknown turn environment id `{0}`")]
-    NotSelected(String),
-    #[error("Selected environment `{0}` is unavailable.")]
-    Unavailable(String),
-}
-
-impl TurnEnvironmentState {
-    pub(crate) fn selection(&self) -> &TurnEnvironmentSelection {
-        match self {
-            Self::Ready(environment) => &environment.selection,
-            Self::Starting(environment) => &environment.selection,
-            Self::Failed { selection, .. } => selection,
-        }
-    }
-
-    fn from_resolution(
-        starting: StartingTurnEnvironment,
-        resolved: Option<TurnEnvironmentResult>,
-    ) -> Self {
-        let required_skills = starting.attachment.environment.required_skills().to_vec();
-        if let EnvironmentConfigState::Failed(error) = &starting.selection.config {
-            let error = error.clone();
-            return Self::Failed {
-                required_skills,
-                selection: starting
-                    .config_origin
-                    .into_input_selection(starting.selection),
-                error,
-            };
-        }
-        match resolved {
-            Some(Ok(environment)) => match environment.into_turn_environment(
-                starting.selection.clone(),
-                starting.config_origin,
-                starting.attachment,
-            ) {
-                Ok(environment) => Self::Ready(environment),
-                Err(error) => Self::Failed {
-                    required_skills,
-                    selection: starting
-                        .config_origin
-                        .into_input_selection(starting.selection),
-                    error,
-                },
-            },
-            Some(Err(err)) => {
-                tracing::debug!(
-                    environment_id = %starting.selection.environment_id,
-                    "skipping failed turn environment: {err}"
-                );
-                Self::Failed {
-                    required_skills,
-                    selection: starting
-                        .config_origin
-                        .into_input_selection(starting.selection),
-                    error: err.to_string(),
-                }
-            }
-            None => Self::Starting(starting),
-        }
-    }
-}
-
-/// Existing environment bindings captured for a turn. Internal child threads can
-/// retain these bindings without resolving a different set of environments.
-#[derive(Clone, Debug, Default)]
-pub struct TurnEnvironmentSnapshot {
-    // Keep every selected environment, including failures, in its original order.
-    pub(crate) environments: Vec<TurnEnvironmentState>,
-}
-
-/// A lossy native path could resolve a relative link in a different directory.
-fn message_file_path(path: &PathUri) -> Option<LegacyAppPathString> {
-    let native = LegacyAppPathString::from(path.clone());
-    (native.to_inferred_path_uri().as_ref() == Some(path)).then_some(native)
-}
-
-impl TurnEnvironmentSnapshot {
-    pub(crate) fn registered_ids(&self) -> impl Iterator<Item = RegisteredEnvironmentId> + '_ {
-        self.environments
-            .iter()
-            .map(|state| RegisteredEnvironmentId::new(&state.selection().environment_id))
-    }
-
-    /// Resolve aliases in captured selection order, including starting and failed executors.
-    pub async fn environment_ids(
-        &self,
-        mapping: &SessionModelIdMapping,
-    ) -> CodexResult<Vec<EnvironmentIdPair>> {
-        let mut ids = Vec::with_capacity(self.environments.len());
-        for registered in self.registered_ids() {
-            let id = mapping.get_or_assign(registered).await.map_err(|error| {
-                CodexErr::Fatal(format!("failed to assign environment ID: {error:#}"))
-            })?;
-            ids.push(id);
-        }
-        Ok(ids)
-    }
-
-    /// Keeps the original root order for child threads and saved history.
-    pub(crate) fn selected_capability_roots(&self) -> Vec<SelectedCapabilityRoot> {
-        EnvironmentCapabilityRoots::collect(
-            self.environments
-                .iter()
-                .map(|environment| &environment.selection().selected_capability_roots),
-        )
-    }
-
-    pub(crate) fn has_full_access(
-        &self,
-        approval_policy: AskForApproval,
-        thread_profile: &PermissionProfile,
-    ) -> bool {
-        codex_protocol::protocol::has_full_access(
-            approval_policy,
-            thread_profile,
-            self.refresh_readiness()
-                .environments
-                .iter()
-                .map(|environment| match environment {
-                    TurnEnvironmentState::Ready(environment) => &environment.selection.config,
-                    TurnEnvironmentState::Starting(_) | TurnEnvironmentState::Failed { .. } => {
-                        &EnvironmentConfigState::Pending
-                    }
-                }),
-        )
-    }
-
-    /// Promotes completed startup work without adopting newer thread selections.
-    pub(crate) fn refresh_readiness(&self) -> Self {
-        let environments = self
-            .environments
-            .iter()
-            .map(|environment| match environment {
-                TurnEnvironmentState::Ready(environment) => {
-                    TurnEnvironmentState::Ready(environment.clone())
-                }
-                TurnEnvironmentState::Starting(environment) => {
-                    TurnEnvironmentState::from_resolution(
-                        environment.clone(),
-                        environment.resolution.clone().now_or_never(),
-                    )
-                }
-                TurnEnvironmentState::Failed { .. } => environment.clone(),
-            })
-            .collect();
-        Self { environments }
-    }
-
-    pub(crate) fn turn_environments(&self) -> impl Iterator<Item = &TurnEnvironment> {
-        self.environments.iter().filter_map(|environment| {
-            let TurnEnvironmentState::Ready(environment) = environment else {
-                return None;
-            };
-            Some(environment)
-        })
-    }
-
-    pub(crate) fn starting(&self) -> impl Iterator<Item = &StartingTurnEnvironment> {
-        self.environments.iter().filter_map(|environment| {
-            let TurnEnvironmentState::Starting(environment) = environment else {
-                return None;
-            };
-            Some(environment)
-        })
-    }
-
-    pub(crate) fn ready_environment_handles(&self) -> HashMap<String, Arc<Environment>> {
-        self.turn_environments()
-            .map(|environment| {
-                (
-                    environment.selection.environment_id.clone(),
-                    Arc::clone(environment.environment()),
-                )
-            })
-            .collect()
-    }
-
-    /// Unavailable selections reserve their IDs so discovery cannot substitute a registry handle.
-    pub(crate) fn captured_environments(&self) -> HashMap<String, Option<Arc<Environment>>> {
-        self.environments
-            .iter()
-            .map(|state| {
-                let handle = match state {
-                    TurnEnvironmentState::Ready(env) => Some(env.environment().clone()),
-                    TurnEnvironmentState::Starting(_) | TurnEnvironmentState::Failed { .. } => None,
-                };
-                (state.selection().environment_id.clone(), handle)
-            })
-            .collect()
-    }
-
-    /// Select by identity before checking readiness. Never consult the live registry here.
-    pub(crate) fn resolve_env(
-        &self,
-        target: Option<&str>,
-    ) -> Result<&TurnEnvironment, ResolveEnvError> {
-        let state = match (target, self.environments.as_slice()) {
-            (Some(id), selections) => selections
-                .iter()
-                .find(|state| state.selection().environment_id == id)
-                .ok_or_else(|| ResolveEnvError::NotSelected(id.to_owned()))?,
-            (None, []) => return Err(ResolveEnvError::NoSelection),
-            (None, [only]) => only,
-            (None, _) => return Err(ResolveEnvError::TargetRequired),
-        };
-        match state {
-            TurnEnvironmentState::Ready(environment) => Ok(environment),
-            TurnEnvironmentState::Starting(_) | TurnEnvironmentState::Failed { .. } => Err(
-                ResolveEnvError::Unavailable(state.selection().environment_id.clone()),
-            ),
-        }
-    }
-
-    /// Resolve file links against the environment that produced this message.
-    /// The live selection may already have changed by the time the item completes.
-    pub(crate) fn message_file_environment(&self) -> Option<MessageFileEnvironment> {
-        let environment = self.resolve_env(/*target*/ None).ok()?;
-        if !environment.environment().is_remote() {
-            return None;
-        }
-        let cwd = message_file_path(environment.cwd())?;
-        let workspace_roots = match environment.workspace_roots() {
-            [] => vec![cwd.clone()],
-            roots => roots.iter().filter_map(message_file_path).collect(),
-        };
-        if workspace_roots.is_empty() {
-            return None;
-        }
-        Some(MessageFileEnvironment {
-            environment_id: environment.selection.environment_id.clone(),
-            cwd: Some(cwd),
-            workspace_roots,
-        })
-    }
-
-    pub(crate) fn default_workspace_root_uris(&self) -> &[PathUri] {
-        match self.environments.as_slice() {
-            [only] => &only.selection().workspace_roots,
-            _ => &[],
-        }
-    }
-
-    pub(crate) fn permission_profile_or_else(
-        &self,
-        fallback: impl FnOnce() -> PermissionProfile,
-    ) -> PermissionProfile {
-        self.resolve_env(/*target*/ None).map_or_else(
-            |_| fallback(),
-            TurnEnvironment::permission_profile_with_workspace_roots,
-        )
-    }
-
-    pub(crate) fn local(&self) -> Option<&TurnEnvironment> {
-        self.turn_environments()
-            .find(|environment| !environment.environment().is_remote())
-    }
-
-    pub(crate) fn local_environment_cwd(&self) -> Option<AbsolutePathBuf> {
-        self.local_selection()
-            .and_then(|selection| selection.cwd.to_abs_path().ok())
-    }
-
-    /// The local workspace remains host-owned while its executor is still starting.
-    pub(crate) fn local_selection(&self) -> Option<&TurnEnvironmentSelection> {
-        self.environments
-            .iter()
-            .find_map(|environment| match environment {
-                TurnEnvironmentState::Ready(environment)
-                    if !environment.environment().is_remote() =>
-                {
-                    Some(&environment.selection)
-                }
-                TurnEnvironmentState::Ready(_) => None,
-                TurnEnvironmentState::Starting(environment)
-                    if environment.selection.environment_id
-                        == codex_exec_server::LOCAL_ENVIRONMENT_ID =>
-                {
-                    Some(&environment.selection)
-                }
-                TurnEnvironmentState::Starting(_) | TurnEnvironmentState::Failed { .. } => None,
-            })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn default_environment(&self) -> Option<Arc<codex_exec_server::Environment>> {
-        self.resolve_env(/*target*/ None)
-            .ok()
-            .map(|environment| Arc::clone(environment.environment()))
-    }
-
-    pub(crate) fn to_selections(&self) -> Vec<TurnEnvironmentSelection> {
-        // TODO(anp): Keep unavailable selections so a delegated turn can't gain a default.
-        self.turn_environments()
-            .map(TurnEnvironment::selection)
-            .collect()
-    }
-
-    /// Captures requirements from the selected registration even when connection setup fails.
-    pub(crate) fn required_skills(&self) -> impl Iterator<Item = EnvironmentSkillRequirements<'_>> {
-        self.environments.iter().filter_map(|environment| {
-            let (selection, required) = match environment {
-                TurnEnvironmentState::Ready(environment) => (
-                    &environment.selection,
-                    environment.environment().required_skills(),
-                ),
-                TurnEnvironmentState::Starting(environment) => (
-                    &environment.selection,
-                    environment.attachment.environment.required_skills(),
-                ),
-                TurnEnvironmentState::Failed {
-                    selection,
-                    required_skills,
-                    ..
-                } => (selection, required_skills.as_slice()),
-            };
-            if required.is_empty() {
-                None
-            } else {
-                Some(EnvironmentSkillRequirements {
-                    environment_id: &selection.environment_id,
-                    skill_names: required,
-                })
-            }
-        })
-    }
-
-    /// Select from the captured bindings, never the global executor registry.
-    pub(crate) fn select_for_child(&self, ids: &[String]) -> Result<Self, String> {
-        let mut seen = HashSet::new();
-        let ready = self.refresh_readiness();
-        let mut environments = Vec::with_capacity(ids.len());
-        for id in ids {
-            if !seen.insert(id) {
-                return Err(format!("duplicate environment id `{id}`"));
-            }
-            let environment = ready.resolve_env(Some(id)).map_err(|err| err.to_string())?;
-            environments.push(TurnEnvironmentState::Ready(environment.clone()));
-        }
-        Ok(Self { environments })
-    }
-
-    /// Requests for native children retain ready and starting attachments from their spawning step.
-    pub(crate) fn inheritable_requests(&self) -> Vec<TurnEnvironmentRequest> {
-        self.environments
-            .iter()
-            .filter_map(|environment| match environment {
-                TurnEnvironmentState::Ready(environment) => Some(environment.selection()),
-                TurnEnvironmentState::Starting(environment) => Some(
-                    environment
-                        .config_origin
-                        .into_input_selection(environment.selection.clone()),
-                ),
-                TurnEnvironmentState::Failed { .. } => None,
-            })
-            .map(TurnEnvironmentSelection::into_request)
-            .collect()
-    }
-
-    /// Returns every captured selection, including those still starting or unable to connect.
-    pub(crate) fn all_selections(&self) -> Vec<TurnEnvironmentSelection> {
-        self.environments
-            .iter()
-            .map(|environment| match environment {
-                TurnEnvironmentState::Ready(environment) => environment.selection(),
-                TurnEnvironmentState::Starting(environment) => environment
-                    .config_origin
-                    .into_input_selection(environment.selection.clone()),
-                TurnEnvironmentState::Failed { selection, .. } => selection.clone(),
-            })
-            .collect()
-    }
-
-    pub(crate) fn single_local_environment(&self) -> Option<&TurnEnvironment> {
-        self.resolve_env(/*target*/ None)
-            .ok()
-            .filter(|env| !env.environment().is_remote())
-    }
-
-    pub(crate) fn single_local_environment_cwd(&self) -> Option<AbsolutePathBuf> {
-        // TODO(anp): Migrate local-environment consumers to PathUri so this compatibility
-        // conversion can be removed.
-        self.single_local_environment()?.cwd().to_abs_path().ok()
     }
 }
 

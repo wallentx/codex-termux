@@ -26,6 +26,138 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn distinct_plugins_download_concurrently() -> TestResult {
+    if std::env::var(ALLOW_HTTP).as_deref() != Ok("1") {
+        return run_with_download_limit("distinct_plugins_download_concurrently", Some("8"));
+    }
+
+    let home = tempfile::tempdir()?;
+    let server = MockServer::start().await;
+    let rows = ["linear", "slack", "github", "notion", "calendar"].map(|name| {
+        let mut row = plugin(name);
+        row["release"]["bundle_size_bytes"] = json!(4 * 1024 * 1024);
+        row["release"]["bundle_download_url"] = json!(format!("{}/bundle/{name}", server.uri()));
+        row
+    });
+    serve_inventory(&server, &rows).await;
+    let downloads = Mock::given(wiremock::matchers::path_regex("^/bundle/"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+        .expect(4)
+        .mount_as_scoped(&server)
+        .await;
+
+    tokio::select! {
+        _ = prepare(&home, &server, BundleSelection::All(None)) => panic!("downloads should still be pending"),
+        result = tokio::time::timeout(Duration::from_secs(5), downloads.wait_until_satisfied()) => result?,
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn downloads_stay_serial_after_retry() -> TestResult {
+    if std::env::var(ALLOW_HTTP).as_deref() != Ok("1") {
+        run_with_loopback_http("downloads_stay_serial_after_retry")?;
+        return run_with_download_limit("downloads_stay_serial_after_retry", Some("2"));
+    }
+    let home = tempfile::tempdir()?;
+    let server = MockServer::start().await;
+    let rows = ["linear", "slack", "github", "notion"].map(|name| {
+        let mut row = plugin(name);
+        row["release"]["bundle_size_bytes"] = json!(1);
+        row["release"]["bundle_download_url"] = json!(format!("{}/bundle/{name}", server.uri()));
+        row
+    });
+    serve_inventory(&server, &rows).await;
+    // Another parallel batch would hit the one-byte limit and retry GitHub and Notion.
+    let parallel = std::env::var_os("CODEX_MAX_PARALLEL_PLUGIN_DOWNLOADS").is_some();
+    let linear_attempts = if parallel { 2 } else { 1 };
+    for (name, attempts) in [("linear", linear_attempts), ("github", 1), ("notion", 1)] {
+        Mock::given(path(format!("/bundle/{name}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(plugin_bundle(name, /*with_hooks*/ false)?),
+            )
+            .expect(attempts)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/bundle/slack"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let plan = prepare(&home, &server, BundleSelection::All(None)).await?;
+    let changes = plan.commit(|_| false).await?;
+    assert_eq!(
+        changes
+            .materialized_plugins
+            .into_iter()
+            .collect::<HashSet<_>>(),
+        HashSet::from([id("linear"), id("github"), id("notion")])
+    );
+    assert_eq!(
+        changes.failed_ids,
+        BTreeSet::from(["plugins~slack".to_owned()])
+    );
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn solo_retries_preserve_concurrent_install_hints() -> TestResult {
+    if std::env::var(ALLOW_HTTP).as_deref() != Ok("1") {
+        return run_with_download_limit(
+            "solo_retries_preserve_concurrent_install_hints",
+            Some("2"),
+        );
+    }
+
+    let home = tempfile::tempdir()?;
+    let server = MockServer::start().await;
+    let mut rows = Vec::new();
+    for name in ["linear", "slack"] {
+        let store = PluginStore::try_new(home.path().to_owned())?;
+        let mut row = plugin(name);
+        row["release"]["bundle_size_bytes"] = json!(1);
+        row["release"]["bundle_download_url"] = json!(format!("{}/bundle/{name}", server.uri()));
+        rows.push(row);
+        Mock::given(path(format!("/bundle/{name}")))
+            .respond_with(move |_: &wiremock::Request| {
+                let root = store.plugin_root(&id(name), "1.0.0");
+                if !root.as_path().exists() {
+                    cache_remote(&store, name).unwrap();
+                    write_manifest(root.as_path(), name).unwrap();
+                    fs::write(root.join(".mcp.json").as_path(), MCP_CONFIG).unwrap();
+                }
+                let bytes = crate::plugin_bundle_archive::pack_plugin_bundle_tar_gz(
+                    root.as_path(),
+                    /*max_bytes*/ 4096,
+                )
+                .unwrap();
+                ResponseTemplate::new(200).set_body_bytes(bytes)
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+    }
+    serve_inventory(&server, &rows).await;
+
+    let plan = prepare(&home, &server, BundleSelection::All(None)).await?;
+    let changes = plan.commit(|_| false).await?;
+    assert_eq!(
+        changes
+            .materialized_concurrently
+            .into_iter()
+            .collect::<HashSet<_>>(),
+        HashSet::from([id("linear"), id("slack")])
+    );
+    assert!(changes.failed_ids.is_empty());
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn repeated_release_retries_until_staged_and_repairs_the_cache() -> TestResult {
     if std::env::var(ALLOW_HTTP).as_deref() != Ok("1") {
         return run_with_loopback_http(
@@ -81,13 +213,14 @@ async fn commit_reports_concurrent_installs_separately() -> TestResult {
     let row = serve_linear_bundle(&server).await?;
     serve_inventory(&server, &[row]).await;
 
-    let plan = prepare(&home, &server, BundleSelection::All).await?;
+    let plan = prepare(&home, &server, BundleSelection::All(None)).await?;
     cache_remote(plan.store(), "linear")?;
     let root = plan.store().plugin_root(&id("linear"), "1.0.0");
     write_manifest(root.as_path(), "linear")?;
 
     let changes = plan.commit(|_| false).await?;
     assert_eq!(changes.materialized_concurrently, [id("linear")]);
+    assert!(changes.cache_write_failed);
     assert!(changes.materialized_plugins.is_empty());
     assert!(changes.failed_remote_plugin_ids().is_empty());
     Ok(())
@@ -131,20 +264,31 @@ async fn executor_installs_implicit_mcp_when_requirement_is_unknown() -> TestRes
 const MCP_CONFIG: &str = r#"{"mcpServers":{"linear":{"command":"linear-server"}}}"#;
 
 #[cfg(debug_assertions)]
-async fn serve_linear_bundle(server: &MockServer) -> TestResult<Value> {
+fn plugin_bundle(name: &str, with_hooks: bool) -> TestResult<Vec<u8>> {
     let source = tempfile::tempdir()?;
     fs::create_dir(source.path().join(".codex-plugin"))?;
     fs::write(
         source.path().join(".codex-plugin/plugin.json"),
-        r#"{"name":"linear","version":"1.0.0"}"#,
+        json!({"name": name, "version": "1.0.0"}).to_string(),
     )?;
     fs::write(source.path().join(".mcp.json"), MCP_CONFIG)?;
-    let archive = crate::plugin_bundle_archive::pack_plugin_bundle_tar_gz(
+    if with_hooks {
+        fs::create_dir(source.path().join("hooks"))?;
+        fs::write(source.path().join("hooks/hooks.json"), r#"{"hooks":{}}"#)?;
+    }
+    Ok(crate::plugin_bundle_archive::pack_plugin_bundle_tar_gz(
         source.path(),
         /*max_bytes*/ 4096,
-    )?;
+    )?)
+}
+
+#[cfg(debug_assertions)]
+async fn serve_linear_bundle(server: &MockServer) -> TestResult<Value> {
     Mock::given(path("/bundle"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(plugin_bundle("linear", /*with_hooks*/ false)?),
+        )
         .expect(1)
         .mount(server)
         .await;
@@ -152,6 +296,162 @@ async fn serve_linear_bundle(server: &MockServer) -> TestResult<Value> {
     let mut row = plugin("linear");
     row["release"]["bundle_download_url"] = json!(format!("{}/bundle", server.uri()));
     Ok(row)
+}
+
+#[cfg(debug_assertions)]
+fn workspace_plugin(name: &str, server: &MockServer) -> Value {
+    let mut row = plugin(name);
+    row["scope"] = json!("WORKSPACE");
+    row["discoverability"] = json!("LISTED");
+    row["release"]["bundle_download_url"] = json!(format!("{}/bundle", server.uri()));
+    row
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn app_server_checks_executor_hooks_once_without_reinstalling() -> TestResult {
+    if std::env::var(ALLOW_HTTP).as_deref() != Ok("1") {
+        return run_with_loopback_http(
+            "app_server_checks_executor_hooks_once_without_reinstalling",
+        );
+    }
+    let home = tempfile::tempdir()?;
+    let server = MockServer::start().await;
+    Mock::given(path("/bundle"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(plugin_bundle("linear", /*with_hooks*/ true)?),
+        )
+        .expect(6)
+        .mount(&server)
+        .await;
+    let plan = async |selection, rows: &[Value]| {
+        let _inventory = installed()
+            .respond_with(page(rows, /*next*/ None))
+            .mount_as_scoped(&server)
+            .await;
+        prepare(&home, &server, selection).await
+    };
+
+    let rows = [workspace_plugin("linear", &server)];
+    let plugins = PluginsConfigToml::default();
+    let app = BundleSelection::All(Some(&plugins));
+    let disabled: PluginsConfigToml = serde_json::from_value(json!({
+        "linear@workspace-directory": { "enabled": false }
+    }))?;
+    let mut remote_disabled = rows.clone();
+    remote_disabled[0]["enabled"] = json!(false);
+    let ineligible = [
+        (BundleSelection::All(None), &rows),
+        (BundleSelection::All(Some(&disabled)), &rows),
+        (app, &remote_disabled),
+    ];
+    for (selection, inventory) in ineligible {
+        let install = plan(selection, inventory).await?;
+        assert_eq!(install.pending_changes().count(), 1);
+        assert_eq!(install.staged_hook_bundles().count(), 0);
+    }
+
+    // Exec-server publishes while app-server has the same release staged.
+    let first = plan(app, &rows).await?;
+    assert_eq!(first.staged_hook_bundles().count(), 1);
+    let executor = BundleSelection::RequiresExecutor;
+    plan(executor, &rows).await?.commit(|_| false).await?;
+    let cached = home
+        .path()
+        .join("plugins/cache/workspace-directory/linear/1.0.0/hooks/hooks.json");
+    fs::write(&cached, "changed locally")?;
+
+    for (selection, inventory) in ineligible.into_iter().chain([(executor, &rows)]) {
+        let skipped = plan(selection, inventory).await?;
+        assert!(skipped.changes_if_no_writes().is_some());
+    }
+
+    let second = plan(app, &rows).await?;
+    let changes = first.commit(|_| false).await?;
+    assert_eq!(
+        changes.hook_checks,
+        [PluginId::parse("linear@workspace-directory")?]
+    );
+    assert_eq!(changes.materialized_concurrently, changes.hook_checks);
+    assert!(changes.materialized_plugins.is_empty());
+    assert!(second.commit(|_| false).await?.hook_checks.is_empty());
+    assert_eq!(fs::read_to_string(cached)?, "changed locally");
+    assert!(plan(app, &rows).await?.changes_if_no_writes().is_some());
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn failed_hook_refresh_only_reports_unavailable_releases() -> TestResult {
+    if std::env::var(ALLOW_HTTP).as_deref() != Ok("1") {
+        return run_with_download_limit(
+            "failed_hook_refresh_only_reports_unavailable_releases",
+            Some("2"),
+        );
+    }
+    let home = tempfile::tempdir()?;
+    let server = MockServer::start().await;
+    let store = PluginStore::try_new(home.path().to_owned())?;
+    let mut rows = Vec::new();
+    for (name, version) in [
+        ("current", "1.0.0"),
+        ("late", "1.0.0"),
+        ("upgrade", "0.9.0"),
+        #[cfg(unix)]
+        ("linked", "1.0.0"),
+    ] {
+        let id = PluginId::new(name.into(), REMOTE_WORKSPACE_MARKETPLACE_NAME.into())?;
+        let root = store.plugin_base_root(&id);
+        write_manifest(root.join(version).as_path(), name)?;
+        let remote_id = format!("plugins~{name}");
+        store.write_remote_plugin_id(&id, &remote_id)?;
+        fs::write(
+            root.join(pending_hook_trust_file(&remote_id, version))
+                .as_path(),
+            "",
+        )?;
+        #[cfg(unix)]
+        if name == "linked" {
+            let target = home.path().join(name);
+            fs::rename(root.as_path(), &target)?;
+            std::os::unix::fs::symlink(target, root.as_path())?;
+        }
+        let mut row = workspace_plugin(name, &server);
+        row["release"]["bundle_size_bytes"] = json!(1024);
+        if name == "upgrade" {
+            row["release"]["bundle_download_url"] = json!(format!("{}/upgrade", server.uri()));
+        }
+        rows.push(row);
+    }
+    let late = PluginId::parse("late@workspace-directory")?;
+    let live = store.plugin_base_root(&late);
+    let staged = home.path().join("executor");
+    fs::rename(live.as_path(), &staged)?;
+    Mock::given(path("/upgrade"))
+        .respond_with(move |_: &wiremock::Request| {
+            fs::rename(&staged, live.as_path()).unwrap();
+            ResponseTemplate::new(403)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/bundle"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(rows.len() as u64 - 1)
+        .mount(&server)
+        .await;
+    serve_inventory(&server, &rows).await;
+
+    let plugins = PluginsConfigToml::default();
+    let plan = prepare(&home, &server, BundleSelection::All(Some(&plugins))).await?;
+    let changes = plan.commit(|_| false).await?;
+    assert_eq!(changes.failed_remote_plugin_ids(), ["plugins~upgrade"]);
+    assert!(changes.hook_checks.is_empty());
+    let current = PluginId::parse("current@workspace-directory")?;
+    assert!(pending_hook_trust_root(&store, &current).is_some());
+    assert!(pending_hook_trust_root(&store, &late).is_some());
+    Ok(())
 }
 
 #[cfg(debug_assertions)]
@@ -173,7 +473,7 @@ async fn app_server_upgrades_desktop_only_plugins_and_backfills_matching_version
     row["release"]["requires_executor"] = json!(false);
     serve_inventory(&server, &[plugin("slack"), row]).await;
 
-    let plan = prepare(&home, &server, BundleSelection::All).await?;
+    let plan = prepare(&home, &server, BundleSelection::All(None)).await?;
     assert!(old.as_path().exists());
     assert_eq!(store.remote_plugin_id(&id("linear"))?, None);
     let changes = plan.commit(|_| false).await?;
@@ -217,7 +517,7 @@ async fn backfill_rechecks_version_and_receipt_at_commit() -> TestResult {
         write_manifest(store.plugin_root(&id(name), "1.0.0").as_path(), name)?;
     }
 
-    let plan = prepare(&home, &server, BundleSelection::All).await?;
+    let plan = prepare(&home, &server, BundleSelection::All(None)).await?;
     assert_eq!(plan.pending_changes().count(), 0);
     assert_eq!(store.remote_plugin_id(&id("github"))?, None);
     store.write_remote_plugin_id(&id("github"), "plugins~github")?;
@@ -382,7 +682,7 @@ fn commit_returns_before_deleting_detached_backups() -> TestResult {
     runtime.block_on(async {
         let server = MockServer::start().await;
         serve_inventory(&server, &[]).await;
-        let plan = prepare(&home, &server, BundleSelection::All).await?;
+        let plan = prepare(&home, &server, BundleSelection::All(None)).await?;
         let last = plan.pending_changes().last().unwrap().clone();
         let pause = Arc::new(tokio::sync::Mutex::new(()));
         let _hold = Arc::clone(&pause).lock_owned().await;
@@ -421,7 +721,7 @@ async fn prune_rechecks_ownership_at_commit() -> TestResult {
     let server = MockServer::start().await;
     serve_inventory(&server, &[]).await;
 
-    let plan = prepare(&home, &server, BundleSelection::All).await?;
+    let plan = prepare(&home, &server, BundleSelection::All(None)).await?;
     let keep = id("keep");
     assert_eq!(
         plan.pending_changes().collect::<HashSet<_>>(),
@@ -494,7 +794,7 @@ async fn backfill_follows_the_current_link_for_a_matching_version() -> TestResul
     std::os::unix::fs::symlink(&original, link.as_path())?;
     serve_inventory(&server, &[plugin("linear")]).await;
 
-    let plan = prepare(&home, &server, BundleSelection::All).await?;
+    let plan = prepare(&home, &server, BundleSelection::All(None)).await?;
     fs::remove_file(link.as_path())?;
     std::os::unix::fs::symlink(&replacement, link.as_path())?;
     let changes = plan.commit(|_| false).await?;
@@ -524,7 +824,7 @@ async fn reconcile_backfills_and_prunes_through_a_symlinked_marketplace() -> Tes
     let server = MockServer::start().await;
     serve_inventory(&server, &[plugin("keep")]).await;
 
-    let plan = prepare(&home, &server, BundleSelection::All).await?;
+    let plan = prepare(&home, &server, BundleSelection::All(None)).await?;
     let changes = plan.commit(|_| false).await?;
     assert_eq!(changes.removed, [id("stale")]);
     assert!(!remote.plugin_base_root(&id("stale")).as_path().exists());
@@ -610,7 +910,7 @@ async fn executor_pages(server: &MockServer, first: &[Value], last: ResponseTemp
 async fn prepare(
     home: &TempDir,
     server: &MockServer,
-    selection: BundleSelection,
+    selection: BundleSelection<'_>,
 ) -> Result<PreparedReconcile, PrepareError> {
     let config = RemotePluginServiceConfig::new(
         format!("{}/backend-api", server.uri()),
@@ -626,7 +926,16 @@ async fn prepare(
 const ALLOW_HTTP: &str = "CODEX_TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS";
 
 fn run_with_loopback_http(test: &str) -> TestResult {
-    let output = std::process::Command::new(std::env::current_exe()?)
+    run_with_download_limit(test, /*limit*/ None)
+}
+
+fn run_with_download_limit(test: &str, limit: Option<&str>) -> TestResult {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.env_remove("CODEX_MAX_PARALLEL_PLUGIN_DOWNLOADS");
+    if let Some(limit) = limit {
+        command.env("CODEX_MAX_PARALLEL_PLUGIN_DOWNLOADS", limit);
+    }
+    let output = command
         .args(["--exact", &format!("reconcile::tests::{test}")])
         .env(ALLOW_HTTP, "1")
         .output()?;

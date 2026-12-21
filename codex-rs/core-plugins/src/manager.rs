@@ -246,8 +246,7 @@ impl PluginsConfigInput {
         self
     }
 
-    /// Shares lazy route-aware connection pools across this input and its clones.
-    /// Runtime mode strips sensitive headers on cross-origin redirects.
+    /// Authenticated requests stay on the configured Plugin Service origin.
     pub fn remote_plugin_service_config(
         &self,
         runtime_auth: Option<(RuntimeAuthSlot, RuntimeAuthMode)>,
@@ -288,7 +287,9 @@ pub enum InstalledPluginSyncSource {
 pub struct EffectivePluginsChange {
     /// Joins this notification to its installed-plugin cache publication in diagnostics.
     pub metadata_change_id: Option<uuid::Uuid>,
-    /// Remote bundles installed or updated by background installed-plugin sync.
+    /// Hook verification alone doesn't change the plugin inventory.
+    pub hook_trust_only: bool,
+    /// Remote bundles installed or checked by background installed-plugin sync.
     pub materialized_remote_plugins: Vec<RemotePluginMaterialization>,
 }
 
@@ -850,6 +851,11 @@ impl PluginsManager {
 
     pub fn auth_manager(&self) -> Arc<AuthManager> {
         Arc::clone(&self.auth_manager)
+    }
+
+    pub fn pending_hook_trust_root(&self, plugin_key: &str) -> Option<AbsolutePathBuf> {
+        let id = PluginId::parse(plugin_key).ok()?;
+        codex_plugin_materialization::reconcile::pending_hook_trust_root(&self.store, &id)
     }
 
     /// Return the version of the materialized remote package matching its catalog identity.
@@ -2081,6 +2087,9 @@ impl PluginsManager {
                     &writer,
                     &config,
                     Some(&auth),
+                    on_effective_plugins_changed
+                        .as_ref()
+                        .map(|_| &config.plugins),
                 )
                 .await;
             match result {
@@ -2096,9 +2105,12 @@ impl PluginsManager {
                     );
                     if let Some(on_effective_plugins_changed) = on_effective_plugins_changed {
                         let change_id = manager.take_pending_runtime_change();
-                        if change_id.is_some() || !outcome.changed_plugins.is_empty() {
+                        let hook_trust_only =
+                            change_id.is_none() && outcome.changed_plugins.is_empty();
+                        if !hook_trust_only || !outcome.materialized_remote_plugins.is_empty() {
                             on_effective_plugins_changed(EffectivePluginsChange {
                                 metadata_change_id: change_id,
+                                hook_trust_only,
                                 materialized_remote_plugins: outcome.materialized_remote_plugins,
                             });
                         }
@@ -2158,7 +2170,12 @@ impl PluginsManager {
     ) -> Result<RemoteInstalledPluginBundleSyncOutcome, RemoteInstalledPluginBundleSyncError> {
         let writer = self.acquire_remote_installed_plugin_sync_guard().await?;
         let (outcome, _) = self
-            .reconcile_remote_installed_plugins_after_acquiring_gate(&writer, config, auth)
+            .reconcile_remote_installed_plugins_after_acquiring_gate(
+                &writer,
+                config,
+                auth,
+                Some(&config.plugins),
+            )
             .await?;
         if let Some(callback) = callback
             && let Some(change_id) = self.take_pending_runtime_change()
@@ -2176,6 +2193,7 @@ impl PluginsManager {
         writer: &RemoteCacheWriter,
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,
+        hook_config: Option<&PluginsConfigToml>,
     ) -> Result<
         (
             RemoteInstalledPluginBundleSyncOutcome,
@@ -2207,10 +2225,17 @@ impl PluginsManager {
                     .collect::<HashMap<_, _>>()
             })
         };
+        let managed_hooks_only = config
+            .config_layer_stack
+            .requirements()
+            .allow_managed_hooks_only
+            .as_ref()
+            .is_some_and(|requirement| requirement.value);
         let result = crate::remote::sync_remote_installed_plugin_bundles_once_with_snapshot(
             writer.clone(),
             &self.remote_plugin_service_config(config),
             auth,
+            hook_config.filter(|_| !managed_hooks_only),
             previous_enabled.as_ref(),
         )
         .await;

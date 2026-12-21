@@ -49,7 +49,6 @@ use crate::context::DeveloperInstructions;
 use crate::context::TurnAborted;
 use crate::environment_selection::EnvironmentConfigOrigin;
 use crate::environment_selection::ThreadEnvironments;
-use crate::environment_selection::TurnEnvironmentState;
 use crate::function_tool::FunctionCallError;
 use crate::hook_mcp_executor::CoreHookMcpExecutor;
 use crate::plugins::plugins_manager_for_config;
@@ -351,6 +350,7 @@ impl StepContext {
                 &[],
             )),
             loaded_agents_md: None,
+            renderer: None,
         })
     }
 
@@ -6509,7 +6509,7 @@ async fn mcp_runtime_keeps_local_backend_without_a_selected_local_environment() 
         .latest_mcp_desired_state(/*auth*/ None, turn.initial_environments.clone())
         .await;
     Arc::make_mut(&mut desired.config).prefer_mxc = true;
-    desired.environments.environments.clear();
+    desired.environments = Default::default();
     let runtime = session.build_mcp_runtime_input(
         &desired,
         crate::mcp::McpRuntimeProjection {
@@ -6792,10 +6792,7 @@ pub(crate) async fn make_session_and_context_with_post_tool_use_hook(
         ..HooksConfig::default()
     });
     session.services.hooks.store(Arc::new(hooks));
-    let TurnEnvironmentState::Ready(environment) = &mut turn.initial_environments.environments[0]
-    else {
-        panic!("primary environment should be ready");
-    };
+    let environment = turn.initial_environments.ready_mut(/*index*/ 0);
     environment.config_mut().environment_hooks = serde_json::from_value(json!({
         "PostToolUse": [{
             "matcher": matcher,
@@ -7890,8 +7887,7 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
         .approval_action(&call_id, &turn_context_mut.sub_id);
     turn_context_mut
         .initial_environments
-        .environments
-        .push(TurnEnvironmentState::Ready(environment));
+        .push_ready(environment);
 
     let registry =
         ToolRegistry::with_handler_for_test(Arc::new(RequestPermissionsHandler::default()));
@@ -7979,11 +7975,7 @@ async fn request_permissions_tool_rejects_invalid_requests(
     Arc::make_mut(&mut turn_context.config)
         .permissions
         .approval_policy = codex_config::Constrained::allow_any(AskForApproval::Never);
-    let TurnEnvironmentState::Ready(environment) =
-        &mut turn_context.initial_environments.environments[0]
-    else {
-        panic!("turn environment should be ready");
-    };
+    let environment = turn_context.initial_environments.ready_mut(/*index*/ 0);
     environment.selection.cwd = PathUri::parse("file:///workspace/%FF").expect("non-UTF8 cwd");
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
@@ -10140,9 +10132,7 @@ async fn capability_roots_require_turn_environment_selection() {
         environment.selection.into_request(),
         std::slice::from_ref(&root),
     );
-    let selected_environments = TurnEnvironmentSnapshot {
-        environments: vec![TurnEnvironmentState::Ready(environment)],
-    };
+    let selected_environments = TurnEnvironmentSnapshot::from_ready([environment]);
 
     let unselected_roots = session
         .resolve_selected_capability_roots_for_step(&TurnEnvironmentSnapshot::default())
@@ -10205,12 +10195,7 @@ async fn conflicting_ready_environment_root_ids_keep_first_location() {
             local_environment.shell.clone(),
         ));
     }
-    let environments = TurnEnvironmentSnapshot {
-        environments: turn_environments
-            .into_iter()
-            .map(TurnEnvironmentState::Ready)
-            .collect(),
-    };
+    let environments = TurnEnvironmentSnapshot::from_ready(turn_environments);
 
     let resolved_roots = session
         .resolve_selected_capability_roots_for_step(&environments)
@@ -10288,7 +10273,7 @@ async fn capability_discovery_uses_environment_permission_profile() {
         use_legacy_landlock: true,
     };
     let environment_id = environment.selection.environment_id.clone();
-    turn_context.initial_environments.environments[0] = TurnEnvironmentState::Ready(environment);
+    *turn_context.initial_environments.ready_mut(/*index*/ 0) = environment;
 
     let (discovery, _) = session
         .executor_capability_discovery_for_step(
@@ -10537,19 +10522,18 @@ async fn record_context_updates_emits_environment_item_for_cwd_changes() {
         .expect("default environment")
         .clone();
     let environment_config = environment.config().clone();
-    current_context.initial_environments.environments[0] =
-        TurnEnvironmentState::Ready(TurnEnvironment::from_attachment(
-            TurnEnvironmentSelection {
-                selected_capability_roots: Default::default(),
-                environment_id: environment.selection.environment_id,
-                cwd: PathUri::from_abs_path(&cwd),
-                workspace_roots: Vec::new(),
-                config: EnvironmentConfigState::Ready(environment_config),
-            },
-            environment.config_origin,
-            environment.attachment,
-            environment.shell,
-        ));
+    *current_context.initial_environments.ready_mut(/*index*/ 0) = TurnEnvironment::from_attachment(
+        TurnEnvironmentSelection {
+            selected_capability_roots: Default::default(),
+            environment_id: environment.selection.environment_id,
+            cwd: PathUri::from_abs_path(&cwd),
+            workspace_roots: Vec::new(),
+            config: EnvironmentConfigState::Ready(environment_config),
+        },
+        environment.config_origin,
+        environment.attachment,
+        environment.shell,
+    );
 
     let update_items =
         record_context_update_items(&session, previous_context, current_context).await;
@@ -10584,8 +10568,7 @@ async fn record_context_updates_use_environment_permission_profile_and_workspace
         .clone();
     previous_environment.config_mut().permission_profile =
         PermissionProfileSnapshot::legacy(PermissionProfile::Disabled);
-    previous_context.initial_environments.environments[0] =
-        TurnEnvironmentState::Ready(previous_environment);
+    *previous_context.initial_environments.ready_mut(/*index*/ 0) = previous_environment;
     let previous_context = Arc::new(previous_context);
     let mut current_context = previous_context
         .with_model(
@@ -10604,19 +10587,18 @@ async fn record_context_updates_use_environment_permission_profile_and_workspace
     environment_config.workspace_roots = vec![PathUri::from_abs_path(&workspace_root)];
     environment_config.permission_profile =
         PermissionProfileSnapshot::legacy(PermissionProfile::workspace_write());
-    current_context.initial_environments.environments[0] =
-        TurnEnvironmentState::Ready(TurnEnvironment::from_attachment(
-            TurnEnvironmentSelection {
-                selected_capability_roots: Default::default(),
-                environment_id: environment.selection.environment_id,
-                cwd,
-                workspace_roots: vec![PathUri::from_abs_path(&workspace_root)],
-                config: EnvironmentConfigState::Ready(environment_config),
-            },
-            environment.config_origin,
-            environment.attachment,
-            environment.shell,
-        ));
+    *current_context.initial_environments.ready_mut(/*index*/ 0) = TurnEnvironment::from_attachment(
+        TurnEnvironmentSelection {
+            selected_capability_roots: Default::default(),
+            environment_id: environment.selection.environment_id,
+            cwd,
+            workspace_roots: vec![PathUri::from_abs_path(&workspace_root)],
+            config: EnvironmentConfigState::Ready(environment_config),
+        },
+        environment.config_origin,
+        environment.attachment,
+        environment.shell,
+    );
 
     let update_items =
         record_context_update_items(&session, previous_context, current_context).await;
@@ -10684,19 +10666,18 @@ async fn record_context_updates_omits_environment_item_when_disabled() {
         .expect("default environment")
         .clone();
     let environment_config = environment.config().clone();
-    current_context.initial_environments.environments[0] =
-        TurnEnvironmentState::Ready(TurnEnvironment::from_attachment(
-            TurnEnvironmentSelection {
-                selected_capability_roots: Default::default(),
-                environment_id: environment.selection.environment_id,
-                cwd: PathUri::from_abs_path(&test_path_buf("/new-repo").abs()),
-                workspace_roots: Vec::new(),
-                config: EnvironmentConfigState::Ready(environment_config),
-            },
-            environment.config_origin,
-            environment.attachment,
-            environment.shell,
-        ));
+    *current_context.initial_environments.ready_mut(/*index*/ 0) = TurnEnvironment::from_attachment(
+        TurnEnvironmentSelection {
+            selected_capability_roots: Default::default(),
+            environment_id: environment.selection.environment_id,
+            cwd: PathUri::from_abs_path(&test_path_buf("/new-repo").abs()),
+            workspace_roots: Vec::new(),
+            config: EnvironmentConfigState::Ready(environment_config),
+        },
+        environment.config_origin,
+        environment.attachment,
+        environment.shell,
+    );
 
     let update_items =
         record_context_update_items(&session, previous_context, current_context).await;
@@ -11223,19 +11204,18 @@ async fn turn_context_item_stores_local_cwd() {
         .clone();
     let cwd = PathUri::parse("file:///C:/windows").expect("Windows cwd URI");
     let environment_config = environment.config().clone();
-    turn_context.initial_environments.environments[0] =
-        TurnEnvironmentState::Ready(TurnEnvironment::new(
-            TurnEnvironmentSelection {
-                selected_capability_roots: Default::default(),
-                environment_id: "remote".to_string(),
-                cwd,
-                workspace_roots: Vec::new(),
-                config: EnvironmentConfigState::Ready(environment_config),
-            },
-            environment.config_origin,
-            Arc::clone(environment.environment()),
-            environment.shell,
-        ));
+    *turn_context.initial_environments.ready_mut(/*index*/ 0) = TurnEnvironment::new(
+        TurnEnvironmentSelection {
+            selected_capability_roots: Default::default(),
+            environment_id: "remote".to_string(),
+            cwd,
+            workspace_roots: Vec::new(),
+            config: EnvironmentConfigState::Ready(environment_config),
+        },
+        environment.config_origin,
+        Arc::clone(environment.environment()),
+        environment.shell,
+    );
 
     #[allow(deprecated)]
     let local_cwd = turn_context.cwd.clone();
@@ -11255,11 +11235,7 @@ async fn turn_context_item_stores_permission_profile() {
 async fn turn_context_item_stores_active_permission_profile() {
     let (_session, mut turn_context) = make_session_and_context().await;
     let active_permission_profile = ActivePermissionProfile::read_only();
-    let TurnEnvironmentState::Ready(environment) =
-        &mut turn_context.initial_environments.environments[0]
-    else {
-        panic!("turn environment should be ready");
-    };
+    let environment = turn_context.initial_environments.ready_mut(/*index*/ 0);
     environment.config_origin = EnvironmentConfigOrigin::Owner;
     environment.config_mut().permission_profile = PermissionProfileSnapshot::active(
         PermissionProfile::read_only(),
@@ -11283,11 +11259,7 @@ async fn turn_context_item_preserves_file_system_restrictions() {
         &file_system_sandbox_policy,
         turn_context.network_sandbox_policy(),
     );
-    let TurnEnvironmentState::Ready(environment) =
-        &mut turn_context.initial_environments.environments[0]
-    else {
-        panic!("turn environment should be ready");
-    };
+    let environment = turn_context.initial_environments.ready_mut(/*index*/ 0);
     environment.config_mut().permission_profile =
         PermissionProfileSnapshot::legacy(permission_profile);
 
@@ -11455,11 +11427,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_permissi
         &file_system_sandbox_policy,
         turn_context.network_sandbox_policy(),
     );
-    let TurnEnvironmentState::Ready(environment) =
-        &mut turn_context.initial_environments.environments[0]
-    else {
-        panic!("turn environment should be ready");
-    };
+    let environment = turn_context.initial_environments.ready_mut(/*index*/ 0);
     environment.config_mut().permission_profile =
         PermissionProfileSnapshot::legacy(permission_profile);
     let rollout_path = attach_thread_persistence(&mut session).await;
@@ -12035,6 +12003,17 @@ impl SessionTask for ExtensionInterruptedTask {
 pub(super) struct HeldStepTask {
     pub(super) kind: TaskKind,
     pub(super) finish: Arc<Notify>,
+}
+
+pub(super) async fn finish_active_task(session: &Session, finish: &Notify) {
+    finish.notify_one();
+    timeout(Duration::from_secs(/*secs*/ 10), async {
+        while session.active_turn.lock().await.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("original task completed");
 }
 
 impl SessionTask for HeldStepTask {
@@ -12883,20 +12862,17 @@ async fn thread_idle_lifecycle_waits_for_trigger_turn_mailbox_work() {
         calls: Arc::clone(&calls),
     }));
     session.services.extensions = Arc::new(builder.build());
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                AgentPath::root(),
-                AgentPath::root(),
-                Vec::new(),
-                "pending trigger".to_string(),
-                /*trigger_turn*/ true,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            AgentPath::root(),
+            AgentPath::root(),
+            Vec::new(),
+            "pending trigger".to_string(),
+            /*trigger_turn*/ true,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     session
         .emit_thread_idle_lifecycle_if_idle(codex_extension_api::ThreadIdleCause::Completed)
@@ -12937,8 +12913,7 @@ async fn queue_only_mailbox_mail_waits_for_next_turn_after_answer_boundary() {
 
     sess.defer_mailbox_delivery_to_next_turn(&tc).await;
     sess.input_queue
-        .enqueue_mailbox_communication(communication.clone().into(), Default::default())
-        .await;
+        .enqueue_mailbox_communication(communication.clone().into(), Default::default());
 
     assert!(
         !sess.has_input_for_sampling(&tc).await.unwrap(),
@@ -12971,19 +12946,17 @@ async fn trigger_turn_mailbox_mail_waits_for_next_turn_after_answer_boundary() {
     .await;
 
     sess.defer_mailbox_delivery_to_next_turn(&tc).await;
-    sess.input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                AgentPath::try_from("/root/worker").expect("worker path should parse"),
-                AgentPath::root(),
-                Vec::new(),
-                "late trigger update".to_string(),
-                /*trigger_turn*/ true,
-            )
-            .into(),
-            Default::default(),
+    sess.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            AgentPath::try_from("/root/worker").expect("worker path should parse"),
+            AgentPath::root(),
+            Vec::new(),
+            "late trigger update".to_string(),
+            /*trigger_turn*/ true,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     assert!(
         !sess.has_input_for_sampling(&tc).await.unwrap(),
@@ -12992,7 +12965,7 @@ async fn trigger_turn_mailbox_mail_waits_for_next_turn_after_answer_boundary() {
 
     sess.abort_all_tasks(TurnAbortReason::Replaced).await;
 
-    assert!(sess.input_queue.has_trigger_turn_mailbox_items().await);
+    assert!(sess.input_queue.has_trigger_turn_mailbox_items());
 }
 
 #[test_case(None; "independent root")]
@@ -13024,16 +12997,14 @@ async fn active_turn_keeps_first_root_when_mail_coalesces(inherited_root: Option
     .into_iter()
     .enumerate()
     {
-        sess.input_queue
-            .enqueue_mailbox_communication(
-                communication.into(),
-                codex_protocol::turn_input::TurnStartOptions {
-                    parent_turn_id: Some(parent_turn_id.to_string()),
-                    root_turn_id: Some(root_turn_id.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await;
+        sess.input_queue.enqueue_mailbox_communication(
+            communication.into(),
+            codex_protocol::turn_input::TurnStartOptions {
+                parent_turn_id: Some(parent_turn_id.to_string()),
+                root_turn_id: Some(root_turn_id.to_string()),
+                ..Default::default()
+            },
+        );
         if index == 0 {
             // The first message is already queued when this independent task
             // starts; the second arrives after its root is established.
@@ -13060,7 +13031,7 @@ async fn active_turn_keeps_first_root_when_mail_coalesces(inherited_root: Option
         tc.turn_metadata_state.root_turn_id().as_deref(),
         Some(inherited_root.unwrap_or(&tc.sub_id))
     );
-    assert!(!sess.input_queue.has_pending_mailbox_items().await);
+    assert!(!sess.input_queue.has_pending_mailbox_items());
 
     sess.abort_all_tasks(TurnAbortReason::Replaced).await;
 }
@@ -13087,8 +13058,7 @@ async fn steered_input_reopens_mailbox_delivery_for_current_turn() {
 
     sess.defer_mailbox_delivery_to_next_turn(&tc).await;
     sess.input_queue
-        .enqueue_mailbox_communication(communication.clone().into(), Default::default())
-        .await;
+        .enqueue_mailbox_communication(communication.clone().into(), Default::default());
     let submission = submit_steer_only(
         &sess,
         vec![ResolvedUserInput::text("follow up".to_string())],
@@ -13137,8 +13107,7 @@ async fn stale_defer_mailbox_delivery_does_not_override_steered_input() {
 
     sess.defer_mailbox_delivery_to_next_turn(&tc).await;
     sess.input_queue
-        .enqueue_mailbox_communication(communication.clone().into(), Default::default())
-        .await;
+        .enqueue_mailbox_communication(communication.clone().into(), Default::default());
     let submission = submit_steer_only(
         &sess,
         vec![ResolvedUserInput::text("follow up".to_string())],
@@ -13189,8 +13158,7 @@ async fn tool_calls_reopen_mailbox_delivery_for_current_turn() {
 
     sess.defer_mailbox_delivery_to_next_turn(&tc).await;
     sess.input_queue
-        .enqueue_mailbox_communication(communication.clone().into(), Default::default())
-        .await;
+        .enqueue_mailbox_communication(communication.clone().into(), Default::default());
 
     let item = ResponseItem::FunctionCall {
         status: None,
