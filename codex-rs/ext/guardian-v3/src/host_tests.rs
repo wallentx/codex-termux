@@ -410,6 +410,8 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     };
 
     append(/*ordinal*/ 1, &release, "before subscription").await?;
+    let post_count = || inbox.post_count.load(Ordering::Relaxed);
+    assert_eq!(post_count(), 0);
     subscribe(&inbox).await?;
     let large = "é".repeat(20_010);
     append(/*ordinal*/ 2, &release, &large).await?;
@@ -429,6 +431,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     subscribe(&root_inbox).await?;
     let revoke = async |channel: &str| append(/*ordinal*/ 3, channel, "stop the release").await;
     revoke(&release).await?;
+    assert_eq!(post_count(), 2);
     host.fail_clock.store(true, Ordering::SeqCst);
     assert!(revoke("audit").await.is_err());
     assert!(audit_only.queued_posts().is_empty());
@@ -451,6 +454,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     assert!(audit_only.queued_posts().is_empty());
     revoke("audit").await?;
     assert!(matches!(audit_only.queued_posts().as_slice(), [(3, _)]));
+    assert_eq!(post_count(), 2);
     assert_eq!(inbox.len(), 2);
     assert_eq!(root_inbox.len(), 0);
     assert_eq!(reloaded_inbox.len(), 0);
@@ -462,6 +466,7 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     assert!(host.notifications.lock().unwrap().is_empty());
 
     let policy = TruncationPolicy::Bytes(64 * 1024);
+    let render = |post: &crate::inbox::InboxPost, text: &str| post.evidence(text, policy);
     let first = json!({"id":{"ordinal":2}, "original":large});
     let next = json!({"id":{"ordinal":3}, "original":"stop the release"});
     let expected = |source| {
@@ -474,13 +479,13 @@ async fn committed_posts_reach_current_subscribers_once_across_channel_retries()
     let replay = [expected(first)?, expected(next)?];
     let first_cost = review_input_tokens(&replay[0]);
     let partial = inbox
-        .read_posts(subscriber, &reader, 0..inbox.len(), policy, first_cost)
+        .read_posts(subscriber, &reader, 0..inbox.len(), first_cost, render)
         .await?;
     assert!(partial.has_more);
     assert_eq!(partial.items, &replay[..1]);
     for range in [0..through, through..inbox.len(), 0..inbox.len()] {
         let inputs = inbox
-            .read_posts(subscriber, &reader, range.clone(), policy, usize::MAX)
+            .read_posts(subscriber, &reader, range.clone(), usize::MAX, render)
             .await?;
         assert!(!inputs.has_more);
         assert_eq!(inputs.items, &replay[range]);
