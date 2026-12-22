@@ -219,7 +219,8 @@ pub struct CodexHarnessMetadata {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compaction_output: bool,
 
-    /// Copied parent user/assistant context must not become child-local authorization.
+    /// Marks copied parent context so Guardian can distinguish it from the child's
+    /// own authorization evidence and hook output.
     /// The serialized field name is retained for compatibility with saved history.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inherited_user_message: bool,
@@ -557,9 +558,11 @@ impl RolloutItem {
     }
 }
 
-/// Host-only data saved with a rollout event to support recovery.
-#[derive(Debug, Clone)]
+/// Host-only data for rollout persistence and recovery.
+#[derive(Debug, Clone, Default)]
 pub struct RolloutEventMetadata {
+    /// Write-time policy only. This flag is never serialized.
+    pub persist_full_mcp_arguments: bool,
     /// Exact audio file identities rejected by the provider for the failed turn.
     pub rejected_audio_file_ids: Vec<String>,
 }
