@@ -50,6 +50,7 @@ use codex_config::types::ApprovalsReviewer;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_config::types::AuthKeyringBackendKind;
 use codex_config::types::History;
+use codex_config::types::ImageGenerationPromptGuidance;
 use codex_config::types::ImageGenerationSettings;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerTransportConfig;
@@ -222,6 +223,8 @@ pub use codex_config::ConstraintError;
 pub use codex_config::ConstraintResult;
 pub use codex_config::LoaderOverrides;
 pub use codex_config::ProjectLayers;
+pub use codex_config::config_toml::NotesToolConfig;
+pub use codex_config::config_toml::RecentNotes;
 pub use codex_network_proxy::NetworkProxyAuditMetadata;
 pub use codex_sandboxing::system_bwrap_warning;
 pub use managed_features::ManagedFeatures;
@@ -250,6 +253,7 @@ pub(crate) use permissions::is_builtin_permission_profile_name;
 pub use permissions::network_proxy_config_from_profile_network;
 pub use permissions::resolve_permission_profile;
 pub(crate) use resolved_permission_profile::PermissionProfileState;
+pub use token_budget_startup::HistoryNotesConfig;
 pub use token_budget_startup::TokenBudgetStartupConfig;
 pub use windows_sandbox_config::PreparedWindowsSandboxConfig;
 use windows_sandbox_config::config_allows_mxc;
@@ -1352,6 +1356,9 @@ pub struct Config {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ToolRegistryConfig {
+    /// Native tool overrides. Omitted choices follow the active model.
+    pub history: Option<bool>,
+    pub notes: NotesToolConfig,
     /// Fail the turn when multiple tools share the same effective name.
     pub error_on_tool_collisions: bool,
     /// Include authoritative tool information in per-turn request metadata.
@@ -1621,12 +1628,21 @@ pub struct TerminalResizeReflowConfig {
 
 impl From<&Config> for ImageGenerationSettings {
     fn from(config: &Config) -> Self {
+        let features = &config.features;
         Self {
             provider: config.model_provider.clone(),
             http_client_factory: config.http_client_factory(),
-            gif_enabled: config.features.image_generation_animation_enabled(),
-            per_environment_context: config.features.enabled(Feature::PerEnvironmentContext),
-            deferred: config.features.defer_image_generation_enabled()
+            gif_enabled: features.image_generation_animation_enabled(),
+            prompt_guidance: match (
+                features.enabled(Feature::ImageGenerationPromptGuidance),
+                features.enabled(Feature::ImageGenerationMinimalRewrite),
+            ) {
+                (false, _) => ImageGenerationPromptGuidance::Control,
+                (true, false) => ImageGenerationPromptGuidance::Contextual,
+                (true, true) => ImageGenerationPromptGuidance::MinimalRewrite,
+            },
+            per_environment_context: features.enabled(Feature::PerEnvironmentContext),
+            deferred: features.defer_image_generation_enabled()
                 && !config
                     .code_mode
                     .excluded_tool_namespaces
@@ -4373,6 +4389,8 @@ impl Config {
         let response_process_mode = cfg.responses.as_ref().and_then(|responses| responses.process_mode);
         let response_process_mode = response_process_mode.unwrap_or_default();
         let tool_registry = ToolRegistryConfig {
+            history: cfg.tools.as_ref().and_then(|tools| tools.history),
+            notes: cfg.tools.as_ref().and_then(|tools| tools.notes).unwrap_or_default(),
             error_on_tool_collisions: cfg
                 .features
                 .as_ref()
