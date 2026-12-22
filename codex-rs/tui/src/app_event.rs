@@ -334,6 +334,9 @@ pub(crate) struct CloudTaskFocus {
     pub(crate) close_dock_id: Option<Uuid>,
 }
 
+pub(crate) type CloudReadRoute =
+    Result<Option<(OriginRequestHandle, std::sync::Weak<()>)>, &'static str>;
+
 pub(crate) struct OriginRequestHandle(pub(crate) codex_app_server_client::AppServerRequestHandle);
 
 impl std::fmt::Debug for OriginRequestHandle {
@@ -594,7 +597,7 @@ pub(crate) enum AppEvent {
         request: uuid::Uuid,
         original_path: codex_app_server_client::AppServerPath,
         path: std::result::Result<codex_utils_path_uri::PathUri, String>,
-        location: Option<crate::markdown_render::SourceLocation>,
+        target: crate::markdown_render::PreviewTarget,
     },
     SidebarDocumentLoaded {
         backend_id: crate::backend_id::BackendId,
@@ -837,12 +840,28 @@ pub(crate) enum AppEvent {
         cloud_environment: Option<codex_app_server_client::SavedEnvironment>,
     },
 
+    /// Resolve a local read after the app has processed any pending submission.
+    ResolveCloudTaskRead {
+        caller: ThreadKey,
+        target: ThreadId,
+        /// A retry after waiting for history must not inherit a new login.
+        cloud_epoch: Option<std::sync::Weak<()>>,
+        reply: tokio::sync::oneshot::Sender<CloudReadRoute>,
+    },
+
     /// Register a tool-created or resumed background thread and its overview metadata.
     DynamicToolThreadStarted {
         backend_id: Option<crate::backend_id::BackendId>,
         thread: Thread,
         task_tools_available: bool,
         registered: tokio::sync::oneshot::Sender<()>,
+    },
+
+    /// Release a failed background resume only if this connection has no other owner.
+    DynamicToolResumeFailed {
+        backend_id: Option<crate::backend_id::BackendId>,
+        thread_id: ThreadId,
+        release: tokio::sync::oneshot::Sender<crate::app_server_session::ResumeLock>,
     },
 
     /// Return a completed client-owned dynamic tool call to app server.
@@ -1009,9 +1028,10 @@ pub(crate) enum AppEvent {
         matches: Vec<FileMatch>,
     },
 
-    /// Same-host task results for the active unified mention query.
+    /// Task results for the active unified mention query, including connected Cloud chats.
     TaskSearchResult {
         thread_id: ThreadId,
+        cloud_epoch: Option<std::sync::Weak<()>>,
         query: String,
         matches: Vec<crate::task_mentions::TaskMention>,
     },

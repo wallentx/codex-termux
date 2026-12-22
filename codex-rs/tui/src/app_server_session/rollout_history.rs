@@ -3,6 +3,7 @@
 use super::AppServerSession;
 use super::AppServerStartedThread;
 use super::HistoryHydrationScope;
+use super::ResumeClaim;
 use super::ResumeModelSettings;
 use super::ThreadHistorySupport;
 use super::ThreadParamsMode;
@@ -365,7 +366,7 @@ impl AppServerSession {
         };
         if self.thread_params_mode().settings_owner() == ThreadSettingsOwner::Client {
             self.thread_tool_transport()
-                .configure_mcp(&mut params.config);
+                .configure_mcp(&mut params.config, Some(thread_id));
         }
         let paginated = self.history_support == ThreadHistorySupport::Paginated;
         let cached_legacy = paginated
@@ -444,6 +445,8 @@ impl AppServerSession {
         }
         let request_id = self.next_request_id();
         let exclude_turns = params.exclude_turns;
+        // A failed background resume may still be releasing this connection's subscription.
+        let mut subscribed = self.resume_locks.for_thread(thread_id).lock_owned().await;
         let resume_response = self
             .request_handle
             .request_typed(ClientRequest::ThreadResume {
@@ -475,6 +478,11 @@ impl AppServerSession {
             }
         };
         // The server subscribed this connection even if we reject the payload.
+        if !self.preparing_saved_chat {
+            *subscribed = ResumeClaim::Foreground;
+        } else if *subscribed == ResumeClaim::Unclaimed {
+            *subscribed = ResumeClaim::SavedChat;
+        }
         if let Some(subscribed) = &mut self.attachment_subscribed {
             *subscribed = true;
         }

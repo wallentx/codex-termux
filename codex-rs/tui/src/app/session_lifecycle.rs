@@ -832,6 +832,9 @@ impl App {
             };
         self.finish_thread_selection(tui, previous_thread_id, thread_id, mode)
             .await;
+        if previous_thread_id != Some(thread_id) {
+            self.refresh_visible_folder(app_server);
+        }
         Ok(())
     }
 
@@ -1285,8 +1288,9 @@ impl App {
                 let thread_id = started.session.thread_id;
                 if started.task_tools_available {
                     app_server.remember_task_tool_thread(thread_id);
-                    self.chat_widget.set_task_mentions_enabled(/*enabled*/ true);
                 }
+                self.chat_widget
+                    .set_task_mentions_enabled(started.task_tools_available);
                 self.startup_events.retain(|event| match event {
                     ThreadBufferedEvent::Notification(notification) => matches!(
                         server_notification_thread_target(notification),

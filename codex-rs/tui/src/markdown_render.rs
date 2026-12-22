@@ -87,9 +87,11 @@ mod inline_directives;
 mod list_spacing;
 mod local_links;
 pub(crate) use local_links::FileLink;
+pub(crate) use local_links::PreviewTarget;
 pub(crate) use local_links::SourceLocation;
 pub(crate) use local_links::is_markdown_file;
 pub(crate) use local_links::sidebar_file_link;
+pub(crate) use local_links::trim_trailing_local_path_separator;
 mod math;
 mod question_preview;
 pub(crate) use question_preview::question_preview;
@@ -117,6 +119,70 @@ mod list_spacing_tests;
 #[path = "markdown_render/task_list_tests.rs"]
 mod task_list_tests;
 pub(crate) use web_links::hide_web_link_destination;
+
+/// Protect standalone displays even when a link or code span prevents typesetting.
+/// Prose such as "echo $$" affects streaming lookahead but must not hide a question.
+#[cfg(test)]
+pub(crate) fn question_math_ranges(input: &str, options: Options) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    if input.contains("$$") || input.contains("\\[") {
+        math::MathMarkdown::scan(
+            input,
+            options,
+            /*width*/ None,
+            /*render_math*/ false,
+            |range| ranges.push(range),
+        );
+    }
+    ranges
+}
+
+/// Markdown that must not be reinterpreted as directives or math, in source order.
+/// Report enclosing tags during the same pass so each caller can use its own
+/// boundaries (e.g. individual list items for question markers).
+pub(crate) fn literal_ranges(
+    input: &str,
+    options: Options,
+    mut on_container: impl FnMut(Tag<'_>, Range<usize>),
+) -> Vec<Range<usize>> {
+    // RefDefs keeps only the first definition per label. All definitions, even
+    // duplicates, are omitted from the event stream, including inside lists.
+    let definition_gap = |start: usize, end: usize| {
+        let mut gap = input.get(start..end)?;
+        // The next text event can omit a leading escape such as the '\' in '\['.
+        // Only protect whole lines, including an unterminated final definition.
+        if end != input.len() {
+            gap = gap.rsplit_once(['\r', '\n'])?.0;
+        }
+        gap.contains("]:").then_some(start..start + gap.len())
+    };
+    let mut literals = Vec::new();
+    let mut covered = 0;
+    for (event, range) in Parser::new_ext(input, options).into_offset_iter() {
+        // Only lists and quotes can contain definitions. Other blocks cover
+        // even source the parser omits, such as extra cells in a table row.
+        let (start, end) = match event {
+            Event::Start(Tag::List(_) | Tag::Item | Tag::BlockQuote) => (range.start, range.start),
+            Event::End(_) => (range.end, range.end),
+            _ => (range.start, range.end),
+        };
+        literals.extend(definition_gap(covered, start));
+        covered = covered.max(end);
+        match event {
+            Event::Code(_)
+            | Event::Html(_)
+            | Event::InlineHtml(_)
+            | Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => {
+                literals.push(range);
+            }
+            Event::Start(tag) => on_container(tag, range),
+            _ => {}
+        }
+    }
+    literals.extend(definition_gap(covered, input.len()));
+    literals.sort_unstable_by_key(|range| range.start);
+    literals
+}
 
 /// Find file destinations in source order, including Codex file citations.
 pub(crate) fn file_links(input: &str, cwd: Option<&Path>) -> Vec<FileLink> {
@@ -150,6 +216,7 @@ pub(crate) fn file_links(input: &str, cwd: Option<&Path>) -> Vec<FileLink> {
             _ => {}
         }
     }
+    links.retain(|link| link.target() != PreviewTarget::Folder);
     links
 }
 

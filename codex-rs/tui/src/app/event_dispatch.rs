@@ -144,7 +144,13 @@ impl App {
         }
         if self.reconnect.offline
             && self.selected_backend_id() == app_server.backend_id()
-            && matches!(&event, AppEvent::DynamicToolThreadStarted { .. } | AppEvent::TaskToolsAvailable { .. })
+            && matches!(
+                &event,
+                AppEvent::DynamicToolThreadStarted { .. }
+                    | AppEvent::DynamicToolResumeFailed { .. }
+                    | AppEvent::ResolveCloudTaskRead { .. }
+                    | AppEvent::TaskToolsAvailable { .. }
+            )
         {
             return Ok(Dispatch::Done(AppRunControl::Continue));
         }
@@ -235,6 +241,8 @@ impl App {
                     | AppEvent::UserVerificationFinished { .. }
                     | AppEvent::DynamicToolCallCompleted { .. }
                     | AppEvent::DynamicToolThreadStarted { .. }
+                    | AppEvent::DynamicToolResumeFailed { .. }
+                    | AppEvent::ResolveCloudTaskRead { .. }
                     | AppEvent::TaskToolsAvailable { .. }
                     | AppEvent::ThreadTitleStarted { .. }
                     | AppEvent::GeneratedThreadTitle { .. }
@@ -505,6 +513,31 @@ impl App {
                         )),
                     }
                 }
+            }
+            AppEvent::DynamicToolResumeFailed { backend_id, thread_id, release } => {
+                let key = app_server.backend_id().thread(thread_id);
+                // A selected side chat or root can be replay-only. Prefer the
+                // channel's attachment state once the view has a channel.
+                let live = match self.threads.thread_event_channels.get(&thread_id) {
+                    Some(channel) => channel.attachment() == ThreadEventAttachment::Live
+                        && channel.backend_id.is_none_or(|owner| owner == key.backend_id)
+                        && !self.saved_openings.created_channel(key, channel),
+                    None => self.root_thread_id() == Some(thread_id)
+                        || self.threads.side_threads.contains_key(&thread_id)
+                        || self.thread_views.get(key).is_some(),
+                };
+                if backend_id.is_none_or(|owner| owner == key.backend_id)
+                    && !live
+                    && !self.threads.parked_stores.contains_key(&key)
+                    && !self.threads.overview.dispatched_requests.contains_key(&thread_id)
+                {
+                    // The worker waits for any in-flight foreground attempt.
+                    // Never block the event loop on a resume or unsubscribe.
+                    let _ = release.send(app_server.resume_locks.for_thread(thread_id));
+                }
+            }
+            AppEvent::ResolveCloudTaskRead { caller, target, cloud_epoch, reply } => {
+                self.resolve_cloud_task_read(app_server, caller, target, cloud_epoch, reply);
             }
             AppEvent::DynamicToolThreadStarted {
                 backend_id, thread,
@@ -1311,13 +1344,15 @@ impl App {
             }
             AppEvent::TaskSearchResult {
                 thread_id,
+                cloud_epoch,
                 query,
                 matches,
             } => {
                 if self.active_thread_id() == Some(thread_id)
-                    && app_server.task_tools_available(thread_id)
+                    && self.chat_widget.task_mentions_enabled()
+                    && cloud_epoch.as_ref().is_none_or(|epoch| epoch.strong_count() > 0)
                 {
-                    self.chat_widget.on_task_search_result(&query, matches);
+                    self.chat_widget.on_task_search_result(Some(&query), cloud_epoch.is_some(), matches);
                 }
             }
             AppEvent::RefreshRateLimits { origin } => {
@@ -2080,7 +2115,7 @@ impl App {
                     && doc.backend == backend_id
                 {
                     let snapshot = model_load && doc.model_loading() && app_server.backend_id() == backend_id;
-                    if snapshot || doc.watch.as_ref().is_some_and(|(id, _)| *id == request) {
+                    if snapshot || doc.watch.as_ref().is_some_and(|watch| watch.request == request) {
                         doc.path_actions.set_local_file(local_file.map(|file| file.for_preview(&result)));
                         doc.loaded(result);
                         tui.frame_requester().schedule_frame();

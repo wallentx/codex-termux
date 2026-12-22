@@ -2,6 +2,8 @@
 mod archived_thread_tests;
 #[path = "cloud_rows_tests.rs"]
 mod cloud_rows;
+#[path = "dynamic_tool_test_support.rs"]
+mod dynamic_tool_test_support;
 
 use super::realtime_requests::test_agent_message;
 use super::realtime_requests::test_user_message;
@@ -4402,15 +4404,30 @@ async fn conventional_steer_defers_review_and_holds_a_lost_reply() -> Result<()>
         );
         app.chat_widget.apply_external_edit("first".into());
         app.chat_widget.handle_key_event(KeyCode::Enter.into());
-        let op = next_user_turn_op(&mut ops);
+        let mut op = next_user_turn_op(&mut ops);
         let Op::UserTurn {
             client_user_message_id,
+            selected_cloud_threads,
             items,
             ..
-        } = &op
+        } = &mut op
         else {
             unreachable!();
         };
+        // A held steer and an unbound link cannot authorize a Cloud read.
+        let target = ThreadId::new();
+        selected_cloud_threads.push(target);
+        let pasted = ThreadId::new();
+        let link = format!("[@plan](thread://cloud/{target})");
+        let span = codex_app_server_protocol::ByteRange {
+            start: 0,
+            end: link.len(),
+        };
+        let selected = codex_app_server_protocol::TextElement::new(span, Some("@plan".into()));
+        items.push(UserInput::Text {
+            text: format!("{link} [@pasted](thread://cloud/{pasted})"),
+            text_elements: vec![selected],
+        });
         let (client_id, input) = (Some(client_user_message_id.clone()), items.clone());
         if review_active {
             app.chat_widget.apply_external_edit("second".into());
@@ -4458,6 +4475,8 @@ async fn conventional_steer_defers_review_and_holds_a_lost_reply() -> Result<()>
             }
         });
         result?;
+        let store = Arc::clone(&app.ensure_thread_channel(id).store);
+        assert!(!store.lock().await.cloud_reads.contains(target));
         if review_active {
             assert_eq!(
                 app.chat_widget.queued_user_message_texts(),
@@ -4473,23 +4492,35 @@ async fn conventional_steer_defers_review_and_holds_a_lost_reply() -> Result<()>
                 /*replay_kind*/ None,
             );
             assert_eq!(app.chat_widget.composer_text_with_pending(), "");
-            for client_id in [None, client_id] {
-                let confirmed = client_id.is_some();
+            for received in [
+                None,
+                Some(uuid::Uuid::new_v4().to_string()),
+                client_id.clone(),
+            ] {
+                let confirmed = received == client_id;
                 assert_eq!(app.chat_widget.queued_user_message_texts(), ["first"]);
-                app.chat_widget.handle_server_notification(
+                let user_message_completed =
                     ServerNotification::ItemCompleted(ItemCompletedNotification::new(
                         id.to_string(),
                         turn_id.into(),
                         ThreadItemPayload::UserMessage {
-                            id: format!("user-item-{confirmed}"),
-                            client_id,
+                            id: format!("user-item-{received:?}"),
+                            client_id: received,
                             content: input.clone(),
                         },
                         /*started_at_ms*/ None,
                         /*completed_at_ms*/ 1,
-                    )),
-                    /*replay_kind*/ None,
-                );
+                    ));
+                let mut history = store.lock().await;
+                history.attachment_prefix = Some(history.buffer.len());
+                history.push_notification_ref(&user_message_completed);
+                assert_eq!(history.cloud_reads.contains(target), confirmed);
+                history.set_turns(Vec::new());
+                history.rebase_buffer_after_session_refresh();
+                assert_eq!(history.cloud_reads.contains(target), confirmed);
+                assert!(!history.cloud_reads.contains(pasted));
+                app.chat_widget
+                    .handle_server_notification(user_message_completed, /*replay_kind*/ None);
             }
             assert!(app.chat_widget.queued_user_message_texts().is_empty());
         }
@@ -4714,6 +4745,7 @@ async fn daybreak_command_persists_and_confirms_each_selection() -> Result<()> {
     model.model = app.chat_widget.current_model().to_string();
     model.available_access_programs = Some(ModelAccessPrograms {
         daybreak_availability: Default::default(),
+        has_unknown_cyber_programs: false,
         cyber: vec![
             CyberAccessProgram::Standard,
             CyberAccessProgram::DaybreakBlue,
@@ -4723,6 +4755,7 @@ async fn daybreak_command_persists_and_confirms_each_selection() -> Result<()> {
     unsupported_model.model = "standard-only".into();
     unsupported_model.available_access_programs = Some(ModelAccessPrograms {
         daybreak_availability: Default::default(),
+        has_unknown_cyber_programs: false,
         cyber: vec![CyberAccessProgram::Standard],
     });
     app.chat_widget
@@ -4821,6 +4854,7 @@ async fn daybreak_command_persists_and_confirms_each_selection() -> Result<()> {
             available_access_programs: Some(ModelAccessPrograms {
                 cyber,
                 daybreak_availability: Default::default(),
+                has_unknown_cyber_programs: false,
             }),
             ..models[0].clone()
         });
@@ -5171,6 +5205,7 @@ pub(super) enum HistoryCapabilities {
     ThreadStartWhileShuttingDown,
     ThreadStartDuringLegacyShutdown,
     ConfigReadUnsupported(i64),
+    MissingDaybreakMetadata,
     ConfigReadFails,
     ConfigRequirementsReadFails,
     LegacyRateLimits,
@@ -5664,6 +5699,15 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                                     | ClientRequest::ThreadFork { .. }
                             ) || matches!(&request, ClientRequest::ThreadRead { params, .. } if params.include_turns);
                             let mut result = embedded.request(request).await?;
+                            if history_capabilities == HistoryCapabilities::MissingDaybreakMetadata
+                                && let Ok(value) = &mut result
+                                && let Some(thread) = value
+                                    .get_mut("thread")
+                                    .and_then(serde_json::Value::as_object_mut)
+                            {
+                                thread.remove("daybreakEnabled");
+                                thread.remove("daybreakProgramPropagationEnrolled");
+                            }
                             if returning_thread
                                 && let HistoryCapabilities::MismatchedThreadId(id) =
                                     history_capabilities
@@ -6422,50 +6466,6 @@ async fn delete_current_thread_navigates_only_after_success() -> Result<()> {
     Ok(())
 }
 
-fn spawn_approved_task_tool_call(
-    app: &App,
-    app_server: &AppServerSession,
-    request_id: AppServerRequestId,
-    params: codex_app_server_protocol::DynamicToolCallParams,
-) {
-    let request_handle = app_server.request_handle();
-    let backend_id = app_server.backend_id();
-    let generation = uuid::Uuid::new_v4();
-    let app_event_tx = app.app_event_tx.for_backend(backend_id);
-    let status_updates = app.dynamic_tool_status_updates.subscribe();
-    let mut thread_start_params = crate::app_server_session::thread_start_params_from_config(
-        crate::app_server_session::LaunchOverrides::for_session(
-            &app.config,
-            app_server.thread_params_mode(),
-        ),
-        &app.config,
-        app_server.thread_params_mode(),
-        app_server.remote_cwd_override(),
-        /*session_start_source*/ None,
-    );
-    app_server
-        .thread_tool_transport()
-        .configure(&mut thread_start_params);
-    let features = app.config.features.get().clone();
-    tokio::spawn(async move {
-        let response = crate::dynamic_tools::execute(
-            request_handle,
-            params,
-            thread_start_params,
-            features,
-            status_updates,
-            Some(&app_event_tx),
-        )
-        .await;
-        app_event_tx.send(AppEvent::DynamicToolCallCompleted {
-            backend_id,
-            generation,
-            request_id,
-            response,
-        });
-    });
-}
-
 #[tokio::test]
 async fn external_transport_registers_dynamic_tools_and_finds_task_mentions() -> Result<()> {
     let (app, _codex_home) = make_history_test_app().await?;
@@ -6553,7 +6553,8 @@ async fn external_transport_registers_dynamic_tools_and_finds_task_mentions() ->
 
     let handle = restarted_app_server.request_handle();
     restarted_app_server.task_search.spawn(
-        handle,
+        vec![handle],
+        Arc::downgrade(&app.backend_registry.cloud_task_epoch),
         "bbd".to_string(),
         startup.session.thread_id,
         app.config.cwd.to_path_buf(),
@@ -6987,7 +6988,7 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths() 
 
 async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_scenario()
 -> Result<()> {
-    let (mut app, events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     // Invalid optional worktree settings must preserve both daemon start paths.
     let codex_home = tempdir()?;
     app.config.codex_home = codex_home.path().to_path_buf().abs();
@@ -7003,11 +7004,13 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
         /*failed_thread_name*/ None,
     ))
     .await?;
+    let sender = app.app_event_tx.for_backend(app_server.backend_id());
+    app.backend_registry.cloud_task_routing = sender.cloud_task_routing.clone();
     Box::pin(app_server.start_dynamic_tool_mcp(
         app.config.clone(),
         /*source_config*/ Default::default(),
         /*workspace_enabled*/ false,
-        app.app_event_tx.clone(),
+        sender,
         app.dynamic_tool_status_updates.clone(),
     ))
     .await?;
@@ -7083,6 +7086,15 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
         }
     }
 
+    let server_config =
+        |params: &serde_json::Value| params["config"]["mcp_servers.codex_tui"].clone();
+    let token = |params: &serde_json::Value| {
+        server_config(params)["http_headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(token(&starts[0]) != token(&starts[1]));
     let mcp_url = starts[0]["config"]["mcp_servers.codex_tui"]["url"]
         .as_str()
         .expect("MCP server URL");
@@ -7111,10 +7123,7 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
     let resumed = recorded_params(&requests, "thread/resume")
         .pop()
         .expect("resumed task request");
-    assert_eq!(
-        resumed["config"]["mcp_servers.codex_tui"],
-        starts[0]["config"]["mcp_servers.codex_tui"]
-    );
+    assert!(token(&resumed) != token(&starts[0]));
     let mut attachment = app_server.attachment_view(delegation_source);
     Box::pin(attachment.resume_thread(
         &app.local_settings,
@@ -7126,28 +7135,19 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
     let reattached = recorded_params(&requests, "thread/resume")
         .pop()
         .expect("reattached task request");
-    assert_eq!(
-        reattached["config"]["mcp_servers.codex_tui"],
-        starts[0]["config"]["mcp_servers.codex_tui"]
-    );
+    assert!(server_config(&reattached) == server_config(&resumed));
     Box::pin(app_server.fork_thread(&app.local_settings, app.config.clone(), delegation_source))
         .await?;
     let forked = recorded_params(&requests, "thread/fork")
         .pop()
         .expect("forked task request");
-    assert_eq!(
-        forked["config"]["mcp_servers.codex_tui"],
-        starts[0]["config"]["mcp_servers.codex_tui"]
-    );
-    let authorization =
-        starts[0]["config"]["mcp_servers.codex_tui"]["http_headers"]["Authorization"]
-            .as_str()
-            .expect("MCP bearer token");
+    assert!(token(&forked) != token(&resumed));
+    let authorization = token(&resumed);
     let client = codex_http_client::HttpClientBuilder::new().build_direct()?;
-    let call_tool = |id: u32, tool: &'static str, arguments: serde_json::Value| {
+    let call_as = |id: u32, caller: ThreadId, tool: &'static str, arguments: serde_json::Value| {
         client
             .post(mcp_url)
-            .header("Authorization", authorization)
+            .header("Authorization", &authorization)
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", "2026-07-28")
             .header("MCP-Method", "tools/call")
@@ -7160,13 +7160,61 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
                     "name": tool,
                     "arguments": arguments,
                     "_meta": {
-                        "threadId": delegation_source,
+                        "threadId": caller,
                         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                         "io.modelcontextprotocol/clientCapabilities": {}
                     }
                 }
             }))
     };
+    // The credential belongs to delegation_source. Claiming the other legitimate
+    // local caller in MCP metadata must fail before the app looks up its grants.
+    let forged = call_as(
+        4,
+        thread_id,
+        "read_thread",
+        serde_json::json!({"threadId": startup.session.thread_id}),
+    )
+    .send()
+    .await?
+    .text()
+    .await?;
+    assert!(forged.contains("Unverified task caller"), "{forged}");
+    let call_tool = |id, tool, arguments| call_as(id, delegation_source, tool, arguments);
+    let valid = call_tool(5, "read_thread", serde_json::json!({"threadId": thread_id}))
+        .send()
+        .await?
+        .text()
+        .await?;
+    assert!(valid.contains("schemaVersion"), "{valid}");
+    // The UI loop isn't draining events (as when an external editor has focus).
+    // A local-only read must not enqueue a Cloud lookup and wait for its timeout.
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::ResolveCloudTaskRead { .. }))
+    );
+    let (cloud, _commands, _inbox) = crate::app::agents_overview::tests::overview_session_stub(
+        crate::backend_id::BackendId::new(),
+        crate::ThreadParamsMode::Cloud,
+    );
+    app.backend_registry.connect(&cloud);
+    let read = call_tool(6, "read_thread", serde_json::json!({"threadId": thread_id})).send();
+    let (response, ()) = tokio::join!(read, async {
+        let Some(AppEvent::ResolveCloudTaskRead {
+            caller,
+            target,
+            reply,
+            ..
+        }) = events.recv().await
+        else {
+            panic!("expected routing after discovery");
+        };
+        assert_eq!(caller, app_server.backend_id().thread(delegation_source));
+        assert_eq!(target, thread_id);
+        assert!(reply.send(Ok(None)).is_ok());
+    });
+    assert!(response?.text().await?.contains("schemaVersion"));
+    app.backend_registry.disconnect(cloud.backend_id());
     let transport = app_server.thread_tool_transport();
     let crate::dynamic_tools_mcp::ThreadToolTransport::Mcp(tool_server) = &transport else {
         panic!("expected the daemon task-tool bridge");
@@ -7249,10 +7297,7 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
         .expect("MCP child thread/start request");
     assert_eq!(child["dynamicTools"], serde_json::Value::Null);
     assert!(child["config"]["web_search"].is_null());
-    assert_eq!(
-        child["config"]["mcp_servers.codex_tui"],
-        starts[0]["config"]["mcp_servers.codex_tui"]
-    );
+    assert!(token(&child) != authorization);
     // Fork another task: this synthetic MCP call has no active turn to cut before.
     let fork_source =
         create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "Task to fork")?;
@@ -7293,10 +7338,7 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
     let forked = recorded_params(&requests, "thread/fork")
         .pop()
         .expect("MCP-created fork request");
-    assert_eq!(
-        forked["config"]["mcp_servers.codex_tui"],
-        starts[0]["config"]["mcp_servers.codex_tui"]
-    );
+    assert!(token(&forked) != authorization && token(&forked) != token(&child));
 
     app_server.shutdown().await?;
     proxy.await??;
@@ -7467,24 +7509,53 @@ async fn dynamic_tool_requests_ignore_other_namespaces_and_dispatch_tui_namespac
     use codex_app_server_protocol::AuthMode::ApiKey;
     use codex_app_server_protocol::AuthMode::Chatgpt;
 
+    let on = Some(true);
+    let blue = Some("daybreakBlue");
     for (
         rollout_enabled,
         auth_mode,
         api_key_cyber_access_programs,
+        configured_daybreak,
         history_capabilities,
         expected_program,
     ) in [
-        (true, Chatgpt, false, Current, Some("daybreakBlue")),
-        (false, Chatgpt, false, Current, None),
-        (true, ApiKey, false, Current, None),
-        (true, ApiKey, true, Current, Some("daybreakBlue")),
-        (true, Chatgpt, false, ConfigReadUnsupported(-32601), None),
-        (true, Chatgpt, false, ConfigReadUnsupported(-32600), None),
+        (true, Chatgpt, false, on, Current, blue),
+        (true, Chatgpt, false, None, Current, blue),
+        (false, Chatgpt, false, on, Current, None),
+        (true, ApiKey, false, on, Current, None),
+        (true, ApiKey, true, on, Current, blue),
+        (true, ApiKey, false, None, Current, None),
+        (true, ApiKey, true, None, Current, None),
+        (
+            true,
+            Chatgpt,
+            false,
+            on,
+            ConfigReadUnsupported(-32601),
+            None,
+        ),
+        (
+            true,
+            Chatgpt,
+            false,
+            on,
+            ConfigReadUnsupported(-32600),
+            None,
+        ),
+        (
+            true,
+            Chatgpt,
+            false,
+            None,
+            HistoryCapabilities::MissingDaybreakMetadata,
+            None,
+        ),
     ] {
         boxed_future!(check_dynamic_tool_requests(
             rollout_enabled,
             auth_mode,
             api_key_cyber_access_programs,
+            configured_daybreak,
             history_capabilities,
             expected_program,
         ))
@@ -7497,6 +7568,7 @@ async fn check_dynamic_tool_requests(
     rollout_enabled: bool,
     auth_mode: codex_app_server_protocol::AuthMode,
     api_key_cyber_access_programs: bool,
+    configured_daybreak: Option<bool>,
     history_capabilities: HistoryCapabilities,
     expected_program: Option<&str>,
 ) -> Result<()> {
@@ -7517,16 +7589,20 @@ async fn check_dynamic_tool_requests(
         model.available_access_programs =
             Some(codex_protocol::openai_models::ModelAccessPrograms {
                 daybreak_availability: Default::default(),
+                has_unknown_cyber_programs: false,
                 cyber: vec![codex_protocol::turn_input::CyberAccessProgram::DaybreakBlue],
             });
     }
     let catalog_path = codex_home.path().join("models.json");
     std::fs::write(&catalog_path, serde_json::to_vec(&catalog)?)?;
     // The server's target-thread config may differ from the launching TUI's defaults.
+    let daybreak = configured_daybreak
+        .map(|enabled| format!("daybreak = {enabled}\n"))
+        .unwrap_or_default();
     std::fs::write(
         codex_home.path().join("config.toml"),
         format!(
-            "daybreak = true\nmodel_catalog_json = {:?}\nchatgpt_base_url = {backend_url:?}\ncli_auth_credentials_store = \"file\"\nopenai_base_url = {api_url:?}\nfeatures.cli_daybreak = {rollout_enabled}\nfeatures.api_key_cyber_access_programs = {api_key_cyber_access_programs}\n",
+            "{daybreak}model_catalog_json = {:?}\nchatgpt_base_url = {backend_url:?}\ncli_auth_credentials_store = \"file\"\nopenai_base_url = {api_url:?}\nfeatures.cli_daybreak = {rollout_enabled}\nfeatures.api_key_cyber_access_programs = {api_key_cyber_access_programs}\n",
             catalog_path.display().to_string()
         ),
     )?;
@@ -7773,7 +7849,7 @@ async fn check_dynamic_tool_requests(
     } else {
         serde_json::to_value(source_settings.sandbox)?
     };
-    spawn_approved_task_tool_call(
+    dynamic_tool_test_support::spawn_approved_task_tool_call(
         &app,
         &app_server,
         AppServerRequestId::Integer(103),
@@ -7857,8 +7933,7 @@ async fn check_dynamic_tool_requests(
     assert_eq!(
         recorded_params(&requests, "thread/start").last().unwrap()["daybreakEnabled"],
         serde_json::json!(
-            (rollout_enabled && history_capabilities == HistoryCapabilities::Current)
-                .then_some(true)
+            configured_daybreak.filter(|_| rollout_enabled && history_capabilities == HistoryCapabilities::Current)
         )
     );
     assert_eq!(
@@ -7909,12 +7984,23 @@ async fn check_dynamic_tool_requests(
 
     let config_path = codex_home.path().join("config.toml");
     let config = std::fs::read_to_string(&config_path)?;
-    std::fs::write(
-        &config_path,
-        config.replace("daybreak = true", "daybreak = false"),
-    )?;
+    if configured_daybreak.is_some() {
+        std::fs::write(
+            &config_path,
+            config.replacen("daybreak = true", "daybreak = false", 1),
+        )?;
+    } else if auth_mode == codex_app_server_protocol::AuthMode::ApiKey {
+        // Refreshed settings can advertise forwarding on a running session that started without it.
+        std::fs::write(
+            &config_path,
+            config.replace(
+                "features.api_key_cyber_access_programs = false",
+                "features.api_key_cyber_access_programs = true",
+            ),
+        )?;
+    }
 
-    spawn_approved_task_tool_call(
+    dynamic_tool_test_support::spawn_approved_task_tool_call(
         &app,
         &app_server,
         AppServerRequestId::Integer(104),
@@ -8501,7 +8587,7 @@ async fn remote_legacy_history_start_negotiates_once_for_resume_and_fork() -> Re
         codex_app_server_protocol::ThreadStartParams::default(),
         app.config.features.get().clone(),
         status_updates,
-        /*app_event_tx*/ None,
+        /*origin*/ None,
     )
     .await;
     assert!(response.success, "{response:?}");

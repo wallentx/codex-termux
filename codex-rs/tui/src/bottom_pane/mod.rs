@@ -584,16 +584,21 @@ impl BottomPane {
         self.request_redraw();
     }
 
+    pub(crate) fn restart_open_search(&self) {
+        self.composer.restart_open_search();
+    }
+
     pub(crate) fn task_mentions_enabled(&self) -> bool {
         self.composer.task_mentions_enabled()
     }
 
     pub(crate) fn on_task_search_result(
         &mut self,
-        query: &str,
+        query: Option<&str>,
+        cloud: bool,
         matches: Vec<crate::task_mentions::TaskMention>,
     ) {
-        self.composer.on_task_search_result(query, matches);
+        self.composer.on_task_search_result(query, cloud, matches);
         self.request_redraw();
     }
 
@@ -2269,7 +2274,12 @@ impl BottomPane {
         let reported_repeats_only = match suppression {
             ActivationKeySuppression::ViewTransition => self.enhanced_keys_supported,
             ActivationKeySuppression::ReportedRepeats => true,
-            ActivationKeySuppression::PressOnlyFallback => self.reports_key_releases(),
+            ActivationKeySuppression::PressOnlyFallback => {
+                // Enhanced terminals can still send held Enter and Backspace as plain CR and DEL.
+                self.reports_key_releases()
+                    && key != key_hint::plain(KeyCode::Enter)
+                    && key != key_hint::plain(KeyCode::Backspace)
+            }
         };
         self.view_transition_key_guard = Some(ActivationKeyGuard::new_at(
             key,
@@ -2907,13 +2917,12 @@ impl BottomPane {
             // Clip spacing and hints before activity and previews when the composer is tall.
             let above_composer = if let Some(gap) = options.composer_gap {
                 let mut column = FlexRenderable::new();
-                // A working tip uses the spare row in the activity block. This keeps
-                // the block the same height as the completion summary that replaces it.
-                if has_status_or_footer && working_tip.is_none() {
+                if has_status_or_footer {
                     column.push(/*flex*/ 1, RenderableItem::Owned("".into()));
                 }
                 column.push(/*flex*/ 0, RenderableItem::Owned(activity));
-                if !options.question_preview {
+                // A working tip takes the gap below the status, keeping the row above it blank.
+                if !options.question_preview && working_tip.is_none() {
                     column.push(/*flex*/ 1, RenderableItem::Borrowed(gap));
                 }
                 column.into()

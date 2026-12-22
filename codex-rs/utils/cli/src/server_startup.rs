@@ -8,6 +8,19 @@ use toml::Value;
 
 #[derive(clap::Args, Debug, Default, PartialEq)]
 pub struct ServerStartupOptions {
+    /// Select where this server stores primary Codex account credentials.
+    ///
+    /// Managed storage requirements take precedence, including for ephemeral storage.
+    /// In local development builds, auto uses file storage.
+    #[arg(long, value_name = "STORE", value_parser = credential_stores())]
+    auth_credentials_store: Option<String>,
+
+    /// Select a built-in or locally configured model provider at server startup.
+    ///
+    /// A provider required by managed policy takes precedence.
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    model_provider: Option<String>,
+
     /// Load the model catalog from a JSON file.
     ///
     /// Relative paths resolve from the server's launch directory.
@@ -24,6 +37,20 @@ pub struct ServerStartupOptions {
     /// Directory for this server's SQLite logs.
     #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath, value_parser = startup_path)]
     log_dir: Option<String>,
+}
+
+fn is_local_dev_build() -> bool {
+    env!("CARGO_PKG_VERSION") == "0.0.0"
+}
+
+// Core redirects keyring storage to a file in development builds. Only offer
+// an explicit keyring selection when the server can honor it.
+fn credential_stores() -> clap::builder::PossibleValuesParser {
+    if is_local_dev_build() {
+        clap::builder::PossibleValuesParser::new(["file", "auto", "ephemeral"])
+    } else {
+        clap::builder::PossibleValuesParser::new(["file", "keyring", "auto", "ephemeral"])
+    }
 }
 
 // Resolve once, before the server handles requests with different working directories.
@@ -62,6 +89,21 @@ impl ServerStartupOptions {
                  For a trusted project's threads, set model_catalog_json in its .codex/config.toml \
                  instead (paths are relative to .codex). By default, model/list uses the launch catalog",
                 self.model_catalog_file.map(Value::String),
+            ),
+            (
+                "model_provider",
+                "--model-provider <ID>",
+                self.model_provider.map(Value::String),
+            ),
+            (
+                "cli_auth_credentials_store",
+                if is_local_dev_build() {
+                    "--auth-credentials-store <STORE>. In this development build, \
+                     --auth-credentials-store file preserves the file fallback for keyring"
+                } else {
+                    "--auth-credentials-store <STORE>"
+                },
+                self.auth_credentials_store.map(Value::String),
             ),
         ]
     }
@@ -131,9 +173,17 @@ impl OverrideUsage {
                 } else {
                     ""
                 };
+                let config_hint = if key == "model_catalog_json" {
+                    "config.toml. A trusted project's catalog takes precedence over --profile NAME. \
+                     To override that catalog, keep using -c for now."
+                } else {
+                    "config.toml on the client or server that uses it. Restart a shared server \
+                     after changing its startup settings. For a separate local launch, use a \
+                     named profile (--profile NAME)."
+                };
                 let _ = writeln!(
                     std::io::stderr(),
-                    "Warning: -c/--config for {key} is deprecated. Set {key} in config.toml.{path_hint}"
+                    "Warning: -c/--config for {key} is deprecated. Set {key} in {config_hint}{path_hint}"
                 );
             }
         }
