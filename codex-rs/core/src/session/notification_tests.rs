@@ -74,14 +74,7 @@ async fn forwarded_mcp_progress_uses_the_parent_turn_while_history_is_busy() {
 async fn task_finish_preserves_notification_budget_and_queued_user_input() {
     let (session, turn, _rx) = make_session_and_context_with_rx().await;
     session
-        .spawn_task(
-            Arc::clone(&turn),
-            Vec::new(),
-            NeverEndingTask {
-                kind: TaskKind::Regular,
-                listen_to_cancellation_token: false,
-            },
-        )
+        .spawn_uncooperative_turn(Arc::clone(&turn), Vec::new())
         .await;
     let text = "notification diagnostic line\n".repeat(500);
     let notification = |text| ResponseItem::CustomToolCallOutput {
@@ -115,9 +108,9 @@ async fn task_finish_preserves_notification_budget_and_queued_user_input() {
 
     // Stall recording the first batch, then inject while finalization is in progress.
     let state = session.state.lock().await;
-    let finish = session.on_task_finished(Arc::clone(&turn), /*task_result*/ Ok(None));
+    let finish = session.try_finish_turn(Arc::clone(&turn), Ok(None), /*can_continue*/ false);
     let late = vec![notification("late notification".to_string())];
-    tokio::join!(finish, async {
+    let _ = tokio::join!(finish, async {
         while !session
             .active_turn
             .lock()

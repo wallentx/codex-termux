@@ -7,6 +7,7 @@ mod user_shell;
 mod worker;
 
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -35,7 +36,6 @@ use crate::session::InputQueueEntry;
 use crate::session::SamplingInterrupt;
 use crate::session::TurnInput;
 use crate::session::session::Session;
-use crate::session::turn::McpStartupRequirements;
 use crate::session::turn_context::NewTurnContextOptions;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_recording::Recording;
@@ -77,18 +77,12 @@ use codex_features::Feature;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
-pub(crate) use compact::CompactTask;
-pub(crate) use regular::RegularTask;
-pub(crate) use review::ReviewTask;
 pub(crate) use user_shell::UserShellCommandMode;
-pub(crate) use user_shell::UserShellCommandTask;
 pub(crate) use user_shell::execute_user_shell_command;
 
 const INTERRUPTION_GRACE: Duration = Duration::from_millis(100);
 const TASK_COMPACT_METRIC: &str = "codex.task.compact";
 static ACTIVE_TURNS: Gauge = Gauge::new("core.turns.active");
-
-pub(crate) type SessionTaskResult = CodexResult<Option<regular::RegularTaskOutput>>;
 
 /// Whether task completion should publish an interrupted turn.
 pub(crate) fn ends_turn_as_interrupted(error: &CodexErr) -> bool {
@@ -198,60 +192,53 @@ fn bool_tag(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
-/// A task runs once. The session publishes its start and owns terminal cleanup.
-pub(crate) trait SessionTask: Send + Sync + 'static {
-    /// Describes the type of work the task performs so the session can
-    /// surface it in telemetry and UI.
-    fn kind(&self) -> TaskKind;
-
-    /// Returns the tracing name for a spawned task span.
-    fn span_name(&self) -> &'static str;
-
-    /// Sets up task-specific bookkeeping once execution capacity is available.
-    fn on_admitted(&self, _ctx: &TurnContext) {}
-
-    /// Executes the task until completion or cancellation.
-    ///
-    /// Implementations typically stream protocol events using `session` and
-    /// `ctx`, returning the sampling state for a regular turn when finished. The
-    /// provided `cancellation_token` is cancelled when the session requests an
-    /// abort; implementers should watch for it and terminate quickly once it
-    /// fires. Returning [`Some`] lets finalization continue sampling
-    /// if this regular turn accepted more input. Returning
-    /// [`CodexErr::TurnAborted`] completes the task through the aborted-turn
-    /// lifecycle instead.
-    fn run(
-        self,
-        session: Arc<Session>,
-        ctx: Arc<TurnContext>,
-        input: Vec<TurnInput>,
-        cancellation_token: CancellationToken,
-    ) -> impl std::future::Future<Output = SessionTaskResult> + Send;
-}
-
 impl Session {
-    pub async fn spawn_task<T: SessionTask>(
-        self: &Arc<Self>,
-        turn_context: Arc<TurnContext>,
-        input: Vec<TurnInput>,
-        task: T,
-    ) -> TurnInputSubmission {
+    pub(crate) async fn prepare_turn_replacement(self: &Arc<Self>) {
         self.abort_all_tasks(TurnAbortReason::Replaced).await;
         self.clear_connector_selection().await;
-        self.start_task(turn_context, input, task).await
     }
 
-    pub(crate) async fn start_task<T: SessionTask>(
+    pub(crate) async fn start_command<F>(
+        self: &Arc<Self>,
+        turn_context: Arc<TurnContext>,
+        task_kind: TaskKind,
+        span_name: &'static str,
+        run: impl FnOnce(Arc<Self>, Arc<TurnContext>, CancellationToken) -> F,
+    ) -> TurnInputSubmission
+    where
+        F: Future<Output = CodexResult<()>> + Send + 'static,
+    {
+        let session = Arc::clone(self);
+        let ctx = Arc::clone(&turn_context);
+        self.register_turn(
+            turn_context,
+            Vec::new(),
+            /*reservation*/ None,
+            task_kind,
+            span_name,
+            move |cancel| Some(Box::pin(run(session, ctx, cancel.child_token()))),
+        )
+        .await
+    }
+
+    pub(crate) async fn spawn_agent_turn(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
         input: Vec<TurnInput>,
-        task: T,
     ) -> TurnInputSubmission {
-        self.register_task(turn_context, input, task, /*reservation*/ None)
-            .await
+        self.prepare_turn_replacement().await;
+        self.register_turn(
+            turn_context,
+            input,
+            /*reservation*/ None,
+            TaskKind::Regular,
+            "session_task.turn",
+            |_| None,
+        )
+        .await
     }
 
-    pub(crate) async fn start_reserved_task(
+    pub(crate) async fn start_reserved_turn(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
         reservation: &Arc<Mutex<TurnState>>,
@@ -275,20 +262,29 @@ impl Session {
                 queue.extend([*entry]);
             }
         }
-        self.register_task(turn_context, input, RegularTask::new(), Some(reservation))
-            .await
+        self.register_turn(
+            turn_context,
+            input,
+            Some(reservation),
+            TaskKind::Regular,
+            "session_task.turn",
+            |_| None,
+        )
+        .await
     }
 
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "register the turn and its pending input atomically with the suspension fence"
     )]
-    async fn register_task<T: SessionTask>(
+    async fn register_turn(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
         input: Vec<TurnInput>,
-        task: T,
         reservation: Option<&Arc<Mutex<TurnState>>>,
+        task_kind: TaskKind,
+        span_name: &'static str,
+        command: impl FnOnce(&CancellationToken) -> Option<BoxFuture<'static, CodexResult<()>>>,
     ) -> TurnInputSubmission {
         let superseded = |active: Option<&ActiveTurn>| {
             reservation.is_some_and(|state| {
@@ -302,8 +298,6 @@ impl Session {
         turn_context
             .turn_metadata_state
             .set_root_turn_id(turn_context.sub_id.clone());
-        let task_kind = task.kind();
-        let span_name = task.span_name();
         crate::turn_timing::review_execution::observe_pending_review_execution(
             self,
             &turn_context.turn_timing_state,
@@ -444,9 +438,10 @@ impl Session {
         );
         let storage_originator = AuthStorageOriginator::from_client_name(&turn_context.originator);
         let span_link = codex_otel::SpanLink::capture(&task_span);
+        let command = command(&task_cancellation_token);
         let task_future = async move {
             session
-                .run_task(ctx, task, task_input, task_cancellation_token)
+                .run_installed_turn(ctx, task_kind, task_input, task_cancellation_token, command)
                 .await;
         }
         .instrument(task_span);
@@ -578,7 +573,7 @@ impl Session {
             );
         self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
             .await;
-        self.start_reserved_task(turn_context, &turn_state, Vec::new(), /*queued*/ None)
+        self.start_reserved_turn(turn_context, &turn_state, Vec::new(), /*queued*/ None)
             .await;
     }
 
@@ -663,13 +658,14 @@ impl Session {
         true
     }
 
-    /// Closes admission, or returns the regular turn's sampling state if a steer won the race.
-    pub(crate) async fn on_task_finished(
+    /// A steer accepted during the flush must win before the turn closes its queue.
+    pub(crate) async fn try_finish_turn(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
-        task_result: SessionTaskResult,
-    ) -> Option<McpStartupRequirements> {
-        let (regular_output, abort, task_error) = match task_result {
+        result: CodexResult<Option<String>>,
+        can_continue: bool,
+    ) -> ControlFlow<()> {
+        let (last_agent_message, abort, task_error) = match result {
             Ok(output) => (output, None, None),
             Err(err) if ends_turn_as_interrupted(&err) => {
                 let error: Option<ErrorEvent> = None;
@@ -680,30 +676,34 @@ impl Session {
                 (None, None, Some(err))
             }
         };
-        // A late steer cannot reopen the stopped rollout after the turn loop has finished.
-        let can_continue =
-            regular_output.is_some() && self.may_continue_sampling(&turn_context).await;
         let (sampling_interrupted, unadmitted_review);
         let (turn_state, finish_recording);
         let (pending_input, outcome_handoff, slot_released) = {
             let mut active = self.active_turn.lock().await;
-            let active_turn = active.as_mut()?;
-            let task = active_turn.task_for(&turn_context)?;
+            let Some(active_turn) = active.as_mut() else {
+                return ControlFlow::Break(());
+            };
+            let Some(task) = active_turn.task_for(&turn_context) else {
+                return ControlFlow::Break(());
+            };
             sampling_interrupted = active_turn
                 .sampling_interrupt
                 .as_ref()
                 .is_some_and(SamplingInterrupt::is_requested);
             if can_continue && !sampling_interrupted && task.pending_input.has_follow_up() {
-                return regular_output.map(|output| output.mcp_startup_requirements);
+                return ControlFlow::Continue(());
             }
             unadmitted_review =
                 matches!(task.admission, TaskAdmission::Pending) && task.kind == TaskKind::Review;
-            let FinishingTask {
+            let Some(FinishingTask {
                 task,
                 state,
                 recorded,
                 ..
-            } = active_turn.finish()?;
+            }) = active_turn.finish()
+            else {
+                return ControlFlow::Break(());
+            };
             (turn_state, finish_recording) = (state, recorded);
             task.handle.detach();
             (task.pending_input, task.outcome_handoff, task.slot_released)
@@ -713,7 +713,6 @@ impl Session {
         turn_context
             .turn_metadata_state
             .cancel_git_enrichment_task();
-        let last_agent_message = regular_output.and_then(|output| output.last_agent_message);
         let (
             turn_had_memory_citation,
             turn_tool_calls,
@@ -988,7 +987,7 @@ impl Session {
         if cleared_active_turn || recheck_deferred_mail {
             self.maybe_start_turn_for_pending_work().await;
         }
-        None
+        ControlFlow::Break(())
     }
 
     async fn finish_turn_diff(&self, turn: &TurnContext, terminal_event: &EventMsg) {
