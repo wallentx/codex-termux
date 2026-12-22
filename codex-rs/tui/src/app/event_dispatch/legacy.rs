@@ -1053,7 +1053,7 @@ impl App {
                 app_server.task_search.cancel();
                 self.file_search.on_user_query(query.clone());
                 if let Some(thread_id) = self.active_thread_id()
-                    && app_server.task_tools_available(thread_id)
+                    && self.chat_widget.task_mentions_enabled()
                     && self.config.features.enabled(Feature::MentionsV2)
                 {
                     let cwd = self
@@ -1066,9 +1066,19 @@ impl App {
                                 .map(std::path::Path::to_path_buf)
                         })
                         .unwrap_or_else(|| self.config.cwd.to_path_buf());
-                    let handle = app_server.request_handle();
+                    // Only a local TUI can read selected Cloud references. Never offer
+                    // local transcripts to hosted agents or to other app servers.
+                    let mut sources = vec![app_server.request_handle()];
+                    if app_server.thread_params_mode() == crate::ThreadParamsMode::Embedded
+                        && self.chat_widget.can_mention_cloud_from_local()
+                        && let Some(owner) = self.backend_registry.connected_cloud_owner()
+                        && let Some(handle) = self.backend_registry.request_handle(owner)
+                    {
+                        sources.push(handle);
+                    }
                     app_server.task_search.spawn(
-                        handle,
+                        sources,
+                        Arc::downgrade(&self.backend_registry.cloud_task_epoch),
                         query,
                         thread_id,
                         cwd,
@@ -2112,7 +2122,7 @@ impl App {
                     }
                 }
             }
-            AppEvent::SidebarDocumentResolved { backend_id, parent, source, focused_thread, request, original_path, path, location, } => {
+            AppEvent::SidebarDocumentResolved { backend_id, parent, source, focused_thread, request, original_path, path, target, } => {
                 let requested = self.threads.sidebars.get_mut(&Some(parent))
                     .and_then(|pane| pane.focus_document_request.take_if(|id| *id == request))
                     .is_some();
@@ -2127,7 +2137,7 @@ impl App {
                     let focus = requested
                         && self.document_request_is_current(tui, app_server, focused_thread, source);
                     match path {
-                        Ok(path) => Box::pin(self.open_resolved_document(tui, app_server, source, original_path, path, location, focus)).await?,
+                        Ok(path) => Box::pin(self.open_resolved_document(tui, app_server, source, original_path, path, target, focus)).await?,
                         Err(error) if focus => {
                             if let Some(view) = self.view_for_thread_mut(source) {
                                 view.chat_widget.add_error_message(format!("Could not open {original_path}: {error}"));
