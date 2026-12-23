@@ -766,7 +766,7 @@ fn parse_socket_path(raw: &str) -> Result<AbsolutePathBuf, String> {
 }
 
 /// Handle the app exit and print the results. Optionally run the update action.
-fn handle_app_exit(
+async fn handle_app_exit(
     exit_info: AppExitInfo,
     cli_executable: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
@@ -791,16 +791,21 @@ fn handle_app_exit(
         std::process::exit(1);
     }
     if let Some(action) = update_action {
-        run_update_action(action, cli_executable)?;
+        run_update_action(action, cli_executable).await?;
     }
     Ok(())
 }
 
 /// Run the update action and print the result.
-fn run_update_action(
+async fn run_update_action(
     action: UpdateAction,
     cli_executable: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
+    if matches!(action, UpdateAction::TermuxSelfUpdate) {
+        run_termux_update().await?;
+        return Ok(());
+    }
+
     if let UpdateAction::Daemon(source) = action {
         let executable = cli_executable
             .ok_or_else(|| anyhow::anyhow!("Cannot locate the launching Codex CLI"))?;
@@ -894,6 +899,10 @@ async fn run_update_command(root_config_overrides: &CliConfigOverrides) -> anyho
 
     #[cfg(not(debug_assertions))]
     {
+        if cfg!(target_os = "android") {
+            return run_termux_update().await;
+        }
+
         let Some(action) = codex_tui::get_update_action() else {
             anyhow::bail!(
                 "Could not detect the Codex installation method. Please update manually: https://developers.openai.com/codex/cli/"
@@ -901,6 +910,27 @@ async fn run_update_command(root_config_overrides: &CliConfigOverrides) -> anyho
         };
         update_cli_and_daemon(action, root_config_overrides).await
     }
+}
+
+async fn run_termux_update() -> anyhow::Result<()> {
+    println!();
+    println!("Checking wallentx/codex-termux releases...");
+    let outcome = codex_tui::termux_update::update_current_exe(env!("CARGO_PKG_VERSION")).await?;
+
+    if outcome.updated {
+        println!(
+            "Updated Codex from {} to {} using {}.",
+            outcome.previous_version, outcome.latest_version, outcome.tag_name
+        );
+        println!(
+            "Replaced {}. Restart Codex to use the new version.",
+            outcome.executable.display()
+        );
+    } else {
+        println!("Codex is already up to date ({}).", outcome.latest_version);
+    }
+
+    Ok(())
 }
 
 #[cfg(any(not(debug_assertions), all(test, unix)))]
@@ -926,7 +956,7 @@ async fn update_cli_and_daemon(
         // A standalone CLI update can replace a legacy daemon's pin marker.
         codex_app_server_daemon::CliUpdate::pending().await
     };
-    run_update_action(action, /*cli_executable*/ None)?;
+    run_update_action(action, /*cli_executable*/ None).await?;
     async {
         let Some(update) = pending? else {
             return Ok::<_, anyhow::Error>(());
@@ -1213,7 +1243,7 @@ async fn dispatch_cli(
         interactive.configure_terminal_resume(resume_token);
         let exit_info =
             run_interactive_tui(interactive, remote, auth_token_env, arg0_paths).await?;
-        handle_app_exit(exit_info, daemon_cli_executable.as_deref())
+        handle_app_exit(exit_info, daemon_cli_executable.as_deref()).await
     };
     let open_agents_overview = matches!(&subcommand, Some(Subcommand::Agents(_)));
     match subcommand {
