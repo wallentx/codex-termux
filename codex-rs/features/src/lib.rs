@@ -118,6 +118,8 @@ pub enum Feature {
     DaybreakProgramPropagation,
     /// Restrict CLI resume of attributed local threads to their creator.
     CliResumeAccountCheck,
+    /// Require a backend acknowledgment before deleting an eligible local thread.
+    BackendFirstThreadDelete,
     /// Fetch Statsig decisions for this harness.
     StatsigGates,
     /// Removed no-op; use `tui.fullscreen_transcript` instead.
@@ -476,6 +478,8 @@ pub enum Feature {
     OmitAppServerNotificationMedia,
     /// Allow this host's attachment store to prepare fresh tool audio before persistence.
     FileBackedToolAudio,
+    /// Trim older audio proactively before sending a request.
+    ProactiveAudioHistoryTrimming,
     /// Tell the model when a prompt image was resized and include its dimensions.
     ImageResizeNotice,
     /// Normalize prompt images with the reviewed image sanitizer.
@@ -1295,6 +1299,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::CliResumeAccountCheck,
         audience: Audience::General,
         key: "cli_resume_account_check",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::BackendFirstThreadDelete,
+        audience: Audience::General,
+        key: "backend_first_thread_delete",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
@@ -2567,6 +2578,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "file_backed_tool_audio",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ProactiveAudioHistoryTrimming,
+        audience: Audience::General,
+        key: "proactive_audio_history_trimming",
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::ImageResizeNotice,

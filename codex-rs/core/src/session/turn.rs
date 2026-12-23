@@ -169,7 +169,6 @@ use tracing::instrument;
 use tracing::trace;
 use tracing::trace_span;
 use tracing::warn;
-use uuid::Uuid;
 
 const POST_SAMPLING_TOKEN_ESTIMATE_TARGET: &str = "codex_core::post_sampling_token_estimate";
 
@@ -2254,6 +2253,9 @@ async fn run_sampling_request(
             {
                 break (prompt, false);
             }
+            if !crate::compact_audio::proactive_trimming_enabled(&turn_context) {
+                break (prompt, true);
+            }
             let Some(plan) = crate::compact_audio::AudioTrim::plan(
                 &input.history,
                 &prompt,
@@ -2674,13 +2676,16 @@ struct PlanModeStreamState {
 }
 
 impl PlanModeStreamState {
-    fn new(unfinished_plan_id: Option<String>) -> Self {
+    fn new(
+        ids: &codex_thread_context_ids::ThreadContextIds,
+        unfinished_plan_id: Option<String>,
+    ) -> Self {
         Self {
             pending_agent_message_items: HashMap::new(),
             started_agent_message_items: HashSet::new(),
             leading_whitespace_by_item: HashMap::new(),
             plan_item_state: ProposedPlanItemState {
-                item_id: unfinished_plan_id.unwrap_or_else(|| Uuid::now_v7().to_string()),
+                item_id: unfinished_plan_id.unwrap_or_else(|| ids.next_turn_item_id().to_string()),
                 started: false,
                 completed: false,
             },
@@ -3459,7 +3464,7 @@ async fn try_run_sampling_request(
         .track_sampled_text(&cancellation_token);
     let mut assistant_message_stream_parsers = AssistantMessageStreamParsers::new(plan_mode);
     let mut plan_mode_state =
-        plan_mode.then(|| PlanModeStreamState::new(unfinished_plan_id.clone()));
+        plan_mode.then(|| PlanModeStreamState::new(&sess.context_ids, unfinished_plan_id.clone()));
     let defer_streamed_turn_items_for_contributors =
         !sess.services.extensions.turn_item_contributors().is_empty();
     let receiving_span = trace_span!("receiving_stream");

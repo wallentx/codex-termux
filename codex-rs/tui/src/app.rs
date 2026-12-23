@@ -920,6 +920,8 @@ impl App {
             }
             _ => self.sidebar_press = None,
         }
+        self.transcript_view.preloaded_cloud = self.chat_widget.dot_room.is_none()
+            && app_server.pages_on_demand(self.chat_widget.thread_id());
         self.transcript_view.primary_selection = tui.primary_selection_available();
         self.transcript_view.bidi_layout = tui.terminal.bidi_layout;
         self.transcript_view.agent_links = self
@@ -935,8 +937,13 @@ impl App {
             peer.transcript_view.document_links =
                 previews && peer.chat_widget.has_preview_workspace();
         }
+        // A popup can temporarily own input while Cloud is streaming. Retained
+        // rows still need their file targets when the popup closes.
+        let mode = app_server.thread_params_mode();
+        let render_links = self.transcript_view.document_links
+            || (mode == crate::ThreadParamsMode::Cloud && self.side_retention_enabled(tui));
         crate::markdown_render::preferences::set_document_links(
-            self.transcript_view.document_links,
+            crate::markdown_render::preferences::DocumentLinks::for_session(mode, render_links),
         );
         let view = self.thread_views.current_mut();
         view.transcript_view
@@ -1662,13 +1669,10 @@ impl App {
                         self.finish_thread_input_drain(tui, ThreadTransition::DiscardTypeahead);
                     }
                     if tui.is_owned_screen()
-                        && (!app_server.pages_on_demand(self.chat_widget.thread_id())
-                            || self.browsing_needs_history()
-                            || self.transcript_view.has_active_interaction())
                         && self.transcript_view.history
                             != crate::pager_overlay::TranscriptHistoryState::Failed
                     {
-                        self.request_owned_history(tui, app_server);
+                        self.refill_after_draw(tui, app_server);
                     }
                     if !had_active_modal
                         && self.chat_widget.has_active_modal()

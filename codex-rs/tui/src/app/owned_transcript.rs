@@ -582,7 +582,10 @@ impl App {
                             view.cell_size,
                         ) = preferences;
                         crate::markdown_render::preferences::with_document_links(
-                            view.document_links,
+                            crate::markdown_render::preferences::DocumentLinks::for_session(
+                                self.app_server_target.thread_params_mode(),
+                                view.document_links,
+                            ),
                             || {
                                 panes.paint_companion(
                                     peer,
@@ -1182,6 +1185,7 @@ impl App {
         // Revocable history belongs only to this frame, never to scrollback or exports.
         if let Some(reader) = reader {
             reader.set_presentation(view.is_detailed(), chat_widget.history_render_mode());
+            reader.sync_cloud_preview(settings.collapse_turn_details);
             reader.render_body(transcript_area, frame.buffer);
         }
         bottom.render(bottom_area, frame.buffer);

@@ -833,7 +833,7 @@ impl App {
         self.finish_thread_selection(tui, previous_thread_id, thread_id, mode)
             .await;
         if previous_thread_id != Some(thread_id) {
-            self.refresh_visible_folder(app_server);
+            self.refresh_visible_snapshot(app_server);
         }
         Ok(())
     }
@@ -1864,7 +1864,7 @@ impl App {
         init.initial_plan_type = account.plan;
     }
 
-    async fn replace_chat_widget_with_account(
+    pub(super) async fn replace_chat_widget_with_account(
         &mut self,
         tui: &mut tui::Tui,
         started: AppServerStartedThread,
@@ -1889,7 +1889,8 @@ impl App {
                 .overview
                 .blank_sessions
                 .contains_key(&thread_id)
-                || self.chat_widget.has_unsent_input())
+                || self.chat_widget.has_unsent_input()
+                || self.chat_widget.needs_question_answer_history())
             && let Some(input) = self.chat_widget.capture_thread_input_state()
         {
             self.threads
