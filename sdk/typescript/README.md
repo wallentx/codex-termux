@@ -2,7 +2,9 @@
 
 Embed the Codex agent in your workflows and apps.
 
-The TypeScript SDK wraps the `codex` CLI from `@openai/codex`. It spawns the CLI and exchanges JSONL events over stdin/stdout.
+The TypeScript SDK starts `codex app-server` from `@openai/codex` for each turn. It exchanges JSON-RPC
+messages over standard input and output, then closes the process. The SDK resumes the saved thread
+by ID on subsequent calls. You can keep using the same `Thread` object.
 
 ## Installation
 
@@ -31,9 +33,67 @@ Call `run()` repeatedly on the same `Thread` instance to continue that conversat
 const nextTurn = await thread.run("Implement the fix");
 ```
 
+### Calling TypeScript functions (experimental)
+
+Pass `tools` on the first call to `run()` or `runStreamed()` to register your application's functions.
+The result still includes the assistant's final response, completed items and token usage when you
+use `run()`.
+
+```typescript
+import { Codex, type FunctionTool } from "@openai/codex-sdk";
+
+const quantity: FunctionTool = {
+  name: "quantity",
+  description: "Return the available quantity of an item as a decimal string.",
+  inputSchema: {
+    type: "object",
+    properties: { item: { type: "string" } },
+    required: ["item"],
+    additionalProperties: false,
+  },
+  execute(args) {
+    if (!args || typeof args !== "object" || !("item" in args) || args.item !== "bolts") {
+      throw new Error("Unknown item");
+    }
+    return "21";
+  },
+};
+
+const codex = new Codex({ config: { features: { code_mode: true } } });
+const thread = codex.startThread();
+const turn = await thread.run("Look up the quantity of bolts and double it.", {
+  tools: [quantity],
+  signal: AbortSignal.timeout(60_000),
+});
+console.log(turn.finalResponse);
+
+const resumed = codex.resumeThread(thread.id!);
+const { events } = await resumed.runStreamed("Check the quantity again.", { tools: [quantity] });
+for await (const event of events) {
+  if (event.type === "item.completed") console.log(event.item);
+}
+```
+
+Depending on the model's tool settings, Codex can call `quantity` directly or run
+`text(2 * Number(await tools.quantity({ item: "bolts" })))` in Code Mode. The script receives the
+string before it continues. A callback can also return a promise for a string.
+
+App Server saves the tool names, descriptions and schemas with the thread. Start a new thread to
+change them. On each later turn, including after `resumeThread()`, pass the definitions and callbacks
+you want to enable again. App Server restores the original definitions by name. It can still show an
+omitted tool to the model, but a call to that tool fails without running a previous callback.
+
+Callbacks run in your Node process with your application's permissions. Validate arguments and
+authorize side effects. Several calls can run concurrently. Use the second argument,
+`{ callId, signal }`, to identify a call and cancel pending work. If a callback throws, the model
+receives a generic tool failure and can continue the turn.
+
 ### Streaming responses
 
 `run()` buffers events until the turn finishes. To react to intermediate progress—tool calls, streaming responses, and file change notifications—use `runStreamed()` instead, which returns an async generator of structured events.
+
+If a turn fails, the stream yields `turn.failed` and throws on the next read. To catch the
+failure, wrap the `for await` loop in `try/catch`. An `error` event alone can precede a retry.
 
 ```typescript
 const { events } = await thread.runStreamed("Diagnose the test failure and propose a fix");
@@ -85,7 +145,7 @@ console.log(turn.finalResponse);
 
 ### Attaching images
 
-Provide structured input entries when you need to include images alongside text. Text entries are concatenated into the final prompt while image entries are passed to the Codex CLI via `--image`.
+Provide structured input entries when you need to include images alongside text. The SDK joins the text entries into one prompt and sends local image paths alongside it.
 
 ```typescript
 const turn = await thread.run([
@@ -104,6 +164,8 @@ const savedThreadId = process.env.CODEX_THREAD_ID!;
 const thread = codex.resumeThread(savedThreadId);
 await thread.run("Implement the fix");
 ```
+
+Save `thread.id` after the first turn. A title can become ambiguous after a rename.
 
 ### Working directory controls
 
@@ -129,8 +191,9 @@ const codex = new Codex({
 });
 ```
 
-The SDK still injects its required variables (such as `CODEX_API_KEY`) on top of the environment you provide. If you set
-`baseUrl`, the SDK passes it as a `--config openai_base_url=...` override.
+By default, Codex uses your existing login. If you supply `apiKey`, it takes precedence over
+`CODEX_API_KEY` in the CLI environment. If you set `baseUrl`, the SDK passes it as a
+`--config openai_base_url=...` override.
 
 ### Passing `--config` overrides
 
@@ -158,6 +221,33 @@ const codex = new Codex({
 
 Raw overrides are applied after structured `config` overrides and take precedence over them. SDK-managed settings, such as
 `baseUrl`, and thread-specific options are applied afterward and take precedence.
+
+## Upgrading from `codex exec`
+
+You can keep using `run()` and `runStreamed()`. Check these settings when you switch to App Server.
+
+- **Custom executables.** If you set `codexPathOverride`, the binary or wrapper must support
+  `codex app-server --listen stdio://` and exchange JSON-RPC messages over standard input and output.
+- **Saved threads.** Pass the saved ID to `resumeThread()`. If a title is ambiguous, the SDK
+  rejects the turn before sending your prompt. If no title matches, it starts a new thread.
+- **Stream errors.** After `turn.failed`, the next read throws with the turn's error message.
+  Use the event type to identify a failed turn instead of matching the old CLI exit message.
+- **API keys.** The SDK keeps `apiKey` and `CODEX_API_KEY` in memory and leaves your saved login
+  unchanged. If your organization blocks in-memory credential storage, the turn fails. Omit
+  both keys to use your saved login.
+- **Network restrictions.** If you set `networkAccessEnabled: false` and the effective sandbox
+  still allows network access, the SDK rejects the turn before sending your prompt. Set
+  `sandboxMode` explicitly when starting or resuming the thread.
+
+For example, to resume a thread with workspace writes and no network access, use both options.
+
+```typescript
+const thread = codex.resumeThread(savedThreadId, {
+  sandboxMode: "workspace-write",
+  networkAccessEnabled: false,
+});
+await thread.run("Run the tests using the installed dependencies");
+```
 
 ## Developing the SDK
 
