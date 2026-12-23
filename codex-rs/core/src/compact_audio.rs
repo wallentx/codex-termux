@@ -8,13 +8,12 @@ use std::sync::Arc;
 use codex_analytics::CompactionTrigger;
 use codex_context_fragments::set_annotated_content;
 use codex_context_fragments::to_annotated_content;
+use codex_features::Feature;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::error::AudioInputErrorKind;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::items::ContextCompactionItem;
-use codex_protocol::items::TurnItem;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseItem;
@@ -46,6 +45,12 @@ const MAX_HYDRATED_AUDIO_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn applies(turn: &TurnContext, modalities: &[InputModality]) -> bool {
     turn.provider.info().is_openai() && modalities.contains(&InputModality::Audio)
+}
+
+pub(crate) fn proactive_trimming_enabled(turn: &TurnContext) -> bool {
+    turn.config
+        .features
+        .enabled(Feature::ProactiveAudioHistoryTrimming)
 }
 
 pub(crate) fn has_audio(prompt: &[ResponseItemEnvelope]) -> bool {
@@ -293,7 +298,7 @@ pub(crate) async fn install_checkpoint(
     items: Vec<ResponseItemEnvelope>,
 ) -> bool {
     let turn = &step.turn;
-    let item = TurnItem::ContextCompaction(ContextCompactionItem::new());
+    let item = crate::compact::new_compaction_item(sess);
     let installation = CompactedHistoryInstallation::AudioBudget {
         snapshot,
         step,

@@ -892,6 +892,9 @@
             "auth_elicitation": {
               "type": "boolean"
             },
+            "backend_first_thread_delete": {
+              "type": "boolean"
+            },
             "background_paginated_rollout_migration": {
               "type": "boolean"
             },
@@ -1379,6 +1382,9 @@
               "type": "boolean"
             },
             "prevent_idle_sleep": {
+              "type": "boolean"
+            },
+            "proactive_audio_history_trimming": {
               "type": "boolean"
             },
             "psp": {
@@ -8782,6 +8788,9 @@
         "auth_elicitation": {
           "type": "boolean"
         },
+        "backend_first_thread_delete": {
+          "type": "boolean"
+        },
         "background_paginated_rollout_migration": {
           "type": "boolean"
         },
@@ -9269,6 +9278,9 @@
           "type": "boolean"
         },
         "prevent_idle_sleep": {
+          "type": "boolean"
+        },
+        "proactive_audio_history_trimming": {
           "type": "boolean"
         },
         "psp": {
