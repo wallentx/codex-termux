@@ -1,0 +1,16 @@
+{
+  "upstream_repo": "openai/codex",
+  "upstream_tag": "rust-v0.181.0-alpha.8",
+  "upstream_name": "0.181.0-alpha.8",
+  "upstream_html_url": "https://github.com/openai/codex/releases/tag/rust-v0.181.0-alpha.8",
+  "upstream_target": "main",
+  "upstream_release_id": "494449871",
+  "upstream_prerelease": true,
+  "release_train": "0.181.0",
+  "release_branch": "release/0.181.0",
+  "work_branch": "upstream/rust-v0.181.0",
+  "patch_branch": "wallentx/termux-target",
+  "patch_source_sha": "f6a22fdebac7bed2358d18e1cb3565b04b6c4aaa",
+  "patch_upstream_ref": "refs/tags/rust-v0.181.0-alpha.7",
+  "termux_tag": "rust-v0.181.0-alpha.8-termux"
+}
