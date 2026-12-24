@@ -565,6 +565,20 @@ fn extension_metrics_preserve_session_metadata_tags() {
 }
 
 #[tokio::test]
+async fn step_omits_extension_metrics_without_a_client() -> anyhow::Result<()> {
+    let (session, turn) = make_session_and_context().await;
+    let step = Arc::new(session)
+        .capture_step_context(Arc::new(turn), &CancellationToken::new())
+        .await?;
+    assert!(
+        step.extension_data
+            .get::<Arc<dyn codex_extension_api::ExtensionMetrics>>()
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn world_state_extension_metrics_follow_turn_model_switch() {
     struct WorldStateMetricsRecorder;
 
@@ -11755,6 +11769,48 @@ async fn attach_in_memory_thread_store(
     session.services.thread_store = thread_store;
     session.services.live_thread = Some(live_thread);
     store
+}
+
+#[tokio::test]
+async fn cancelled_startup_waits_for_pending_writer_before_discarding_it() {
+    let (mut session, _) = make_session_and_context().await;
+    let store = attach_in_memory_thread_store(&mut session).await;
+    let writer = session
+        .services
+        .live_thread
+        .take()
+        .expect("installed writer");
+    let startup = startup::SessionStartup::default();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let mut start = Box::pin(async {
+        let mut persistence = startup.begin_persistence();
+        persistence
+            .guard
+            .acquire(async move {
+                released.await.expect("release acquisition");
+                Ok(writer)
+            })
+            .await
+    });
+    assert!(futures::poll!(&mut start).is_pending());
+    // Cancelling a waiter must leave the handoff available to cleanup.
+    let mut waiting = Box::pin(startup.take_persistence());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(waiting);
+    drop(start);
+
+    let mut cleanup = startup.cleanup();
+    assert!(futures::poll!(&mut cleanup).is_pending());
+    release.send(()).expect("cleanup retained the acquisition");
+    cleanup.await;
+    assert_eq!(
+        store.calls().await,
+        codex_thread_store::InMemoryThreadStoreCalls {
+            create_thread: 1,
+            discard_thread: 1,
+            ..Default::default()
+        }
+    );
 }
 
 #[tokio::test]
