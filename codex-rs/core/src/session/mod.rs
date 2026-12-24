@@ -435,6 +435,7 @@ use codex_protocol::protocol::ApplyPatchApprovalRequestEvent;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::DeprecationNoticeEvent;
+use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
@@ -1261,7 +1262,7 @@ impl Session {
                 "host-selected Guardian inference context is not initialized".to_string(),
             ));
         }
-        let session_configuration = SessionConfiguration {
+        let mut session_configuration = SessionConfiguration {
             turn_extension_init,
             provider: provider_auth.model_provider(config.model_provider.clone()),
             step_settings: Arc::new(StepSettings {
@@ -1275,7 +1276,7 @@ impl Session {
                 approval_policy: config.permissions.approval_policy.clone(),
                 approvals_reviewer: config.approvals_reviewer,
             }),
-            environments: environment_selections.clone(),
+            environments: environment_selections,
             model_info_overrides: config.to_models_manager_config().into(),
             developer_instructions: config.developer_instructions.clone(),
             base_instructions,
@@ -1306,6 +1307,25 @@ impl Session {
             dynamic_tools: Arc::from(dynamic_tools),
             user_shell_override,
         };
+        if matches!(conversation_history, InitialHistory::Resumed(_))
+            && let Some(captured) = &inherited_environments
+        {
+            // A reloaded worker can keep FromThread only if it still infers the saved grant.
+            let defaults = session_configuration.environment_defaults();
+            for slot in &mut session_configuration.environments {
+                if slot.config == EnvironmentConfigState::FromThread
+                    && let Some(bound) = captured.get(&slot.environment_id)
+                    && bound.inherited_offline()
+                    && bound.selection().config
+                        != EnvironmentConfigState::Ready(defaults.for_selection(slot))
+                {
+                    slot.config = EnvironmentConfigState::Failed(
+                        "Resumed thread defaults differ from the verified grant.".into(),
+                    );
+                }
+            }
+        }
+        let environment_selections = session_configuration.environments.clone();
         session_configuration
             .validate(&environment_selections)
             .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
@@ -1401,7 +1421,7 @@ impl Session {
 
         if let Some(startup) = startup {
             let _ = startup.io.set(io.clone());
-            startup.persistence.lock().await.commit();
+            startup.take_persistence().await.commit();
         }
         // A required MCP server must not block startup waiting for form input.
         if enable_full_access_form_input {
@@ -5131,10 +5151,6 @@ impl Session {
             self.emit_instruction_warnings(warnings).await;
             loaded_agents_md.map(|docs| (docs, Instant::now()))
         });
-        #[expect(
-            clippy::await_holding_invalid_type,
-            reason = "cloud snapshots require the catalog publication lock"
-        )]
         let prepare_tools = Box::pin(async {
             let selected_capability_roots = self
                 .resolve_selected_capability_roots_for_step(&environments)
@@ -5176,9 +5192,11 @@ impl Session {
                     local.selection.environment_id.clone(),
                 ));
             }
-            extension_data.insert(extension_metrics::from_session_telemetry(
-                session_telemetry.clone(),
-            ));
+            if session_telemetry.metrics_enabled() {
+                extension_data.insert(extension_metrics::from_session_telemetry(
+                    session_telemetry.clone(),
+                ));
+            }
             extension_data.insert_arc(Arc::clone(&settings.model_info.model));
             extension_data.insert_arc(Arc::clone(&turn_context.config));
             extension_data.insert(Arc::clone(&dynamic_tools));
@@ -5189,17 +5207,6 @@ impl Session {
                 .get::<codex_utils_plugins::PluginIndex>()
             {
                 extension_data.insert_arc(catalog);
-            }
-            if turn_context.config.use_search_mcp == Some(true) {
-                extension_data.insert(codex_api::SearchMcpSettings {
-                    allowed_domains: turn_context
-                        .config
-                        .web_search_config
-                        .as_ref()
-                        .and_then(|search| search.filters.as_ref())
-                        .and_then(|filters| filters.allowed_domains.clone()),
-                    ephemeral: turn_context.config.ephemeral,
-                });
             }
             extension_data.insert_arc(
                 self.host_skills_for_step(&turn_context, &environments)
