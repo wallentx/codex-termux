@@ -315,6 +315,15 @@ An effective selection refreshes the catalog on its next read. Editing the activ
 models for a chat that retained its provider after a default change. An unknown selector returns JSON-RPC error
 `-32600` with `data.type = "modelProviderNotConfigured"` and the requested `modelProvider`.
 
+After the first successful `model/list` for the default provider, the app server
+broadcasts `model/list/changed` to initialized clients on that server unless they
+opt out. It sends the notification when the default provider changes or a refresh
+from the provider or cache changes the list, including reasoning levels and speeds.
+A new ETag alone does not trigger a notification. The payload identifies the
+current default provider, e.g. `{ "modelProvider": "openai" }`. Repeat `model/list`
+for the default list and any list for that provider, starting from the first page
+with the same filters.
+
 `model/list` checks its selected provider, and periodic model catalog refreshes check the
 current default provider, against current managed provider requirements. If that provider no longer
 complies, `model/list` returns JSON-RPC error `-32600` asking the client to restart Codex,
@@ -839,6 +848,10 @@ lists the plugin. Without an explicit `enabled` flag, it inherits the default.
 
 In the effective thread config, an empty `plugins._default` means
 `enabled = true`. Omitting `plugins._default` leaves the fallback unset.
+
+`PluginSummary.installedPath` is the absolute directory of `localVersion` on the
+app-server host. It can differ from `source` and is null if unresolved. Older
+servers omit it. Check `enabled` separately.
 
 Plugin summaries returned by `plugin/list`, `plugin/installed`, `plugin/read`,
 and `plugin/share/list` report effective `enabled` state. When
