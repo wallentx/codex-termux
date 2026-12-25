@@ -3185,6 +3185,13 @@ class ModelAvailabilityNux(BaseModel):
     message: str
 
 
+class ModelListChangedNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    model_provider: Annotated[str, Field(alias="modelProvider")]
+
+
 class ModelListParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -5174,6 +5181,23 @@ class McpServerEventStreamNotificationServerNotification(BaseModel):
         Field(title="McpServer/event/stream/notificationNotificationMethod"),
     ]
     params: McpServerEventStreamNotification
+
+
+class ModelListChangedServerNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    emitted_at_ms: Annotated[
+        int | None,
+        Field(
+            alias="emittedAtMs",
+            description="Unix timestamp (in milliseconds) when app-server emitted this notification.",
+        ),
+    ] = None
+    method: Annotated[
+        Literal["model/list/changed"], Field(title="Model/list/changedNotificationMethod")
+    ]
+    params: ModelListChangedNotification
 
 
 class RemoteControlStatusChangedServerNotification(BaseModel):
@@ -13296,6 +13320,13 @@ class PluginSummary(BaseModel):
             description="Unix timestamp in seconds when the remote plugin was installed, when available.",
         ),
     ] = None
+    installed_path: Annotated[
+        LegacyAppPathString | None,
+        Field(
+            alias="installedPath",
+            description="Absolute path on the app-server host to the installed package, when resolved.",
+        ),
+    ] = None
     interface: PluginInterface | None = None
     keywords: list[str] | None = []
     local_version: Annotated[
@@ -15728,6 +15759,7 @@ class ServerNotification(
         | AccountGatewayOAuthChangedServerNotification
         | AccountRateLimitsUpdatedServerNotification
         | AppListUpdatedServerNotification
+        | ModelListChangedServerNotification
         | RemoteControlStatusChangedServerNotification
         | ExternalAgentConfigImportProgressServerNotification
         | ExternalAgentConfigImportCompletedServerNotification
@@ -15819,6 +15851,7 @@ class ServerNotification(
         | AccountGatewayOAuthChangedServerNotification
         | AccountRateLimitsUpdatedServerNotification
         | AppListUpdatedServerNotification
+        | ModelListChangedServerNotification
         | RemoteControlStatusChangedServerNotification
         | ExternalAgentConfigImportProgressServerNotification
         | ExternalAgentConfigImportCompletedServerNotification
