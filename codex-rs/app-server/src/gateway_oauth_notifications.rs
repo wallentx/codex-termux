@@ -11,6 +11,28 @@ use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::task::AbortOnDropHandle;
 
+/// The picker shows one status per provider. No OAuth sessions means no status.
+pub(crate) fn provider_status(
+    statuses: impl IntoIterator<Item = GatewayAuthStatus>,
+) -> Option<GatewayAuthStatus> {
+    use GatewayAuthStatus::Failed;
+    use GatewayAuthStatus::NotReady;
+    use GatewayAuthStatus::Started;
+    use GatewayAuthStatus::Succeeded;
+
+    // Keep the prompt visible while any sign-in is in progress, even if another
+    // session failed. Otherwise, show the last failure in session order. If none
+    // failed, the provider stays `NotReady` until every session has succeeded.
+    statuses
+        .into_iter()
+        .reduce(|current, next| match (current, next) {
+            (Started, _) | (_, Started) => Started,
+            (_, Failed { message }) | (Failed { message }, _) => Failed { message },
+            (NotReady, _) | (_, NotReady) => NotReady,
+            (Succeeded, Succeeded) => Succeeded,
+        })
+}
+
 pub(crate) fn status_fields(status: GatewayAuthStatus) -> (GatewayOAuthStatus, Option<String>) {
     match status {
         GatewayAuthStatus::NotReady => (GatewayOAuthStatus::NotReady, None),
@@ -47,11 +69,24 @@ pub(crate) fn spawn(
                 .gateway_auth_manager() else {
                     continue;
                 };
-                if !matches!(manager.oauth_session(), Some(oauth) if oauth.config() == &change.config)
+                if !manager
+                    .oauth_sessions()
+                    .any(|session| session.shares_credentials_with(&change.config))
                 {
                     continue;
                 }
-                let (status, error) = status_fields(change.status.clone());
+                // A shared sign-in can finish for one provider while another
+                // still needs a credential. Both need an update after "started".
+                let Some(state) = provider_status(manager.oauth_sessions().map(|session| {
+                    if session.shares_credentials_with(&change.config) {
+                        change.status.clone()
+                    } else {
+                        session.snapshot_status()
+                    }
+                })) else {
+                    continue;
+                };
+                let (status, error) = status_fields(state);
                 outgoing
                     .send_server_notification(ServerNotification::GatewayOAuthChanged(
                         GatewayOAuthChangedNotification {

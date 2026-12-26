@@ -1,3 +1,4 @@
+use crate::CompositePluginProvider;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
@@ -11,6 +12,7 @@ use crate::OPENAI_CURATED_MARKETPLACE_NAME;
 use crate::PluginsConfigInput;
 use crate::PluginsManager;
 use crate::http_client_selector::HttpClientSelector;
+use crate::remote::RemotePluginClientCache;
 use crate::remote::RemotePluginServiceConfig;
 use codex_config::LoaderOverrides;
 use codex_config::NoopThreadConfigLoader;
@@ -84,6 +86,7 @@ pub(crate) fn test_plugins_manager_with_options(
         test_auth_manager(auth_mode),
         RuntimeAuthSlot::default(),
         test_skill_root_loader(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
     )
 }
 
@@ -98,6 +101,7 @@ pub(crate) fn test_plugins_manager_with_auth_manager(
         auth_manager,
         RuntimeAuthSlot::default(),
         test_skill_root_loader(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
     )
 }
 
@@ -340,7 +344,7 @@ impl RecordingHttpClientSelector {
     pub(crate) fn new() -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
         let selected_urls = Arc::new(Mutex::new(Vec::new()));
         let delegate = RouteAwareClientPool::with_chatgpt_cloudflare_cookies(
-            test_http_client_factory(),
+            test_http_client_factory().with_sensitive_header_protection(),
             ClientRouteClass::Api,
         );
         (
@@ -385,13 +389,12 @@ pub(crate) fn recording_remote_plugin_service_config(
 ) -> (RemotePluginServiceConfig, Arc<Mutex<Vec<String>>>) {
     let (http_clients, selected_urls) = RecordingHttpClientSelector::new();
     (
-        RemotePluginServiceConfig {
-            runtime_auth: None,
-            signing_key_cache: Arc::default(),
+        RemotePluginServiceConfig::with_cached_clients(
             chatgpt_base_url,
-            product_sku: crate::remote::CODEX_PRODUCT_SKU.to_string(),
-            http_clients,
-        },
+            /*product_sku*/ None,
+            /*runtime_auth*/ None,
+            &RemotePluginClientCache::for_test(test_http_client_factory(), http_clients),
+        ),
         selected_urls,
     )
 }

@@ -7,6 +7,7 @@ use codex_core::config::Config;
 use codex_features::RuntimeAuthMode;
 use codex_login::AuthManager;
 use codex_model_provider::SharedModelProvider;
+use codex_model_provider_info::GatewayOAuthConfig;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
 use codex_protocol::auth::AuthMode;
@@ -448,6 +449,16 @@ impl WorkerRuntime {
                     .map(Some)
             }
             TurnCostBackend::ModelProvider(model_provider) => {
+                // The turn-cost client follows redirects. Skip forwarding credentials until it
+                // honors the gateway's redirect policy.
+                if model_provider
+                    .info()
+                    .gateway_oauth
+                    .as_ref()
+                    .is_some_and(GatewayOAuthConfig::forwards_credentials)
+                {
+                    return Ok(None);
+                }
                 let http_client_factory = self.config.http_client_factory().with_network_policy(
                     self.config
                         .application_network_policy

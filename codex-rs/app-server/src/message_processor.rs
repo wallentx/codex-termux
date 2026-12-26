@@ -1,3 +1,4 @@
+use codex_core_plugins::CompositePluginProvider;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -421,6 +422,7 @@ impl MessageProcessor {
                 config.as_ref(),
                 startup,
                 codex_core::CodexAppsToolsCache::default(),
+                Arc::new(CompositePluginProvider::local_and_remote()),
                 session_source,
                 environment_manager,
                 thread_extensions(
@@ -497,7 +499,6 @@ impl MessageProcessor {
         let app_list_shutdown_token = CancellationToken::new();
         let request_serialization_queues = RequestSerializationQueues::default();
         let config_processor = ConfigRequestProcessor::new(
-            outgoing.clone(),
             config_manager.clone(),
             thread_manager.clone(),
             Arc::clone(&model_catalog),
@@ -549,6 +550,7 @@ impl MessageProcessor {
             auth_manager.clone(),
             Arc::clone(&thread_manager),
             Arc::clone(&config),
+            config_manager.clone(),
             feedback,
             log_db.clone(),
             state_db.clone(),
@@ -899,6 +901,8 @@ impl MessageProcessor {
                 ServerNotification::RemoteControlStatusChanged(status),
             )
             .await;
+        // Embedded clients can supply a catalog in memory that a config reload would discard.
+        self.catalog_processor.connection_initialized().await;
         self.connection_initialized(activation.id, activation.request_attestation)
             .await;
         activation.broadcasts.open();
@@ -1311,11 +1315,11 @@ impl MessageProcessor {
             ClientRequest::ConfigBatchWrite { params, .. } => {
                 self.config_processor.batch_write(params).await.map(Some)
             }
-            ClientRequest::ExperimentalFeatureEnablementSet { params, .. } => {
-                self.config_processor
-                    .experimental_feature_enablement_set(request_id.clone(), params)
-                    .await
-            }
+            ClientRequest::ExperimentalFeatureEnablementSet { params, .. } => self
+                .config_processor
+                .set_experimental_feature_enablement(params)
+                .await
+                .map(|response| Some(response.into())),
             ClientRequest::RemoteControlEnable { params, .. } => self
                 .remote_control_processor
                 .enable(
@@ -1864,7 +1868,9 @@ impl MessageProcessor {
                 self.plugin_processor.plugin_uninstall(params).await
             }
             ClientRequest::ModelList { params, .. } => {
-                self.catalog_processor.model_list(params).await
+                self.catalog_processor
+                    .model_list(request_id.clone(), params)
+                    .await
             }
             ClientRequest::ExperimentalFeatureList { params, .. } => {
                 self.catalog_processor
@@ -1917,7 +1923,9 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::TurnSteer { params, .. } => {
-                self.turn_processor.turn_steer(&request_id, params).await
+                self.turn_processor
+                    .turn_steer(&request_id, params, &self.thread_processor.background_tasks)
+                    .await
             }
             ClientRequest::TurnSettingsUpdate { params, .. } => {
                 self.turn_processor
@@ -1930,9 +1938,8 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::ThreadRealtimeStart { params, .. } => {
-                let sideband_base_url = None;
                 self.turn_processor
-                    .thread_realtime_start(&request_id, params, sideband_base_url)
+                    .thread_realtime_start(&request_id, params, session.origin)
                     .await
             }
             ClientRequest::ThreadRealtimeAppendAudio { params, .. } => {
@@ -2061,6 +2068,11 @@ impl MessageProcessor {
                     .await
                     .map(|response| Some(response.into()))
             }
+            ClientRequest::AccountSessionsAdd { params, .. } => self
+                .account_processor
+                .add_account_session(params)
+                .await
+                .map(|response| Some(response.into())),
             ClientRequest::AccountSessionsList { params, .. } => self
                 .account_processor
                 .list_account_sessions(params)
@@ -2110,6 +2122,11 @@ impl MessageProcessor {
             }
             ClientRequest::GetWorkspaceMessages { .. } => {
                 self.account_processor.get_workspace_messages().await
+            }
+            ClientRequest::DismissOrganizationMessage { params, .. } => {
+                self.account_processor
+                    .dismiss_organization_message(params)
+                    .await
             }
             ClientRequest::SendAddCreditsNudgeEmail { params, .. } => {
                 self.account_processor

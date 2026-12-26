@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::responses_metadata::AGENT_NAME_KEY;
+use crate::responses_metadata::CLIENT_SESSION_VIRTUAL_HEADER;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_metadata::MAX_EXTRA_METADATA_VALUE_BYTES;
@@ -46,6 +47,11 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_git_discovery::GitRootDiscovery;
 use futures::FutureExt;
 use futures::future::FusedFuture;
+
+mod sampling_lineage;
+pub(crate) use sampling_lineage::PendingReports;
+pub(crate) use sampling_lineage::SampleResult;
+pub(crate) use sampling_lineage::supported_response_id;
 
 // Memory requests await this optional metadata before sending their model request.
 const MEMORY_GIT_METADATA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -170,10 +176,11 @@ impl TurnGitEnrichment {
 
 #[derive(Debug)]
 pub(crate) struct TurnMetadataState {
+    pub(crate) sampling: sampling_lineage::SamplingLineage,
     cwd: AbsolutePathBuf,
     session_id: String,
     thread_id: String,
-    agent_name: String,
+    pub(crate) agent_name: String,
     forked_from_thread_id: Option<ThreadId>,
     parent_thread_id: Option<ThreadId>,
     parent_turn_id: OnceLock<String>,
@@ -183,6 +190,7 @@ pub(crate) struct TurnMetadataState {
     subagent_kind: Option<String>,
     thread_source: Option<ThreadSource>,
     turn_trigger: OnceLock<String>,
+    client_session: OnceLock<String>,
     turn_id: String,
     pub(crate) turn_model: String,
     // TODO(anp): Derive this cached tag from TurnEnvironment::sandbox_context
@@ -271,12 +279,14 @@ impl TurnMetadataState {
             subagent_kind: subagent_metadata_kind(session_source),
             thread_source,
             turn_trigger: OnceLock::new(),
+            client_session: OnceLock::new(),
             turn_id,
             turn_model: model_info.slug.clone(),
             sandbox_tags,
             auto_review_enabled,
             node_repl_auto_review_required: model_info.computer_use_review_required(),
             node_repl_disabled: model_info.node_repl_disabled,
+            sampling: Default::default(),
             git_enrichment: Mutex::default(),
             turn_started_at_unix_ms: RwLock::new(None),
             inferred_workspace_kind: OnceLock::new(),
@@ -373,6 +383,7 @@ impl TurnMetadataState {
             installation_id,
             window_id,
             request_kind: Some(request_kind),
+            client_session: self.client_session.get().cloned(),
             ..metadata
         }
     }
@@ -427,6 +438,21 @@ impl TurnMetadataState {
         &self,
         update: ResponsesApiClientMetadataUpdate,
     ) {
+        // The request that starts a turn supplies its attribution.
+        // These reserved keys are filtered out of model and tool metadata below.
+        let launch_value = |key: &str| {
+            update
+                .patch
+                .as_ref()
+                .and_then(|map| map.get(key))
+                .or_else(|| update.replacement.as_ref().and_then(|map| map.get(key)))
+        };
+        // Responses parses and validates this value. Keep the original string within the cap.
+        if let Some(raw) = launch_value(CLIENT_SESSION_VIRTUAL_HEADER)
+            && raw.len() <= MAX_EXTRA_METADATA_VALUE_BYTES
+        {
+            let _ = self.client_session.set(raw.clone());
+        }
         self.update_responsesapi_client_metadata(update);
     }
 
@@ -477,7 +503,12 @@ impl TurnMetadataState {
         &self,
         responses_api_metadata: BTreeMap<String, String>,
     ) {
+        // Preserve the legacy public config value as ordinary turn metadata.
+        let mut responses_api_metadata = responses_api_metadata;
+        let configured_client_session =
+            responses_api_metadata.remove_entry(CLIENT_SESSION_VIRTUAL_HEADER);
         let mut metadata = filter_extra_metadata(responses_api_metadata);
+        metadata.extend(configured_client_session);
         // Only explicit per-turn metadata can acknowledge a reviewed block.
         metadata.remove("misalignment_override");
         *self

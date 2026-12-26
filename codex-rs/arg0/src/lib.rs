@@ -11,6 +11,8 @@ use codex_exec_server::CODEX_ARG0_EXEC_HELPER_ARG1;
 use codex_exec_server::CODEX_FS_HELPER_ARG1;
 use codex_install_context::InstallContext;
 use codex_sandboxing::linux::CODEX_LINUX_SANDBOX_ARG0;
+use codex_utils_file_lock::TryFileLockOutcome;
+use codex_utils_file_lock::try_lock_exclusive_optional;
 use codex_utils_home_dir::find_codex_home;
 #[cfg(target_os = "windows")]
 use codex_windows_sandbox::CODEX_WINDOWS_SANDBOX_ARG1;
@@ -19,6 +21,9 @@ use std::os::unix::fs::symlink;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use tempfile::TempDir;
+
+#[cfg(target_os = "linux")]
+mod linux_startup_env;
 
 /// Pane-scoped credential. Only the interactive CLI may retain a private copy.
 pub const TERMINAL_RESUME_TOKEN_ENV: &str = "OSC7577_TOKEN";
@@ -46,13 +51,13 @@ pub struct Arg0DispatchPaths {
 pub struct Arg0PathEntryGuard {
     // Fields drop in declaration order. Close the lock before removing its
     // directory so NFS does not retain the open file as a `.nfs*` entry.
-    _lock_file: File,
+    _lock_file: Option<File>,
     _temp_dir: TempDir,
     paths: Arg0DispatchPaths,
 }
 
 impl Arg0PathEntryGuard {
-    fn new(temp_dir: TempDir, lock_file: File, paths: Arg0DispatchPaths) -> Self {
+    fn new(temp_dir: TempDir, lock_file: Option<File>, paths: Arg0DispatchPaths) -> Self {
         Self {
             _temp_dir: temp_dir,
             _lock_file: lock_file,
@@ -66,18 +71,16 @@ impl Arg0PathEntryGuard {
 }
 
 pub fn arg0_dispatch() -> Option<Arg0PathEntryGuard> {
-    // Linux procfs retains the initial environment even after remove_var.
     let keys = [TERMINAL_RESUME_TOKEN_ENV, LEGACY_RESUME_TOKEN_ENV];
-    #[cfg(target_os = "linux")]
-    if keys.iter().any(|key| std::env::var_os(key).is_some())
-        && let Err(err) = codex_process_hardening::disable_process_dumping()
-    {
-        eprintln!("Could not protect the terminal resume credential: {err}");
-        std::process::exit(1);
-    }
+    // The interactive CLI has already copied the current token. Scrub both
+    // original values before removing the entries or starting any helpers.
     for key in keys {
         // SAFETY: single-threaded startup, before even the Linux spawn helper.
-        unsafe { std::env::remove_var(key) };
+        unsafe {
+            #[cfg(target_os = "linux")]
+            linux_startup_env::scrub_value(key);
+            std::env::remove_var(key);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -421,7 +424,13 @@ fn prepare_aliases_in_home(
         .create(true)
         .truncate(false)
         .open(&lock_path)?;
-    lock_file.try_lock()?;
+    let lock_file = match try_lock_exclusive_optional(&lock_file)? {
+        TryFileLockOutcome::Acquired => Some(lock_file),
+        TryFileLockOutcome::Unsupported => None,
+        TryFileLockOutcome::WouldBlock => {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+        }
+    };
 
     for filename in &[
         APPLY_PATCH_ARG0,
@@ -580,10 +589,9 @@ fn try_lock_dir(dir: &Path) -> std::io::Result<Option<File>> {
         Err(err) => return Err(err),
     };
 
-    match lock_file.try_lock() {
-        Ok(()) => Ok(Some(lock_file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(err) => Err(err.into()),
+    match try_lock_exclusive_optional(&lock_file)? {
+        TryFileLockOutcome::Acquired => Ok(Some(lock_file)),
+        TryFileLockOutcome::WouldBlock | TryFileLockOutcome::Unsupported => Ok(None),
     }
 }
 
@@ -651,6 +659,7 @@ mod tests {
                 resources_dir: None,
                 path_dir: Some(path_dir.clone()),
             }),
+            executable_stamp: None,
         };
 
         Ok(PackagePathTestFixture {
@@ -713,7 +722,7 @@ mod tests {
         let alias_path = temp_dir.path().join("codex-linux-sandbox");
         let path_entry = Arg0PathEntryGuard::new(
             temp_dir,
-            lock_file,
+            Some(lock_file),
             Arg0DispatchPaths {
                 main_execve_wrapper_exe: None,
                 codex_self_exe: Some(PathBuf::from("/usr/bin/codex")),
@@ -805,7 +814,7 @@ mod tests {
         let lock_file = create_lock(temp_dir.path())?;
         let path_entry = Arg0PathEntryGuard::new(
             temp_dir,
-            lock_file,
+            Some(lock_file),
             Arg0DispatchPaths {
                 main_execve_wrapper_exe: None,
                 codex_self_exe: Some(PathBuf::from("/usr/bin/codex")),
@@ -898,7 +907,13 @@ mod tests {
         let dir = root.path().join("locked");
         fs::create_dir(&dir)?;
         let lock_file = create_lock(&dir)?;
-        lock_file.try_lock()?;
+        match try_lock_exclusive_optional(&lock_file)? {
+            TryFileLockOutcome::Acquired => {}
+            TryFileLockOutcome::Unsupported => return Ok(()),
+            TryFileLockOutcome::WouldBlock => {
+                panic!("newly created lock file should not be locked");
+            }
+        }
 
         janitor_cleanup(root.path())?;
 

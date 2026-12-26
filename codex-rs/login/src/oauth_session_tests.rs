@@ -211,11 +211,11 @@ async fn expired_tokens_refresh_once_when_the_response_omits_rotation_and_expiry
     );
 }
 
-#[tokio::test]
-async fn different_configurations_refresh_under_the_same_store_lock() {
-    let server = MockServer::start().await;
+fn two_sign_ins(
+    server: &MockServer,
+) -> (OAuthSessionManager, OAuthSessionManager, tempfile::TempDir) {
     let keyring = Arc::new(MockKeyringStore::default());
-    let (first, home) = client(config(&server), keyring.clone());
+    let (first, home) = client(config(server), keyring.clone());
     let mut other_config = first.state.config.clone();
     other_config.client_id = "other-client".to_string();
     let second = OAuthSessionManager::new(
@@ -225,6 +225,13 @@ async fn different_configurations_refresh_under_the_same_store_lock() {
         keyring,
     )
     .expect("independent configuration");
+    (first, second, home)
+}
+
+#[tokio::test]
+async fn different_configurations_refresh_under_the_same_store_lock() {
+    let server = MockServer::start().await;
+    let (first, second, home) = two_sign_ins(&server);
     for (manager, refresh_token) in [(&first, "refresh-a"), (&second, "refresh-b")] {
         save_token(
             manager,
@@ -579,7 +586,7 @@ async fn browser_authorization_exchanges_and_persists_under_the_store_lock() {
         .expect(/*r*/ 1)
         .mount(&server)
         .await;
-    let mut cached = Arc::clone(&client.state.cached_token).lock_owned().await;
+    let mut cached = Arc::clone(&client.session.cached_token).lock_owned().await;
     let token = client
         .authorize_with_browser(&mut cached, |authorization_url| {
             let query = authorization_url
@@ -663,7 +670,7 @@ async fn token_grants_reject_redirects_without_sending_credentials_to_the_target
                     .expect_err("refresh redirect")
             }
             Grant::AuthorizationCode => {
-                let mut cached = Arc::clone(&client.state.cached_token).lock_owned().await;
+                let mut cached = Arc::clone(&client.session.cached_token).lock_owned().await;
                 client
                     .authorize_with_browser(&mut cached, complete_browser_authorization)
                     .await
@@ -827,7 +834,7 @@ async fn cancelled_refresh_still_records_rotated_or_rejected_credentials() {
         release.send(()).expect("release response");
         server.await.expect("token response task");
         // Taking the same cache lock waits for the detached transaction to finish persisting.
-        let cached = Arc::clone(&manager.state.cached_token).lock_owned().await;
+        let cached = Arc::clone(&manager.session.cached_token).lock_owned().await;
         if rejected {
             drop(cached);
             assert_eq!(
@@ -886,7 +893,7 @@ async fn only_explicit_refresh_grant_rejections_request_reauthorization() {
             Some("old-refresh"),
             Utc::now().timestamp() - 1,
         );
-        let mut cached = Arc::clone(&manager.state.cached_token).lock_owned().await;
+        let mut cached = Arc::clone(&manager.session.cached_token).lock_owned().await;
         let result = manager
             .refresh(&mut cached, &super::RefreshPolicy::WhenExpired)
             .await;
@@ -1063,6 +1070,41 @@ async fn malformed_token_response_keeps_credentials_and_omits_decoder_secrets() 
 }
 
 #[tokio::test]
+async fn a_failed_first_login_cannot_restore_an_empty_store_on_retry() -> std::io::Result<()> {
+    let server = MockServer::start().await;
+    let keyring = Arc::new(MockKeyringStore::default());
+    let (manager, home) = client(config(&server), keyring);
+    let path = home.path().join("secrets/gateway_oauth.age");
+    let blocked = path.clone();
+    Mock::given(method("POST"))
+        .and(body_string_contains("grant_type=authorization_code"))
+        .respond_with(move |_: &wiremock::Request| {
+            std::fs::create_dir(&blocked).expect("block saving the approved grant");
+            ResponseTemplate::new(200).set_body_json(json!({"access_token": "approved"}))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let login = manager
+        .login_with_browser(std::future::pending(), complete_browser_authorization)
+        .await;
+    assert!(login.is_err());
+    assert!(manager.session.cached_token.lock().await.pending.is_some());
+    std::fs::remove_dir(path)?;
+
+    // A peer deleting the already empty store leaves no evidence of logout.
+    // The next request must require sign-in even without a local logout event.
+    let result = manager
+        .clone()
+        .without_interactive_login()
+        .resolve_access_token()
+        .await;
+    assert!(result.as_ref().is_err_and(super::login_required));
+    assert!(manager.load_token()?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_save_retains_rotation_without_overwriting_a_new_external_login() {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Recovery {
@@ -1145,7 +1187,7 @@ async fn failed_save_retains_rotation_without_overwriting_a_new_external_login()
             .mount(&server)
             .await;
         {
-            let mut cached = Arc::clone(&manager.state.cached_token).lock_owned().await;
+            let mut cached = Arc::clone(&manager.session.cached_token).lock_owned().await;
             manager
                 .authorize_with_browser(&mut cached, complete_browser_authorization)
                 .await
@@ -1154,7 +1196,7 @@ async fn failed_save_retains_rotation_without_overwriting_a_new_external_login()
         }
         if recovery == Recovery::Expired {
             manager
-                .state
+                .session
                 .cached_token
                 .lock()
                 .await

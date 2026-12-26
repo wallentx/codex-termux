@@ -103,6 +103,15 @@ pub(crate) struct KeymapActionId {
 }
 
 impl KeymapActionId {
+    pub(crate) const HIDE_ALL_SIDEBARS: Self = Self {
+        context: KeymapContext::Global,
+        action: "hide_all_sidebars",
+    };
+
+    pub(super) fn is_view_navigation(self) -> bool {
+        self.context == KeymapContext::Global && matches!(self.action, "back" | "forward")
+    }
+
     pub(crate) fn is_side_pane(self) -> bool {
         self.context == KeymapContext::Global
             && matches!(
@@ -111,6 +120,7 @@ impl KeymapActionId {
                     | "focus_sidebar_content"
                     | "focus_sidebar_tabs"
                     | "hide_pane"
+                    | "hide_all_sidebars"
                     | "close_sidebar_tab"
                     | "sidebar_up"
                     | "sidebar_down"
@@ -132,6 +142,16 @@ impl KeymapActionId {
         use KeymapContext::Global;
         use KeymapContext::List;
 
+        if self.is_view_navigation() || other.is_view_navigation() {
+            let action = if self.is_view_navigation() {
+                other
+            } else {
+                self
+            };
+            // Navigation runs in the conversation and the root of Command Center.
+            return Global.overlaps(action.context)
+                || matches!(action.context, List | KeymapContext::Agents);
+        }
         if self.is_side_pane() && matches!(other.context, List | KeymapContext::Pager)
             || other.is_side_pane() && matches!(self.context, List | KeymapContext::Pager)
         {
@@ -335,6 +355,8 @@ define_runtime_action_bindings! {
         change_host,
         choose_cloud_environment,
         open_agents,
+        back,
+        forward,
         open_transcript,
         find_transcript,
         select_transcript,
@@ -343,6 +365,7 @@ define_runtime_action_bindings! {
         focus_sidebar_content,
         focus_sidebar_tabs,
         hide_pane,
+        hide_all_sidebars,
         close_sidebar_tab,
         sidebar_up,
         sidebar_down,
@@ -432,6 +455,7 @@ define_runtime_action_bindings! {
         jump_bottom,
         delete_char,
         replace_char,
+        toggle_case,
         repeat_last_change,
         substitute_char,
         delete_to_line_end,

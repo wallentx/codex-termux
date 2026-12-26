@@ -8,6 +8,7 @@ use anyhow::Result;
 use chrono::DateTime;
 use chrono::Local;
 use chrono::Utc;
+use codex_config::test_support::CloudConfigBundleFixture;
 use codex_config::types::McpServerConfig;
 use codex_config::types::OtelExporterKind;
 use codex_core::SleepFuture;
@@ -17,6 +18,7 @@ use codex_core::TurnInputRequest;
 use codex_core::config::Config;
 use codex_core::config::Constrained;
 use codex_core::config::CurrentTimeReminderConfig;
+use codex_core::guardian_review::RecordedReviewMode;
 use codex_core::sandboxing::SandboxPermissions;
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
 use codex_extension_api::ExtensionRegistryBuilder;
@@ -33,9 +35,11 @@ use codex_models_manager::ModelOrigin;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_otel::MetricsClient;
 use codex_otel::MetricsConfig;
+use codex_prompts::TENANT_POLICY_CONFIG_PLACEHOLDER;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::WindowsSandboxLevel;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::PermissionProfileSnapshot;
@@ -53,6 +57,7 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EnvironmentConfig;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SandboxPolicy;
@@ -655,7 +660,7 @@ async fn guardian_review_recovers_after_compaction(
     let server = start_mock_server().await;
     let summary = "Guardian retained the user's standing authorization.";
     let with_parent_checkpoint = matches!(history, ReviewHistory::ParentCheckpoint);
-    let with_child_reply = !with_parent_checkpoint && compaction_errors.is_empty();
+    let reviewer_compacted = !with_parent_checkpoint && compaction_errors.is_empty();
     let store = Arc::new(codex_thread_store::InMemoryThreadStore::default());
     let mut builder = test_codex()
         .with_thread_store(store.clone())
@@ -670,6 +675,8 @@ async fn guardian_review_recovers_after_compaction(
                 .token_budget = Some(ModelTokenBudgetConfig {
                 enabled: !with_parent_checkpoint,
                 use_history_notes_extension: true,
+                history_notes_tools_in_code_mode: false,
+                history_notes_api_version: None,
                 reminder_threshold_tokens: 6_144,
                 reminder_message_template: "{n_remaining} tokens remain.".into(),
                 guidance_message: "Save state before resetting context.".into(),
@@ -684,7 +691,7 @@ async fn guardian_review_recovers_after_compaction(
                     .disable(Feature::GuardianReuseParentCompaction)
                     .expect("use independent review history");
             }
-            if with_child_reply {
+            if reviewer_compacted {
                 config.update_plan_enabled = true;
                 config
                     .features
@@ -762,6 +769,8 @@ async fn guardian_review_recovers_after_compaction(
                 "temporary compaction failure before input admission",
             ));
         }
+    }
+    if reviewer_compacted {
         response_events.push(sse(vec![
             json!({
                 "type": "response.output_item.done",
@@ -792,7 +801,7 @@ async fn guardian_review_recovers_after_compaction(
             ev_completed("resp-parent-done"),
         ]),
     ]);
-    if with_child_reply {
+    if reviewer_compacted {
         // Queued progress reaches the parent at the next sampling boundary.
         response_events.insert(
             0,
@@ -809,7 +818,7 @@ async fn guardian_review_recovers_after_compaction(
     let responses = mount_sse_sequence(&server, response_events).await;
 
     let user_authorization = "Read the internal evaluation samples I have authorized.";
-    if with_child_reply {
+    if reviewer_compacted {
         let parent = codex_protocol::AgentPath::root();
         test.codex
             .submit(Op::InterAgentCommunication {
@@ -858,15 +867,16 @@ async fn guardian_review_recovers_after_compaction(
     assert_eq!(
         guardian_requests[0].body_json()["client_metadata"]["thread_id"]
             == guardian_requests[1].body_json()["client_metadata"]["thread_id"],
-        !with_parent_checkpoint,
-        "checkpoint recovery should retire the compacted reviewer"
+        reviewer_compacted,
+        "only successful reviewer compaction should keep the same reviewer"
     );
 
     assert_eq!(
-        requests[0].has_content_kinds(&["token_budget.context_window"; 3]),
-        !with_parent_checkpoint
+        requests[0].thread_hints().len(),
+        usize::from(!with_parent_checkpoint)
     );
     for request in &guardian_requests {
+        assert!(request.thread_hints().is_empty());
         assert!(!request.has_content_kinds(&["token_budget.context_window"; 3]));
     }
     let compact_requests = requests
@@ -875,7 +885,7 @@ async fn guardian_review_recovers_after_compaction(
         .collect::<Vec<_>>();
     assert_eq!(
         compact_requests.len(),
-        usize::from(!with_parent_checkpoint) + compaction_errors.len(),
+        usize::from(reviewer_compacted) + compaction_errors.len(),
     );
     assert_eq!(
         compact_requests
@@ -885,7 +895,7 @@ async fn guardian_review_recovers_after_compaction(
         vec![verdict_format; compact_requests.len()],
         "compaction and retries must preserve the verdict format"
     );
-    if with_child_reply {
+    if reviewer_compacted {
         let replies = |request: &core_test_support::responses::ResponsesRequest| {
             request
                 .input()
@@ -908,8 +918,8 @@ async fn guardian_review_recovers_after_compaction(
         };
         assert_eq!(replies(guardian_requests[1]), retained);
         assert_eq!(replies(guardian_requests[2]), retained);
-    }
-    if let Some(compact_request) = compact_requests.first() {
+
+        let compact_request = compact_requests[0];
         let reviewer = test
             .thread_store
             .load_latest_model_context(LoadThreadHistoryParams {
@@ -931,6 +941,8 @@ async fn guardian_review_recovers_after_compaction(
         assert!(checkpoint.replacement_history.iter().flatten().any(|entry| {
             matches!(&entry.item, ResponseItem::Compaction { encrypted_content, .. } if encrypted_content == summary)
         }));
+    }
+    if let Some(compact_request) = compact_requests.first() {
         assert!(
             compact_request
                 .message_input_texts("user")
@@ -946,14 +958,14 @@ async fn guardian_review_recovers_after_compaction(
         );
     }
     let second_request = guardian_requests[1];
-    assert_eq!(
-        second_request.inputs_of_type("compaction")[0]["encrypted_content"],
-        if with_parent_checkpoint {
-            "parent checkpoint"
-        } else {
-            summary
-        }
-    );
+    let compactions = second_request.inputs_of_type("compaction");
+    if with_parent_checkpoint {
+        assert_eq!(compactions[0]["encrypted_content"], "parent checkpoint");
+    } else if reviewer_compacted {
+        assert_eq!(compactions[0]["encrypted_content"], summary);
+    } else {
+        assert!(compactions.is_empty());
+    }
     let latest_review = second_request
         .message_input_text_groups("user")
         .pop()
@@ -963,11 +975,11 @@ async fn guardian_review_recovers_after_compaction(
         latest_review.contains("POST_REVIEW_DIAGNOSTIC"),
         "recovery must retain evidence not yet admitted to the reviewer"
     );
-    if with_parent_checkpoint {
+    if !reviewer_compacted {
         assert!(latest_review.contains(">>> TRANSCRIPT START\n"));
         assert!(
             latest_review.contains(user_authorization),
-            "the replacement reviewer must receive authorization after the parent checkpoint"
+            "the replacement reviewer must receive the user authorization"
         );
     } else {
         assert!(latest_review.contains(">>> TRANSCRIPT DELTA START\n"));
@@ -1044,7 +1056,9 @@ async fn guardian_requests_record_only_their_own_tool_calls() -> Result<()> {
     let guardian_tool_args = json!({
         "cmd": "printf guardian-metadata-own-call",
         "login": false,
-        "yield_time_ms": 1000,
+        // The next request checks the completed command's metadata without a poll.
+        // A cold sandbox can still be starting after the first second.
+        "yield_time_ms": 5_000,
     });
     let responses = mount_sse_sequence(
         &server,
@@ -1659,16 +1673,21 @@ async fn guardian_node_repl_policy_follows_production_approval_path(
     Ok(())
 }
 
-#[test_case("recovered", &["codex-auto-review"; 2], 1; "refresh_restores_reviewer")]
-#[test_case("cache_write_error", &["codex-auto-review"; 2], 1; "failed_cache_write_keeps_recovered_reviewer")]
+const EXPECTED_AUTO_REVIEWS: &[&str] = &["codex-auto-review"; 2];
+
+#[test_case("recovered", EXPECTED_AUTO_REVIEWS, 1; "refresh_restores_reviewer")]
+#[test_case("cache_write_error", EXPECTED_AUTO_REVIEWS, 1; "failed_cache_write_keeps_recovered_reviewer")]
 #[test_case("still_missing", &["guardian-parent-a"; 2], 1; "missing_reviewer_keeps_fallback")]
 #[test_case("fetch_error", &["guardian-parent-a"; 2], 1; "failed_refresh_keeps_fallback")]
 #[test_case("static_catalog", &["guardian-parent-a"; 2], 0; "custom_file_is_authoritative")]
 #[test_case("provider_catalog", &["guardian-parent-a"; 2], 0; "custom_url_is_authoritative")]
-#[test_case("already_available", &["codex-auto-review"; 2], 0; "available_reviewer_needs_no_refresh")]
+#[test_case("already_available", EXPECTED_AUTO_REVIEWS, 0; "available_reviewer_needs_no_refresh")]
+#[test_case("host_catalog", EXPECTED_AUTO_REVIEWS, 1; "host_refreshes_cached_managed_reviewer")]
+#[test_case("host_fetch_error", EXPECTED_AUTO_REVIEWS, 1; "failed_refresh_cannot_authorize_cached_template")]
+#[test_case("custom_route", EXPECTED_AUTO_REVIEWS, 0; "custom_route_cannot_supply_managed_template")]
 #[test_case("override", &["guardian-parent-b"; 2], 0; "explicit_override_needs_no_refresh")]
-#[test_case("resumed", &["codex-auto-review"; 2], 1; "refresh_precedes_checkpoint_compatibility")]
-#[test_case("cancel_prewarm", &["codex-auto-review"; 2], 1; "refresh_survives_cancelled_prewarm")]
+#[test_case("resumed", EXPECTED_AUTO_REVIEWS, 1; "refresh_precedes_checkpoint_compatibility")]
+#[test_case("cancel_prewarm", EXPECTED_AUTO_REVIEWS, 1; "refresh_survives_cancelled_prewarm")]
 #[test_case("deadline", &[], 1; "catalog_wait_honors_review_deadline")]
 #[test_case("cancel_review", &[], 1; "catalog_wait_honors_interruption")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1692,18 +1711,29 @@ async fn guardian_refreshes_missing_default_reviewer_once(
     let mut preferred = initial_catalog.models[0].clone();
     preferred.slug = "codex-auto-review".to_string();
     preferred.comp_hash = Some("reviewer-checkpoint".to_owned());
-    refreshed_catalog.models.push(preferred);
-    if scenario == "already_available" {
-        initial_catalog = refreshed_catalog.clone();
+    let trusted_host = matches!(scenario, "host_catalog" | "host_fetch_error");
+    let managed_route = trusted_host || scenario == "custom_route";
+    if managed_route || scenario == "already_available" {
+        initial_catalog.models.push(preferred.clone());
     } else if scenario == "override" {
         initial_catalog.models[0].auto_review_model_override =
             Some("guardian-parent-b".to_string());
     }
+    if trusted_host {
+        let reviewer = preferred
+            .model_messages
+            .as_mut()
+            .and_then(|messages| messages.auto_review.as_mut())
+            .context("reviewer messages")?;
+        reviewer.policy_template =
+            Some(format!("live template: {TENANT_POLICY_CONFIG_PLACEHOLDER}").into());
+    }
+    refreshed_catalog.models.push(preferred);
     let initial_fetch = mount_models_once(&server, initial_catalog.clone()).await;
     // Install both responses before startup can prewarm Guardian. The one-shot
     // initial catalog wins first; subsequent fetches see the recovery response.
     let catalog_response = match scenario {
-        "fetch_error" => ResponseTemplate::new(400),
+        "fetch_error" | "host_fetch_error" => ResponseTemplate::new(http::StatusCode::BAD_REQUEST),
         "still_missing" => ResponseTemplate::new(200).set_body_json(&initial_catalog),
         "deadline" | "cancel_review" => ResponseTemplate::new(200)
             .set_body_json(&refreshed_catalog)
@@ -1732,10 +1762,25 @@ async fn guardian_refreshes_missing_default_reviewer_once(
     let release_response = release_response.drop_guard();
     let catalog_url = format!("{}/v1/models", server.uri());
     let configured_catalog = initial_catalog.clone();
+    let auth = || {
+        if managed_route {
+            CodexAuth::Headers(AuthHeaders::new(http::HeaderMap::new()))
+        } else {
+            CodexAuth::create_dummy_chatgpt_auth_for_testing()
+        }
+    };
     let mut builder = test_codex()
-        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_auth(auth())
         .with_model("guardian-parent-a")
         .with_config(move |config| {
+            if managed_route {
+                config.model_provider_id = "custom".to_string();
+                config
+                    .model_provider
+                    .capabilities
+                    .get_or_insert_default()
+                    .trusted_guardian_catalog = trusted_host;
+            }
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
             config.approvals_reviewer =
                 if matches!(scenario, "resumed" | "cancel_prewarm" | "cache_write_error") {
@@ -1752,6 +1797,23 @@ async fn guardian_refreshes_missing_default_reviewer_once(
                 config.model_provider.model_catalog_url = Some(catalog_url.into());
             }
         });
+    if managed_route {
+        builder = builder.with_cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                "guardian_policy_config = 'Workspace policy.'",
+            ),
+        );
+    }
+    if trusted_host {
+        // A different manager warmed only the disk cache for this session.
+        let seed = test_codex()
+            .with_auth(auth())
+            .with_model("guardian-parent-a")
+            .build_with_auto_env(&server)
+            .await?;
+        seed.codex.shutdown_and_wait().await?;
+        builder = builder.with_home(Arc::clone(&seed.home));
+    }
     if scenario == "resumed" {
         builder = builder.with_history_mode(codex_protocol::protocol::ThreadHistoryMode::Paginated);
     }
@@ -1893,7 +1955,18 @@ async fn guardian_refreshes_missing_default_reviewer_once(
     let review_models = requests
         .iter()
         .filter(|request| request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian")
-        .map(|request| request.body_json()["model"].clone())
+        .map(|request| {
+            if managed_route {
+                let instructions = request.instructions_text();
+                assert!(instructions.contains("Workspace policy."));
+                assert!(!instructions.contains("captured template:"));
+                assert_eq!(
+                    instructions.starts_with("live template: Workspace policy."),
+                    scenario == "host_catalog"
+                );
+            }
+            request.body_json()["model"].clone()
+        })
         .collect::<Vec<_>>();
     assert_eq!(json!(review_models), json!(expected_review_models));
     if scenario == "deadline" {
@@ -3747,5 +3820,103 @@ text(await tools.exec_command({
     assert!(samples["gpt-5.4"] > 0.0);
     assert!(samples["gpt-5.2"] > 0.0);
     streaming.shutdown().await;
+    Ok(())
+}
+
+const SEND_MESSAGE_ARGS: &str = r#"{"target":"/root/missing","message":"Confirm receipt."}"#;
+
+#[test_case(MultiAgentVersion::V2, "send_message", SEND_MESSAGE_ARGS, true; "v2 send enabled")]
+#[test_case(MultiAgentVersion::V2, "send_message", SEND_MESSAGE_ARGS, false; "v2 send disabled")]
+#[test_case(MultiAgentVersion::V3, "stop_agent", r#"{"target":"/root/missing"}"#, true; "v3 stop enabled")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_native_agent_review_requires_live_registration(
+    version: MultiAgentVersion,
+    name: &str,
+    arguments: &str,
+    enabled: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let recorder = Arc::new(RecordingToolLifecycleContributor::default());
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.tool_lifecycle_contributor(recorder.clone());
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_model_info_override("gpt-5.5", move |model| {
+            model.multi_agent_version = Some(version);
+        })
+        .with_config(move |config| {
+            for feature in [Feature::Collab, Feature::MultiAgentV2] {
+                config
+                    .features
+                    .enable(feature)
+                    .expect("enable multi-agent tools");
+            }
+            config
+                .features
+                .set_enabled(Feature::GuardianNativeMultiAgentHistory, enabled)
+                .expect("set the native agent review flag");
+            config.multi_agent_v2.tool_namespace = Some("collaboration".to_owned());
+            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let verdict = r#"{"outcome":"allow","risk_level":"low","user_authorization":"high","rationale":"Requested action."}"#;
+    let mock = core_test_support::responses::mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("assessment", verdict),
+            ev_completed("review"),
+        ]),
+    )
+    .await;
+    let call = json!({
+        "type": "function_call",
+        "namespace": "collaboration",
+        "name": name,
+        "call_id": "recorded-call",
+        "arguments": arguments,
+        "encrypted_function_args": [],
+    });
+    let result = test
+        .codex
+        .review_recorded_call(
+            &serde_json::from_value(call.clone())?,
+            RecordedReviewMode::Transcript {
+                root_evidence: None,
+            },
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    if enabled {
+        let result = result?;
+        assert_eq!(result.call_id, "recorded-call");
+        assert_eq!(result.assessment.rationale, "Requested action.");
+        let calls = mock.single_request().inputs_of_type("function_call");
+        let [reviewed] = calls.as_slice() else {
+            panic!("expected one reviewed function call, got {calls:?}");
+        };
+        for (field, expected) in call
+            .as_object()
+            .expect("recorded call must be a JSON object")
+        {
+            assert_eq!(&reviewed[field.as_str()], expected, "{field}");
+        }
+    } else {
+        let error = result.expect_err("disabled native review must reject the call");
+        assert!(matches!(
+            error.details(),
+            CodexErrorDetails::InvalidRequest(message) if message == "unsupported tool for direct review"
+        ));
+        assert!(mock.requests().is_empty());
+    }
+    assert!(
+        recorder
+            .call_ids
+            .lock()
+            .expect("tool start recorder lock should not be poisoned")
+            .is_empty()
+    );
     Ok(())
 }

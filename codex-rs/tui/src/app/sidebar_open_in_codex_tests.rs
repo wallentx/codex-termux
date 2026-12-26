@@ -67,7 +67,6 @@ async fn open_in_codex_scenario() -> Result<()> {
         &crate::AppServerTarget::Embedded,
         Vec::new(),
         codex_config::LoaderOverrides::without_managed_config_for_tests(),
-        /*state_db*/ None,
         Arc::clone(&app.environment_manager),
     )
     .await?;
@@ -77,6 +76,7 @@ async fn open_in_codex_scenario() -> Result<()> {
     server
         .start_dynamic_tool_mcp(
             config.clone(),
+            /*source_config*/ Default::default(),
             app.local_settings.workspace_enabled(&config),
             app.app_event_tx
                 .for_connection(server.backend_id(), generation),
@@ -198,15 +198,15 @@ async fn open_in_codex_scenario() -> Result<()> {
 
     // A pending user click takes priority until it resolves, even across a thread switch.
     app.open_document(
-        &mut tui,
-        &mut server,
+        &tui,
+        &server,
         caller_id,
         crate::markdown_render::FileLink {
             path: "old.md".into(),
             location: None,
+            environment: None,
         },
-    )
-    .await?;
+    );
     boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Resize(size))).await?;
     assert!(visible_content(&app).is_none());
     switch_to(&mut app, &background).await?;
@@ -331,10 +331,10 @@ async fn open_in_codex_scenario() -> Result<()> {
     );
     finish_document_request(&mut app, &mut tui, &mut server).await?;
     let doc = app.sidebar_mut().documents.get_mut(&note_tab).unwrap();
-    let (watch, refresh) = doc.watch.as_ref().unwrap();
-    let watch = *watch;
+    let subscription = doc.watch.as_ref().unwrap();
+    let watch = subscription.request;
     std::fs::write(&note, "Changed workspace file")?;
-    refresh.send(())?;
+    subscription.refresh.send(())?;
     finish_document_request(&mut app, &mut tui, &mut server).await?;
     let (_, cells) = app
         .sidebar_mut()
@@ -363,7 +363,7 @@ async fn open_in_codex_scenario() -> Result<()> {
             .watch
             .as_ref()
             .unwrap()
-            .0,
+            .request,
         watch
     );
 

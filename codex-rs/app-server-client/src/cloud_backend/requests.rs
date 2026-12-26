@@ -22,6 +22,7 @@ pub(super) struct UnsupportedOperation(pub(super) String);
 pub(super) struct Requests {
     pub(super) client: std::sync::Arc<cloud::Client>,
     pub(super) account: protocol::GetAccountResponse,
+    pub(super) user_config_files: Vec<std::path::PathBuf>,
     pub(super) loaded: Option<Box<protocol::ThreadResumeResponse>>,
     pub(super) warned_partial_history: Option<String>,
 }
@@ -35,6 +36,7 @@ pub(super) enum Response {
     Attach(Box<protocol::ThreadResumeResponse>),
     Archived(String),
     NameSaved(protocol::ThreadSetNameParams),
+    SectionMoved(protocol::ThreadSectionChangedNotification),
 }
 
 pub(crate) async fn list_turns(
@@ -65,6 +67,7 @@ pub(crate) async fn list_turns(
             .into_iter()
             .map(|entry| events::turn(entry.summary).map(Into::into))
             .collect::<Result<_>>()?,
+        items_revision: None,
         next_cursor: page.next_cursor,
         backwards_cursor: page.backwards_cursor,
     })?)
@@ -101,12 +104,9 @@ impl Requests {
         if params.include_turns {
             bail!("Use paginated history for cloud conversations.");
         }
-        let loaded = self
-            .loaded
-            .as_deref()
-            .map(|settings| &settings.thread)
+        let loaded = parked
+            .or_else(|| self.loaded.as_deref().map(|settings| &settings.thread))
             .filter(|thread| thread.id == params.thread_id)
-            .or(parked)
             .ok_or_else(|| eyre!("Open this cloud conversation before reading its transcript."))?;
         let mut thread = serde_json::to_value(loaded)?;
         if let Some(status) = status {
@@ -120,6 +120,7 @@ impl Requests {
         request: protocol::ClientRequest,
         mode: cloud::SubmissionMode,
         environment: Option<cloud::EnvironmentSelection>,
+        skill_files: Vec<String>,
         output: &mpsc::UnboundedSender<crate::AppServerEvent>,
     ) -> Result<Response> {
         use protocol::ClientRequest as Request;
@@ -128,11 +129,35 @@ impl Requests {
             Request::GetAccount { .. } => serde_json::to_value(&self.account)?,
             Request::ThreadList { params, .. } => {
                 let query = thread_list_query(params)?;
-                let mut page = self.client.list_threads(&query).await?;
+                let mut page = match self.client.list_threads(&query).await {
+                    Err(cloud::Error::Rpc(status))
+                        if matches!(query.sort_key, cloud::ThreadSortKey::SectionPosition(_))
+                            && status.code == 3
+                            && status.message == "thread sections are not enabled" =>
+                    {
+                        return Err(UnsupportedOperation("Thread sections".to_owned()).into());
+                    }
+                    result => result?,
+                };
                 for thread in &mut page.data {
                     use_paginated_history(thread);
                 }
                 serde_json::to_value(page)?
+            }
+            Request::ThreadSectionMove { params, .. } => {
+                self.client
+                    .move_thread_to_section(
+                        params.thread_id.clone(),
+                        params.section_id.clone(),
+                        params.before_thread_id,
+                    )
+                    .await?;
+                return Ok(Response::SectionMoved(
+                    protocol::ThreadSectionChangedNotification {
+                        thread_id: params.thread_id,
+                        section_id: params.section_id,
+                    },
+                ));
             }
             Request::ThreadSetName { mut params, .. } => {
                 params.name = params.name.trim().to_owned();
@@ -171,9 +196,24 @@ impl Requests {
                         "Cloud conversations start with server defaults. Custom settings are not supported yet."
                     );
                 }
+                let (model, effort) = if model.is_none()
+                    && provider.is_none()
+                    && let Some((saved, effort)) =
+                        super::model_defaults::load(&self.user_config_files, &self.client).await
+                {
+                    (Some(saved), effort)
+                } else {
+                    (model, None)
+                };
                 let settings = self
                     .client
-                    .prewarm_thread_with_service_name(model, provider, environment, service_name)
+                    .prewarm_thread_with_service_name(
+                        model,
+                        provider,
+                        environment,
+                        service_name,
+                        effort,
+                    )
                     .await?;
                 return attach_response(settings);
             }
@@ -259,6 +299,7 @@ impl Requests {
             Request::TurnStart { params, .. } => {
                 let mut message = cloud_message(params)?;
                 message.mode = mode;
+                message.skill_files = skill_files;
                 let admission = match self.client.add_user_message(&message).await {
                     Err(cloud::MutationError::InvalidRequest) => {
                         return Err(PreflightRejection(
@@ -325,7 +366,9 @@ fn thread_list_query(params: protocol::ThreadListParams) -> Result<cloud::Thread
     if !matches!(sources, [] | [Cli, VsCode] | [VsCode, Cli])
         || params.cwd.is_some()
         || params.search_term.is_some()
-        || params.section_id.is_some()
+        || (params.section_id.is_some()
+            && (params.sort_key != Some(protocol::ThreadSortKey::SectionPosition)
+                || params.included_thread_ids.is_some()))
         || params.project_id.is_some()
         || params.parent_thread_id.is_some()
         || params.ancestor_thread_id.is_some()
@@ -351,10 +394,18 @@ fn thread_list_query(params: protocol::ThreadListParams) -> Result<cloud::Thread
             Some(protocol::ThreadSortKey::UpdatedAt) => cloud::ThreadSortKey::UpdatedAt,
             Some(protocol::ThreadSortKey::RecencyAt) => cloud::ThreadSortKey::RecencyAt,
             Some(protocol::ThreadSortKey::SectionPosition) => {
-                bail!("Cloud section ordering is not supported yet.");
+                let id = params
+                    .section_id
+                    .flatten()
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| eyre!("Cloud section ordering requires a section ID."))?;
+                cloud::ThreadSortKey::SectionPosition(id)
             }
         },
         sort_direction: match params.sort_direction {
+            None if params.sort_key == Some(protocol::ThreadSortKey::SectionPosition) => {
+                cloud::ThreadSortDirection::Asc
+            }
             Some(protocol::SortDirection::Asc) => cloud::ThreadSortDirection::Asc,
             Some(protocol::SortDirection::Desc) | None => cloud::ThreadSortDirection::Desc,
         },
@@ -366,6 +417,33 @@ fn history_order(direction: protocol::SortDirection) -> cloud::HistoryOrder {
         protocol::SortDirection::Asc => cloud::HistoryOrder::Ascending,
         protocol::SortDirection::Desc => cloud::HistoryOrder::Descending,
     }
+}
+
+// Only a bound composer span selects a built-in. Bare names and pasted links are text.
+pub(crate) fn selected_builtin_skills(input: &[protocol::UserInput]) -> Vec<String> {
+    let mut selected = std::collections::BTreeSet::new();
+    for item in input {
+        let protocol::UserInput::Text {
+            text,
+            text_elements,
+        } = item
+        else {
+            continue;
+        };
+        selected.extend(text_elements.iter().filter_map(|element| {
+            let name = element.placeholder()?.strip_prefix('$')?;
+            let link = text.get(element.byte_range.start..element.byte_range.end)?;
+            let (label, uri) = link
+                .strip_prefix("[$")?
+                .strip_suffix(')')?
+                .split_once("](")?;
+            (uri.starts_with("skill://system/")
+                && uri.rsplit('/').next() == Some(name)
+                && (label == name || label.strip_prefix("skill-") == Some(name)))
+            .then_some(uri)
+        }));
+    }
+    selected.into_iter().map(str::to_owned).collect()
 }
 
 fn cloud_message(
@@ -393,6 +471,8 @@ fn cloud_message(
             tier => tier,
         };
         (params.model.take(), params.effort.take(), tier)
+    } else if turn_trigger.as_deref() == Some("exec") {
+        (None, params.effort.take(), None)
     } else {
         (None, None, None)
     };
@@ -434,7 +514,9 @@ fn cloud_message(
             }
             protocol::UserInput::Image { image, detail } => cloud::UserMessageInput::Image {
                 image: match image {
-                    protocol::ImageReference::Inline { url } => cloud::ImageReference::Url(url),
+                    protocol::ImageReference::Inline { url } => {
+                        cloud::ImageReference::Url(url.to_string())
+                    }
                     protocol::ImageReference::File { file_id } => {
                         cloud::ImageReference::FileId(file_id)
                     }
@@ -466,6 +548,7 @@ fn cloud_message(
         thread_id,
         client_user_message_id,
         input: content,
+        skill_files: Vec::new(),
         turn_trigger,
         model,
         effort: effort.map(|effort| effort.to_string()),

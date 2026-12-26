@@ -130,10 +130,9 @@ fn profiles_preserve_distinct_retention_and_original_numbering() {
                 observation.component,
                 observation.original_bytes,
                 observation.retained_bytes,
-                observation.is_omitted_transcript_entry(),
             ))
             .collect::<Vec<_>>(),
-        vec![("transcript_message", "working".len(), 0, true)],
+        vec![("transcript_message", "working".len(), 0)],
     );
 }
 
@@ -240,6 +239,11 @@ fn transcript_json_keeps_forged_roles_inside_the_original_entry() {
             ConversationTranscriptEntryKind::ToolOutput("user".to_owned()),
             "tool",
             Some("user"),
+        ),
+        (
+            ConversationTranscriptEntryKind::HookOutput,
+            "tool",
+            Some("tool hook result"),
         ),
         (
             ConversationTranscriptEntryKind::SelectedExecOutput,

@@ -4,8 +4,6 @@
 
 use super::*;
 use crate::compact::build_compaction_replacement_history;
-use crate::context::world_state::split_prefix_updates;
-use crate::context_manager::updates::merge_world_state_updates;
 use crate::session::CompactedHistoryInstallation;
 use crate::session::PrefixCompactionInstallation;
 use codex_rollout_trace::CompactionCheckpointTracePayload;
@@ -27,6 +25,18 @@ pub(super) async fn run_compaction(
     candidate: Option<BackgroundCompactionCandidate>,
     fallback: CompactionFallback,
 ) -> CodexResult<bool> {
+    let candidate = if candidate.is_none() && fallback != CompactionFallback::Skip {
+        let pending = crate::session::async_compaction::wait_for_pending(sess, step_context);
+        // Let the turn runner record the initial prompt before interrupt cleanup.
+        let prepared = if matches!(compaction_metadata.phase(), CompactionPhase::PreTurn) {
+            pending.or_cancel(&step_context.turn_cancellation).await?
+        } else {
+            pending.await
+        };
+        prepared.map(|candidate| *candidate)
+    } else {
+        candidate
+    };
     let mut installed_prefix = false;
     if let Some(candidate) = candidate {
         let installed = build_and_install_compaction(
@@ -48,7 +58,13 @@ pub(super) async fn run_compaction(
                 &replacement_step_context.turn,
             )
             .await;
-            if !status.token_limit_reached {
+            let input_overflow = match fallback {
+                CompactionFallback::BeforeInput(tokens) => {
+                    status.input_reaches_limit(tokens, /*already_compacted*/ true)
+                }
+                CompactionFallback::Foreground | CompactionFallback::Skip => false,
+            };
+            if !status.token_limit_reached && !input_overflow {
                 return Ok(true);
             }
             // The live suffix can leave an adopted prefix over budget. Try the existing
@@ -98,7 +114,7 @@ async fn build_and_install_compaction(
     let needs_start = started_item.is_none();
     let compaction_item = started_item
         .cloned()
-        .unwrap_or_else(|| TurnItem::ContextCompaction(ContextCompactionItem::new()));
+        .unwrap_or_else(|| crate::compact::new_compaction_item(sess));
     let compaction_id = compaction_item.id();
     let compaction_trace = sess.services.rollout_thread_trace.compaction_trace_context(
         turn_context.sub_id.as_str(),
@@ -226,13 +242,8 @@ async fn build_and_install_compaction(
     let reviewer_compaction_hash = reviewer_compaction_hash(sess, turn_context).await;
     let installed = if let Some((prefix, model_info, cutoff_world_state)) = prefix {
         let (initial_context, world_state_baseline) = sess
-            .build_initial_context_with_world_state(replacement_step_context, &cutoff_world_state)
+            .prepare_initial_context(replacement_step_context, &cutoff_world_state)
             .await;
-        let (prefix_context, initial_context) = split_prefix_updates(initial_context);
-        let initial_context = merge_world_state_updates(initial_context)
-            .into_iter()
-            .map(ResponseItemEnvelope::new)
-            .collect();
         sess.replace_compacted_history(
             compacted_history,
             replacement_step_context.to_turn_context_item(),
@@ -240,8 +251,12 @@ async fn build_and_install_compaction(
             rejected_audio_file_ids,
             CompactedHistoryInstallation::Prefix(PrefixCompactionInstallation {
                 prefix,
-                prefix_context,
+                step: replacement_step_context,
                 initial_context,
+                window_prefix_ids: cutoff_world_state
+                    .window_prefix_ids()
+                    .chain(world_state.window_prefix_ids())
+                    .collect(),
                 reset_world_state_sections: world_state
                     .full_context_excluded_section_ids()
                     .chain(cutoff_world_state.full_context_excluded_section_ids())
@@ -255,14 +270,14 @@ async fn build_and_install_compaction(
         )
         .await
     } else {
-        let (new_history, world_state_baseline) = build_compaction_replacement_history(
-            sess,
-            replacement_step_context,
-            world_state,
-            compacted_history,
-        )
-        .await;
-        let (window_number, window_ids) = sess.advance_auto_compact_window().await;
+        let (new_history, world_state_baseline, (window_number, window_ids)) =
+            build_compaction_replacement_history(
+                sess,
+                replacement_step_context,
+                world_state,
+                compacted_history,
+            )
+            .await;
         let installation = CompactedHistoryMetadata {
             input_goal_ids,
             message: String::new(),

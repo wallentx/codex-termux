@@ -157,7 +157,7 @@ pub(super) struct LayoutCache {
 #[derive(PartialEq, Eq)]
 struct RenderState {
     theme: u64,
-    document_links: bool,
+    document_links: crate::markdown_render::preferences::DocumentLinks,
     foreground: Option<(u8, u8, u8)>,
     background: Option<(u8, u8, u8)>,
     color_level: crate::terminal_palette::StdoutColorLevel,
@@ -329,7 +329,13 @@ impl TranscriptView {
                 return None;
             }
             let live = self.live.as_ref()?;
-            if cells.is_empty() || self.live_continuation {
+            if cells.is_empty()
+                || self.live_continuation
+                || matches!(
+                    self.turn_row(cells, index),
+                    Some(turn_details::TurnRow::Member { .. })
+                )
+            {
                 return Some(Arc::clone(live));
             }
             let width = self.area.width.max(/*other*/ 1);
@@ -340,8 +346,11 @@ impl TranscriptView {
         let width = self.area.width.max(/*other*/ 1);
         // Session information belongs before all history, including pages not loaded yet.
         // Pinned displayed revisions above remain visible; hidden headers never enter the cache.
+        // Find scans the fork notice only once, before it starts paging.
         if self.history.has_unloaded_history()
-            && cell.as_any().is::<crate::history_cell::SessionInfoCell>()
+            && crate::history_cell::is_session_history_prefix_cell(cell.as_ref())
+            && (!self.search.is_active()
+                || cell.as_any().is::<crate::history_cell::SessionInfoCell>())
         {
             return Some(Arc::new(TextLayout::new(Vec::new(), width)));
         }
@@ -357,12 +366,22 @@ impl TranscriptView {
                     let arrow = if presentation.expanded { "▾" } else { "▸" };
                     turn_header = Some(format!("{arrow} {label}"));
                 }
-                turn_details::TurnRow::Tools(_) => {
-                    if presentation.expanded {
+                turn_details::TurnRow::Tools(_) | turn_details::TurnRow::Member { .. } => {
+                    if presentation.expanded && self.snapshot().is_none() {
                         self.disclosure.expanded.extend(ids.iter().cloned());
                     }
                     return Some(self.cache.get(cell, width, presentation, || {
-                        row.layout(width, presentation.expanded, Vec::new())
+                        let first_open = row
+                            .first_command()
+                            .is_some_and(|id| self.disclosure.expanded.contains(id));
+                        row.layout(
+                            width,
+                            presentation.expanded,
+                            Some(cell.as_ref()),
+                            Vec::new(),
+                            presentation.bidi_layout,
+                            first_open,
+                        )
                     }));
                 }
                 _ => return Some(Arc::new(TextLayout::new(Vec::new(), width))),
@@ -450,7 +469,7 @@ impl LayoutCache {
         self.frame = self.frame.wrapping_add(/*rhs*/ 1);
         let state = RenderState {
             theme: crate::render::highlight::syntax_theme_revision(),
-            document_links: crate::markdown_render::preferences::document_links_enabled(),
+            document_links: crate::markdown_render::preferences::document_links(),
             foreground: crate::terminal_palette::default_fg(),
             background: crate::terminal_palette::default_bg(),
             color_level: crate::terminal_palette::stdout_color_level(),

@@ -4,22 +4,37 @@ use super::WorldStateSection;
 use super::WorldStateUpdate;
 use crate::context::ContextualUserFragment;
 use crate::context::EnvironmentsInstructions;
+use crate::environment_selection::EnvironmentStatusMode;
 
-/// Whether generic execution-environment guidance should be visible to the model.
+/// Execution-environment guidance for the tools exposed in this step.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct EnvironmentsInstructionsState {
     enabled: bool,
+    status_mode: EnvironmentStatusMode,
+    wait_available: bool,
 }
 
 impl EnvironmentsInstructionsState {
-    pub(crate) fn new(enabled: bool) -> Self {
-        Self { enabled }
+    pub(crate) fn new(
+        enabled: bool,
+        status_mode: EnvironmentStatusMode,
+        wait_available: bool,
+    ) -> Self {
+        Self {
+            enabled,
+            status_mode,
+            wait_available,
+        }
     }
 }
 
 impl WorldStateSection for EnvironmentsInstructionsState {
     const ID: &'static str = "environments_instructions";
     type Snapshot = bool;
+
+    fn can_defer(&self) -> bool {
+        false
+    }
 
     fn matches_legacy_fragment(role: &str, text: &str) -> bool {
         role == "developer" && EnvironmentsInstructions::matches_text(text)
@@ -47,7 +62,10 @@ impl WorldStateSection for EnvironmentsInstructionsState {
 
         (
             Some(current),
-            vec![WorldStateUpdate::fragment(EnvironmentsInstructions)],
+            vec![WorldStateUpdate::fragment(EnvironmentsInstructions {
+                status_mode: self.status_mode,
+                wait_available: self.wait_available,
+            })],
         )
     }
 }

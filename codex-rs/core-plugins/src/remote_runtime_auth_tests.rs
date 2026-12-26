@@ -26,7 +26,7 @@ use wiremock::matchers::header;
 use wiremock::matchers::path;
 
 #[tokio::test]
-async fn plugin_runtime_auth_shares_registration_and_strips_cross_origin_auth() {
+async fn plugin_runtime_auth_shares_registration_and_rejects_cross_origin_redirects() {
     for (mode, pooled) in [
         (RuntimeAuthMode::DualHeader, false),
         (RuntimeAuthMode::AssertionOnly, false),
@@ -35,13 +35,6 @@ async fn plugin_runtime_auth_shares_registration_and_strips_cross_origin_auth() 
     ] {
         let server = MockServer::start().await;
         let destination = MockServer::start().await;
-        Mock::given(path("/"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "enabled": true, "plugins": [],
-            })))
-            .expect(1)
-            .mount(&destination)
-            .await;
         Mock::given(path("/agent/register"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "runtime_agent_instance_id": "runtime-plugins", "agent_host_id": "host-a",
@@ -121,14 +114,14 @@ async fn plugin_runtime_auth_shares_registration_and_strips_cross_origin_auth() 
                 /*plugins_enabled*/ true,
                 /*remote_plugin_enabled*/ true,
                 "https://chatgpt.com/backend-api".into(),
-                factory,
+                factory.clone(),
                 /*product_sku*/ None,
             )
             .remote_plugin_service_config(Some((Arc::clone(&slot), mode)))
         } else {
-            RemotePluginServiceConfig::new_with_selected_runtime_auth(
+            crate::remote::new_with_runtime_auth(
                 "https://chatgpt.com/backend-api".into(),
-                factory,
+                factory.clone(),
                 /*product_sku*/ None,
                 (Arc::clone(&slot), mode),
             )
@@ -170,32 +163,40 @@ async fn plugin_runtime_auth_shares_registration_and_strips_cross_origin_auth() 
         )
         .await
         .unwrap();
-        fetch_recommended_plugins(&config, Some(&auth))
-            .await
-            .unwrap();
-        let redirected = destination.received_requests().await.unwrap();
-        assert_eq!(redirected.len(), 1);
-        assert!(!redirected[0].headers.contains_key("authorization"));
-        assert!(
-            !redirected[0]
-                .headers
-                .contains_key("x-openai-agent-assertion")
-        );
-        destination.verify().await;
+        assert!(matches!(
+            fetch_recommended_plugins(&config, Some(&auth)).await,
+            Err(RemotePluginCatalogError::Request {
+                source: RouteAwareRequestError::Policy(NetworkPolicyDenied::Destination),
+                ..
+            })
+        ));
+        assert!(destination.received_requests().await.unwrap().is_empty());
         let url = format!("{}/backend-api/ps/plugins/signing-keys", server.uri());
-        let (pending, headers) = prepare_signing_key_request(&config, url.clone(), Some(&auth))
+        let clients = RemotePluginClientCache::new(factory.clone());
+        let service = |runtime| {
+            RemotePluginServiceConfig::with_cached_clients(
+                config.chatgpt_base_url.clone(),
+                /*product_sku*/ None,
+                runtime,
+                &clients,
+            )
+        };
+        service(None);
+        let runtime = service(Some((Arc::clone(&slot), mode)));
+        let pending = authenticated_request(&runtime, Method::GET, &url, &auth)
             .await
             .unwrap();
+        assert!(pending.protects_sensitive_headers());
         policy.invalidate();
         assert!(controller.publish(policy.revision(), DestinationPolicy::Unrestricted));
         assert!(matches!(
-            pending.headers(headers).send().await,
+            pending.send().await,
             Err(RouteAwareRequestError::Policy(NetworkPolicyDenied::Revoked))
         ));
-        let (request, headers) = prepare_signing_key_request(&config, url, Some(&auth))
+        let request = authenticated_request(&config, Method::GET, &url, &auth)
             .await
             .unwrap();
-        let response = request.headers(headers).send().await.unwrap();
+        let response = request.send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let requests = server.received_requests().await.unwrap();
         let mut proof_ids = HashSet::new();
@@ -240,7 +241,7 @@ async fn custom_plugin_backend_keeps_legacy_auth_with_runtime_enabled() {
             .expect(1)
             .mount(&server)
             .await;
-        let config = RemotePluginServiceConfig::new_with_runtime_auth(
+        let config = crate::remote::new_with_runtime_auth(
             format!("{}/backend-api", server.uri()),
             HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
             /*product_sku*/ None,
@@ -271,7 +272,7 @@ async fn custom_plugin_backend_keeps_legacy_auth_with_runtime_enabled() {
 async fn unsupported_openai_plugin_backend_fails_before_registration() {
     for mode in [RuntimeAuthMode::DualHeader, RuntimeAuthMode::AssertionOnly] {
         let server = MockServer::start().await;
-        let auth = CodexAuth::from_api_key("key-a");
+        let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
         let runtime = (
             Arc::new(std::sync::OnceLock::from(Arc::new(
                 RuntimeAuthManager::new(
@@ -289,21 +290,25 @@ async fn unsupported_openai_plugin_backend_fails_before_registration() {
             ))),
             mode,
         );
-        let config = RemotePluginServiceConfig::new_with_runtime_auth(
+        let config = crate::remote::new_with_runtime_auth(
             "https://future.openai.com/backend-api".to_string(),
             HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
             /*product_sku*/ None,
             runtime,
         );
+        let error = config
+            .authenticated_request(
+                Method::GET,
+                "https://future.openai.com/backend-api/plugins/featured",
+                &auth,
+            )
+            .await
+            .unwrap_err();
         assert!(
-            config
-                .authenticated_request(
-                    Method::GET,
-                    "https://future.openai.com/backend-api/plugins/featured",
-                    &auth,
-                )
-                .await
-                .is_err()
+            error
+                .to_string()
+                .contains("runtime auth does not support this OpenAI endpoint"),
+            "{error}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
     }

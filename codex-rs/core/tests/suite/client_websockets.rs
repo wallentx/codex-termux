@@ -12,8 +12,12 @@ use codex_core::X_CODEX_ROUTING_HINT_HEADER;
 use codex_core::X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER;
 use codex_core::test_support::EmptyUserInstructionsProvider;
 use codex_core::test_support::with_parent_turn;
+use codex_extension_api::ExtensionDataInit;
+use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::ModelRequestContributor;
+use codex_extension_api::ThreadLifecycleContributor;
+use codex_extension_api::ThreadReattachInput;
 use codex_features::Feature;
 use codex_http_client::OutboundProxyPolicy;
 use codex_login::AuthManager;
@@ -81,6 +85,8 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing_test::traced_test;
 
@@ -609,6 +615,30 @@ async fn responses_websocket_preconnect_reuses_connection_without_replacing_turn
     server.shutdown().await;
 }
 
+struct ReattachMarker(u8);
+
+struct ReattachProbe {
+    started: mpsc::UnboundedSender<(String, Option<u8>)>,
+    finish_callback: CancellationToken,
+}
+
+impl ThreadLifecycleContributor<codex_core::config::Config> for ReattachProbe {
+    fn on_thread_reattach<'a>(&'a self, input: ThreadReattachInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            self.started
+                .send((
+                    input.thread_store.level_id().to_owned(),
+                    input
+                        .reattach_data
+                        .get::<ReattachMarker>()
+                        .map(|marker| marker.0),
+                ))
+                .expect("observe reattach");
+            self.finish_callback.cancelled().await;
+        })
+    }
+}
+
 #[test_case::test_case(false; "gate off")]
 #[test_case::test_case(true; "gate on")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -645,6 +675,12 @@ async fn responses_websocket_resume_prewarm_reuses_and_repairs_connection(
     .await;
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let (started, mut reattachments) = mpsc::unbounded_channel();
+    let finish_callback = CancellationToken::new();
+    extensions.thread_lifecycle_contributor(Arc::new(ReattachProbe {
+        started,
+        finish_callback: finish_callback.clone(),
+    }));
     let instructions = Arc::new(RecordingUserInstructionsProvider::new(Arc::new(
         EmptyUserInstructionsProvider,
     )));
@@ -657,15 +693,40 @@ async fn responses_websocket_resume_prewarm_reuses_and_repairs_connection(
         })
         .with_extensions(Arc::new(extensions.build()))
         .with_user_instructions_provider(instructions.clone())
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await?;
     test.submit_text_turn("hello").await?;
     ThreadIdle::wait(&test.codex).await;
 
-    // A healthy warm resume skips preparation; only the user turn reloads instructions.
+    // Startup warmup uses the thread-start lifecycle.
+    assert_eq!(
+        reattachments.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+    // A healthy connection can skip model preparation. Warm prepare still
+    // awaits the lifecycle callback before returning.
     let instruction_loads = instructions.load_count();
+    let thread_id = test.session_configured.thread_id.to_string();
+    let mut reattach_data = ExtensionDataInit::new();
+    reattach_data.insert(ReattachMarker(7));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let prepare = test
+            .codex
+            .prewarm_with_history_and_reattach_data(&reattach_data);
+        tokio::pin!(prepare);
+        let reattached = tokio::select! {
+            biased;
+            () = &mut prepare => panic!("warm prepare returned before the reattach hook finished"),
+            result = reattachments.recv() => result,
+        };
+        assert_eq!(reattached, Some((thread_id.clone(), Some(7))));
+        assert!((&mut prepare).now_or_never().is_none());
+        finish_callback.cancel();
+        prepare.await;
+    })
+    .await?;
     test.codex.prewarm_with_history().await;
-    test.codex.prewarm_with_history().await;
+    assert_eq!(reattachments.try_recv(), Ok((thread_id, None)));
     test.submit_text_turn("continue").await?;
 
     assert_eq!(instructions.load_count(), instruction_loads + 1);
@@ -779,7 +840,7 @@ async fn responses_websocket_request_prewarm_reuses_connection() {
         &inference_trace,
     ));
     {
-        let mut exhausted = budget.0.lock().await;
+        let mut exhausted = budget.exhausted.lock().await;
         assert!(generation.as_mut().now_or_never().is_none());
         *exhausted = true;
     }
@@ -805,7 +866,7 @@ async fn responses_websocket_request_prewarm_reuses_connection() {
         )
         .await
         .expect("websocket prewarm failed");
-    *budget.0.lock().await = false;
+    *budget.exhausted.lock().await = false;
     stream_until_complete(&mut client_session, &harness, &prompt).await;
 
     assert_eq!(server.handshakes().len(), 1);
@@ -1969,7 +2030,7 @@ async fn responses_websocket_usage_limit_error_emits_rate_limit_event() {
         config.model_provider.stream_max_retries = Some(0);
     });
     let test = builder
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await
         .expect("build websocket codex");
 
@@ -2060,7 +2121,7 @@ async fn responses_websocket_invalid_request_error_with_status_is_forwarded() {
         config.model_provider.stream_max_retries = Some(0);
     });
     let test = builder
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await
         .expect("build websocket codex");
 
@@ -2742,6 +2803,14 @@ async fn responses_websocket_v2_after_error_uses_full_create_without_previous_re
     CodexErrorInfo::SessionBudgetExceeded; "budget HTTP envelope"
 )]
 #[test_case::test_case(
+    json!({"type": "error", "status": 403, "error": {"code": "daybreak_red_strong_session_required"}}),
+    CodexErrorInfo::HttpConnectionFailed { http_status_code: Some(403) }; "strong_session_required"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "error": {"code": "daybreak_red_strong_session_required"}}),
+    CodexErrorInfo::Other; "statusless strong_session_required"
+)]
+#[test_case::test_case(
     json!({"type": "error", "sequence_number": 0, "error": {"code": "bio_policy", "message": "policy rejection"}}),
     CodexErrorInfo::BioPolicy; "bio policy without status"
 )]
@@ -3171,7 +3240,7 @@ async fn responses_websocket_restored_history_metric(fork: bool) -> anyhow::Resu
     let warmup = vec![ev_response_created("warmup"), ev_completed("warmup")];
     let turn = vec![ev_response_created("turn"), ev_completed("turn")];
     let server = start_websocket_server(vec![vec![warmup, turn]; 2]).await;
-    let mut initial = test_codex().build_with_websocket_server(&server).await?;
+    let mut initial = test_codex().build_with_prewarmed_websocket(&server).await?;
     initial.submit_text_turn("original history marker").await?;
     let rollout_path = initial.codex.rollout_path().expect("persisted history");
     initial.codex.shutdown_and_wait().await?;
@@ -3190,6 +3259,7 @@ async fn responses_websocket_restored_history_metric(fork: bool) -> anyhow::Resu
         manager.start_thread(options).await?
     };
     initial.codex = restored.thread;
+    server.wait_for_warmup(/*connection_index*/ 1).await?;
     initial.submit_text_turn("continue").await?;
     let snapshot = initial.codex.session_telemetry().snapshot_metrics()?;
     assert_counter(
@@ -3423,7 +3493,7 @@ async fn aggregate_audio_budget_restores_incremental_sampling_after_tool_audio(
                 .input_modalities
                 .push(codex_protocol::openai_models::InputModality::Audio);
         })
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await?;
     let minutes = if provider_rejection { 1 } else { 12 };
     let audio = super::audio_truncation::pcm_wav_data_url_at_rate(

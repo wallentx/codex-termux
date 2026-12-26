@@ -132,12 +132,9 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
             input.thread_store.insert(guardian_config);
 
             // Preserve the answer path selected by the host for this thread.
-            input
-                .thread_store
-                .get_or_init(GuardianReviewEvidence::default);
-            input
-                .thread_store
-                .insert(TrustedSkillRoots::from_config(input.config));
+            input.thread_store.get_or_init(|| {
+                GuardianReviewEvidence::new(input.config.guardian_async_context_budgeting())
+            });
             if scoring_enabled {
                 input.thread_store.insert(GuardianV2Enabled);
             }
@@ -158,7 +155,24 @@ impl ThreadLifecycleContributor<Config> for GuardianV2Extension {
     }
 }
 
-impl SkillInvocationContributor for GuardianV2Extension {
+struct LocalSkillTrust;
+
+impl ThreadLifecycleContributor<Config> for LocalSkillTrust {
+    fn on_thread_start<'a>(
+        &'a self,
+        input: ThreadStartInput<'a, Config>,
+    ) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            if input.thread_store.get::<GuardianV2Config>().is_some() {
+                input
+                    .thread_store
+                    .insert(TrustedSkillRoots::from_config(input.config));
+            }
+        })
+    }
+}
+
+impl SkillInvocationContributor for LocalSkillTrust {
     fn requires_host_skill_discovery(&self) -> bool {
         false
     }
@@ -211,8 +225,14 @@ pub fn install(
     registry.approval_review_contributor(Arc::new(super::approval::GuardianApprovalReviewer {
         thread_manager: extension.thread_manager.clone(),
     }));
-    registry.skill_invocation_contributor(extension.clone());
     registry.tool_lifecycle_contributor(extension);
+}
+
+/// Register after [`crate::install`] when the host's skill directories belong to the user.
+pub fn install_local_skill_trust(registry: &mut ExtensionRegistryBuilder<Config>) {
+    let trust = Arc::new(LocalSkillTrust);
+    registry.thread_lifecycle_contributor(trust.clone());
+    registry.skill_invocation_contributor(trust);
 }
 
 #[cfg(test)]

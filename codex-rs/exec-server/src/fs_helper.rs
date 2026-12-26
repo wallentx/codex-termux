@@ -16,6 +16,7 @@ use crate::GetMetadataOptions;
 use crate::ReadFileOptions;
 use crate::RemoveOptions;
 use crate::WriteFileOptions;
+use crate::discover_v2::capability_discoveries::DiscoveryError;
 use crate::discover_v2::capability_discoveries::load_capability_discovery_batch;
 use crate::discover_v2::capability_locations::CapabilityLocation;
 use crate::local_file_system::DirectFileSystem;
@@ -93,6 +94,23 @@ pub(crate) enum FsHelperRequest {
     Copy(FsCopyParams),
 }
 
+impl FsHelperRequest {
+    /// Only replayable reads can share a helper. Handle transfers stay one-shot.
+    pub(crate) fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadFile(_)
+                | Self::ReadDirectory(_)
+                | Self::GetMetadata(_)
+                | Self::GetMetadataBatch(_)
+                | Self::Canonicalize(_)
+                | Self::Walk(_)
+                | Self::LoadCapabilityDiscoveries { .. }
+                | Self::DiscoverCapabilityRoots(_)
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FsHelperOpenParams {
@@ -124,6 +142,8 @@ pub(crate) struct FsHelperOpenResponse {
 pub(crate) enum FsHelperPayload {
     #[serde(rename = "capabilities/loadDiscoveries")]
     LoadCapabilityDiscoveries(DiscoverV2CapabilitiesResponse),
+    #[serde(rename = "capabilities/pluginChanged")]
+    PluginChangedDuringDiscovery,
     #[serde(rename = "capabilityRoots/discoverV1")]
     DiscoverCapabilityRoots(CapabilityRootsDiscoverResponse),
     #[serde(rename = "fs/open")]
@@ -154,6 +174,7 @@ impl FsHelperPayload {
     fn operation(&self) -> &'static str {
         match self {
             Self::LoadCapabilityDiscoveries(_) => "capabilities/loadDiscoveries",
+            Self::PluginChangedDuringDiscovery => "capabilities/pluginChanged",
             Self::DiscoverCapabilityRoots(_) => CAPABILITY_ROOTS_DISCOVER_METHOD,
             Self::Open(_) => FS_OPEN_METHOD,
             Self::ReadFile(_) => FS_READ_FILE_METHOD,
@@ -171,13 +192,17 @@ impl FsHelperPayload {
 
     pub(crate) fn expect_capability_discoveries(
         self,
-    ) -> Result<DiscoverV2CapabilitiesResponse, JSONRPCErrorError> {
+    ) -> Result<DiscoverV2CapabilitiesResponse, DiscoveryError> {
         match self {
             Self::LoadCapabilityDiscoveries(discovery) => Ok(discovery),
-            other => Err(unexpected_response(
-                "capabilities/loadDiscoveries",
-                other.operation(),
-            )),
+            Self::PluginChangedDuringDiscovery => Err(DiscoveryError::PluginChanged),
+            other => Err(
+                crate::sandboxed_file_system::map_sandbox_error(unexpected_response(
+                    "capabilities/loadDiscoveries",
+                    other.operation(),
+                ))
+                .into(),
+            ),
         }
     }
 
@@ -299,12 +324,11 @@ pub(crate) async fn run_direct_request(
         FsHelperRequest::LoadCapabilityDiscoveries {
             locations,
             warnings,
-        } => {
-            let response = load_capability_discovery_batch(&file_system, &locations, warnings)
-                .await
-                .map_err(map_fs_error)?;
-            Ok(FsHelperPayload::LoadCapabilityDiscoveries(response))
-        }
+        } => match load_capability_discovery_batch(&file_system, &locations, warnings).await {
+            Ok(response) => Ok(FsHelperPayload::LoadCapabilityDiscoveries(response)),
+            Err(DiscoveryError::PluginChanged) => Ok(FsHelperPayload::PluginChangedDuringDiscovery),
+            Err(DiscoveryError::Io(error)) => Err(map_fs_error(error)),
+        },
         FsHelperRequest::DiscoverCapabilityRoots(params) => {
             let response = crate::discover_capability_roots(&file_system, params)
                 .await

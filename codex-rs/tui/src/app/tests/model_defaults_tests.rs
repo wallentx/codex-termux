@@ -136,6 +136,7 @@ async fn standard_speed_selection_falls_back_for_older_app_servers() -> Result<(
         "gpt-5.6-terra".into(),
         Some(ReasoningEffortConfig::High),
         Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.into()),
+        super::super::model_defaults::ModelSelectionScope::Session,
     )
     .await;
 
@@ -455,6 +456,150 @@ fn status_model_row(
 }
 
 #[tokio::test]
+async fn cloud_picker_saves_shared_defaults_for_new_threads() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let path = app.config.codex_home.join("config.toml");
+    let mut local = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let (client, mut commands, _server_events) =
+        codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+    let mut server = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        AppServerClient::Cloud(client),
+        crate::ThreadParamsMode::Cloud,
+    );
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.app_server_target = crate::AppServerTarget::Cloud;
+    app.bind_backend_workspace(&server, app.config.cwd.to_path_buf());
+    let thread_id = ThreadId::new();
+    app.configure_test_thread(thread_id);
+    app.bind_thread_view(Some(thread_id));
+    let model = "gpt-5.6-terra";
+    let pick = || AppEvent::ApplyModelSelection {
+        model: "gpt-5.5".into(),
+        effort: Some(ReasoningEffortConfig::High),
+    };
+    let system = path.with_file_name("system.toml");
+    app.loader_overrides.system_config_path = Some(system.clone());
+    let custom = "model = 'private-model'";
+    std::fs::write(&path, custom)?;
+    let mut messages = Vec::new();
+    let ollama = "model_provider = 'ollama'";
+    for setting in ["openai_base_url = 'https://private.invalid/v1'", ollama] {
+        std::fs::write(&system, setting)?;
+        while events.try_recv().is_ok() {}
+        Box::pin(app.handle_event(&mut tui, &mut server, pick())).await?;
+        assert_eq!(std::fs::read_to_string(&path)?, custom);
+        messages.push(next_history_message(&mut events));
+    }
+    let project = tempfile::tempdir()?;
+    app.backend_preference_context.local_cwd = Some(project.path().to_owned());
+    let dir = project.path().join(".codex");
+    std::fs::create_dir(&dir)?;
+    std::fs::write(dir.join("config.toml"), format!("model = '{model}'"))?;
+    let key = codex_config::loader::project_trust_key(project.path());
+    let trusted = format!("{ollama}\n[projects.{key:?}]\ntrust_level = 'trusted'");
+    std::fs::write(&system, trusted)?;
+    let openai = "model_provider = 'openai'\nplan_mode_reasoning_effort = 'low'\n";
+    std::fs::write(&path, openai)?;
+    app.harness_overrides.model = Some(model.into());
+    for event in [
+        pick(),
+        pick(),
+        AppEvent::SelectSessionModel {
+            model: model.into(),
+            effort: Some(ReasoningEffortConfig::Medium),
+            service_tier: None,
+        },
+        AppEvent::ApplyAdvancedReasoning {
+            model: model.into(),
+            effort: ReasoningEffortConfig::Ultra,
+        },
+    ] {
+        while events.try_recv().is_ok() {}
+        Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+        messages.push(next_history_message(&mut events));
+        app.harness_overrides.model = None;
+    }
+    insta::assert_snapshot!(messages.join("\n"), @r"
+    • Local uses a custom provider or endpoint. Kept its saved default.
+    • Local uses a custom provider or endpoint. Kept its saved default.
+    • Saved gpt-5.5 high as your default. Your model flag takes priority on /new.
+    • Saved gpt-5.5 high as your default. Local settings override it here.
+    • Model changed to gpt-5.6-terra medium for this session only
+    • Saved gpt-5.6-terra high as your default (ultra this session).
+    ");
+    let state = serde_json::to_value(app.chat_widget.statusline_state())?;
+    assert_eq!(state["thread"]["model"]["reasoning_level"], "ultra");
+    assert!(commands.try_recv().is_err());
+    let expected = format!("{openai}model = '{model}'\nmodel_reasoning_effort = 'high'");
+    let saved: toml::Table = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    assert_eq!(saved, toml::from_str::<toml::Table>(&expected)?);
+    app.app_server_target = crate::AppServerTarget::Embedded;
+    let (config, _, _) = Box::pin(app.load_new_session_config(&local)).await?;
+    let fresh = local.start_thread(&config).await?;
+    assert_eq!(
+        (fresh.session.model.as_str(), fresh.session.reasoning_effort),
+        (model, Some(ReasoningEffortConfig::High))
+    );
+    local.shutdown().await?;
+    Ok(())
+}
+
+fn assert_model_suggestion(app: &mut App, expected: &str) {
+    app.chat_widget.apply_external_edit("/m".into());
+    let popup = render_bottom_popup(&app.chat_widget, /*width*/ 100);
+    assert!(
+        popup.contains(&format!("{expected} · choose model")),
+        "{popup}"
+    );
+    app.chat_widget.handle_key_event(KeyCode::Esc.into());
+    app.chat_widget.apply_external_edit(String::new());
+}
+
+#[tokio::test]
+async fn cloud_account_update_clears_accepted_model_from_slash_menu() {
+    use crate::app_server_session::user_message_submission::CloudModelSelection;
+    use codex_app_server_client::AppServerEvent;
+    use codex_app_server_protocol::AccountUpdatedNotification;
+
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let thread_id = ThreadId::new();
+    app.configure_test_thread(thread_id);
+    app.bind_thread_view(Some(thread_id));
+    let (client, _commands, _server_events) =
+        codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+    let server = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        AppServerClient::Cloud(client),
+        crate::app_server_session::ThreadParamsMode::Cloud,
+    );
+    app.app_server_target = crate::AppServerTarget::Cloud;
+    app.bind_backend_workspace(&server, app.config.cwd.to_path_buf());
+    app.chat_widget.cloud_picker_selection = Some(CloudModelSelection {
+        model: "accepted-cloud-model".into(),
+        effort: None,
+    });
+    app.chat_widget.sync_model_commands();
+    assert_model_suggestion(&mut app, "accepted-cloud-model");
+
+    app.handle_app_server_event(
+        &server,
+        AppServerEvent::ServerNotification(Box::new(ServerNotification::AccountUpdated(
+            AccountUpdatedNotification {
+                reason: None,
+                auth_mode: None,
+                plan_type: None,
+            },
+        ))),
+    )
+    .await;
+
+    assert!(app.chat_widget.cloud_picker_selection.is_none());
+    let expected = app.chat_widget.model_display_name().to_owned();
+    assert_model_suggestion(&mut app, &expected);
+}
+
+#[tokio::test]
 async fn cloud_model_selection_is_displayed_before_native_admission() -> Result<()> {
     let turn = test_turn("cloud-turn", TurnStatus::InProgress, Vec::new());
     for receipt in [
@@ -472,6 +617,7 @@ async fn cloud_model_selection_is_displayed_before_native_admission() -> Result<
         }),
     ] {
         let admitted = receipt.is_ok();
+        let steered = matches!(&receipt, Ok(CloudUserMessageReceipt::Steered(_)));
         let unconfirmed = receipt.as_ref().is_err_and(|error| error.code == -32000);
         let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
         let thread_id = ThreadId::new();
@@ -517,6 +663,7 @@ async fn cloud_model_selection_is_displayed_before_native_admission() -> Result<
             name: "Ultrafast".into(),
             description: String::new(),
         }];
+        let preset = selected.clone();
         assert!(app.chat_widget.on_models_loaded(request_id, Ok(models)));
         app.chat_widget.handle_key_event(KeyCode::Esc.into());
         while events.try_recv().is_ok() {}
@@ -527,13 +674,21 @@ async fn cloud_model_selection_is_displayed_before_native_admission() -> Result<
             model: "gpt-5.6-terra".into(),
             effort: Some(ReasoningEffortConfig::High),
         };
+        // A write failure must leave the choice staged and keep TOML contents private.
+        std::fs::write(&app.local_settings.user_config_path, "model = 'private")?;
         Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+        let error = next_history_message(&mut events);
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(error, @"■ Failed to save the default model. Could not reload your user config.");
+        }
+        assert!(!error.contains("private"));
         assert!(commands.try_recv().is_err());
         assert!(app.chat_widget.cloud_picker_selection.is_none());
         let staged_status_line = app.chat_widget.status_line_text().expect("status line");
         insta::allow_duplicates! {
             insta::assert_snapshot!(staged_status_line, @"Cloud Terra high");
         }
+        assert_model_suggestion(&mut app, "Cloud Terra");
         let state = serde_json::to_value(app.chat_widget.statusline_state())?;
         let model = &state["thread"]["model"];
         assert_eq!(
@@ -622,8 +777,13 @@ async fn cloud_model_selection_is_displayed_before_native_admission() -> Result<
                 Model: Cloud Terra (reasoning high)
                 ");
             }
-            app.chat_widget
-                .apply_external_edit("/model --reasoning=medium".into());
+            assert_model_suggestion(&mut app, "Cloud Terra");
+            let command = if steered {
+                "/model gpt-5.6-terra --reasoning=medium"
+            } else {
+                "/model --reasoning=medium"
+            };
+            app.chat_widget.apply_external_edit(command.into());
             app.chat_widget.handle_key_event(KeyCode::Esc.into());
             app.chat_widget.handle_key_event(KeyCode::Enter.into());
             let mut messages = Vec::new();
@@ -633,6 +793,7 @@ async fn cloud_model_selection_is_displayed_before_native_admission() -> Result<
                 }
                 Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
             }
+            assert!(commands.try_recv().is_err());
             insta::allow_duplicates! {
                 insta::assert_snapshot!(
                     messages.join("\n"),
@@ -645,12 +806,34 @@ async fn cloud_model_selection_is_displayed_before_native_admission() -> Result<
             app.chat_widget.open_model_popup();
             let popup = render_bottom_popup(&app.chat_widget, /*width*/ 80);
             let label = popup.lines().find(|line| line.contains("Accepted for"));
+            assert!(popup.contains("Cloud Terra (current)"), "{popup}");
+            app.chat_widget.open_reasoning_popup(preset);
+            let efforts = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+            let current = efforts.lines().find(|row| row.contains("(current)"));
+            assert!(current.unwrap().contains("Medium"), "{efforts}");
             insta::allow_duplicates! {
                 insta::assert_snapshot!(label.unwrap().trim(), @"Accepted for future turns: gpt-5.6-terra · High");
+                insta::assert_snapshot!(efforts.trim_end().lines().last().unwrap().trim(), @"enter session · esc back");
             }
             app.configure_test_thread(thread_id);
             assert!(app.chat_widget.cloud_picker_selection.is_none());
             assert_eq!(app.chat_widget.status_line_text(), restaged);
+        } else if rejected {
+            // Simulate preflight discarding the staged choice after a Cloud account change.
+            app.chat_widget.handle_key_event(KeyCode::Enter.into());
+            let Op::UserTurn {
+                client_user_message_id,
+                ..
+            } = next_user_turn_op(&mut ops)
+            else {
+                unreachable!()
+            };
+            server.move_staged_cloud_settings(thread_id, ThreadId::new());
+            app.chat_widget
+                .restore_rejected_user_message(&client_user_message_id, "Account changed".into());
+            assert_eq!(app.chat_widget.composer_text_with_pending(), "continue");
+            let expected = app.chat_widget.model_display_name().to_owned();
+            assert_model_suggestion(&mut app, &expected);
         }
         app.clear_active_thread().await;
         app.configure_test_thread(ThreadId::new());
@@ -669,7 +852,9 @@ async fn model_default_saves_report_server_outcomes_and_target_server_profile() 
         let server_home = tempfile::tempdir()?;
         let base_path = server_home.path().join("config.toml");
         let profile_path = server_home.path().join("work.config.toml");
-        std::fs::write(&base_path, "# Base configuration stays unchanged.\n")?;
+        let endpoint = "https://server.example.test/v1";
+        let base = format!("openai_base_url = '{endpoint}'\n");
+        std::fs::write(&base_path, &base)?;
         std::fs::write(&profile_path, "")?;
         let mut loader_overrides = LoaderOverrides::without_managed_config_for_tests();
         loader_overrides.user_config_path =
@@ -677,6 +862,14 @@ async fn model_default_saves_report_server_outcomes_and_target_server_profile() 
         loader_overrides.user_config_profile = Some("work".parse()?);
         let overrides = if outcome == "overridden" {
             vec![
+                (
+                    "openai_base_url".into(),
+                    toml::Value::String(endpoint.into()),
+                ),
+                (
+                    "model_provider".into(),
+                    toml::Value::String("openai".into()),
+                ),
                 ("model".into(), toml::Value::String("gpt-5.6-terra".into())),
                 (
                     "model_reasoning_effort".into(),
@@ -709,10 +902,9 @@ async fn model_default_saves_report_server_outcomes_and_target_server_profile() 
             /*strict_config*/ false,
             codex_config::CloudConfigBundleLoader::default(),
             codex_feedback::CodexFeedback::new(),
-            /*log_db*/ None,
-            /*state_db*/ None,
             Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
             Default::default(),
+            &mut codex_app_server_client::EmbeddedStorage::default(),
         )
         .await?;
         let mut server = AppServerSession::new(
@@ -720,11 +912,19 @@ async fn model_default_saves_report_server_outcomes_and_target_server_profile() 
             AppServerClient::InProcess(client),
             crate::app_server_session::ThreadParamsMode::Remote,
         );
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let defaults = crate::config_update::read_effective_config_with_optional_layers(
+            &server.request_handle(),
+            /*cwd*/ None,
+            /*include_layers*/ false,
+        )
+        .await?;
+        crate::app::new_session::overlay_model_providers(&mut app.config, &defaults.config);
+        app.chat_widget = super::view_routing_tests::widget(&app, &mut tui);
         if outcome == "rejected" {
             std::fs::write(&profile_path, "[broken")?;
         }
         while events.try_recv().is_ok() {}
-        let mut tui = crate::tui::test_support::make_test_tui()?;
         for event in [
             AppEvent::PersistModelSelection {
                 model: "gpt-5.5".into(),
@@ -791,10 +991,53 @@ async fn model_default_saves_report_server_outcomes_and_target_server_profile() 
             );
         }
         assert_eq!(std::fs::read(&local_config_path).ok(), local_config_before);
-        assert_eq!(
-            std::fs::read_to_string(&base_path)?,
-            "# Base configuration stays unchanged.\n"
-        );
+        assert_eq!(std::fs::read_to_string(&base_path)?, base);
+        if outcome != "rejected" {
+            // A peer can switch providers or repoint the current one before Enter.
+            for edit in [
+                "model_provider = 'amazon-bedrock'",
+                "openai_base_url = 'https://other.example.test/v1'",
+            ] {
+                let changed = format!("{edit}\n{persisted}");
+                std::fs::write(&profile_path, &changed)?;
+                app.apply_default_model_selection(
+                    &mut server,
+                    "gpt-5.6-terra".into(),
+                    Some(ReasoningEffortConfig::High),
+                )
+                .await;
+                assert_eq!(app.chat_widget.current_model(), "gpt-5.6-terra");
+                assert_eq!(
+                    app.config.model_reasoning_effort,
+                    Some(ReasoningEffortConfig::Medium)
+                );
+                insta::allow_duplicates! {
+                    insta::assert_snapshot!(
+                        next_history_message(&mut events),
+                        @"• Model changed to gpt-5.6-terra high for this session only"
+                    );
+                }
+                let plan = Some(ReasoningEffortConfig::Medium);
+                for event in [
+                    AppEvent::UpdatePlanModeReasoningEffort(plan.clone()),
+                    AppEvent::PersistPlanModeReasoningEffort(plan.clone()),
+                ] {
+                    Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+                }
+                assert_eq!(std::fs::read_to_string(&profile_path)?, changed);
+                assert_eq!(
+                    app.chat_widget.config_ref().plan_mode_reasoning_effort,
+                    plan
+                );
+                assert_eq!(
+                    app.config.plan_mode_reasoning_effort,
+                    Some(ReasoningEffortConfig::High)
+                );
+                insta::allow_duplicates! {
+                    insta::assert_snapshot!(next_history_message(&mut events), @"• Plan mode reasoning changed for this session only");
+                }
+            }
+        }
         server.shutdown().await?;
     }
     Ok(())
@@ -970,7 +1213,7 @@ async fn cloud_environment_preference_falls_back_when_catalog_is_unavailable() -
     use codex_app_server_client::EnvironmentSelection;
     use codex_app_server_protocol::ClientRequest;
 
-    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.pause_events();
     let mut local = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
@@ -1058,8 +1301,21 @@ async fn cloud_environment_preference_falls_back_when_catalog_is_unavailable() -
         assert_eq!(app.chat_widget.composer_text_with_pending(), "carry me");
         if owner == cloud_owner {
             assert_eq!(started_rx.try_recv()?, Some(saved.id.clone()));
+        } else {
+            let mode = crate::bottom_pane::RestrictedInputMode::CloudHandoff;
+            app.chat_widget
+                .handle_restricted_key(KeyCode::Enter.into(), mode);
         }
     }
+    assert_eq!(app.chat_widget.view_id().backend_id, Some(cloud_owner));
+    for _ in 0..2 {
+        app.chat_widget
+            .restore_startup_input_when_ready(&mut None, &mut false);
+    }
+    let submissions = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| matches!(event, AppEvent::CodexOp(Op::UserTurn { .. })))
+        .count();
+    assert_eq!(submissions, 1);
     let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(
         &app.local_settings.user_config_path,
     )?)?;

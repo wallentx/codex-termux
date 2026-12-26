@@ -1,5 +1,7 @@
 use core_test_support::test_codex::local_requests;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use codex_config::config_toml::ResponseProcessMode;
@@ -12,6 +14,10 @@ use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
 use codex_core::TurnStartOptions;
 use codex_core::config::CurrentTimeReminderConfig;
+use codex_extension_api::ExtensionFuture;
+use codex_extension_api::ExtensionRegistryBuilder;
+use codex_extension_api::StepPreparationInput;
+use codex_extension_api::ToolContributor;
 use codex_extension_items::ExtensionItem;
 use codex_extension_items::sleep::SleepItem;
 use codex_features::Feature;
@@ -34,6 +40,8 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::HookEventName;
+use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
@@ -58,16 +66,21 @@ use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::StreamingSseServer;
 use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::TestCodex;
+use core_test_support::test_codex::TestCodexBuilder;
+use core_test_support::test_codex::environment_config_for_selection;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::wait_for_event;
+use core_test_support::wait_for_event_match;
 use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::from_slice;
 use serde_json::json;
 use test_case::test_case;
+use tokio::sync::Notify;
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 use wiremock::Mock;
 use wiremock::Request;
 use wiremock::matchers::method;
@@ -521,6 +534,7 @@ enum MailDelivery {
     Native,
     Injected,
     HostedInjected,
+    HostedIdle,
     Persisted,
 }
 
@@ -530,11 +544,13 @@ enum MailDelivery {
 #[test_case(true, None, None, false, MailDelivery::Native; "reloaded_unknown")]
 #[test_case(false, Some("automation"), Some("original-parent"), true, MailDelivery::Native; "settings_while_asleep")]
 #[test_case(false, Some("automation"), None, false, MailDelivery::Injected; "injected_live_root")]
+#[test_case(false, Some("automation"), None, false, MailDelivery::Persisted; "persisted_live_root")]
 #[test_case(false, Some("automation"), None, false, MailDelivery::HostedInjected; "hosted_injected_live_root")]
+#[test_case(false, Some("automation"), None, false, MailDelivery::HostedIdle; "hosted_injected_idle_root")]
 #[test_case(true, Some("automation"), Some("original-parent"), false, MailDelivery::Injected; "injected_reloaded_root")]
 #[test_case(true, Some("automation"), Some("original-parent"), false, MailDelivery::Persisted; "persisted_reloaded_root")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
+async fn queue_only_agent_mail_wakes_root_with_previous_turn_context(
     reload: bool,
     trigger: Option<&str>,
     parent: Option<&str>,
@@ -555,8 +571,15 @@ async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
     .await;
     let mut extensions =
         codex_extension_api::ExtensionRegistryBuilder::<codex_core::config::Config>::new();
-    extensions.thread_lifecycle_contributor(Arc::new(SleepingRootExtension));
-    let hosted = matches!(delivery, MailDelivery::HostedInjected);
+    let wake_on_mail = matches!(delivery, MailDelivery::HostedIdle);
+    if !wake_on_mail {
+        extensions.thread_lifecycle_contributor(Arc::new(SleepingRootExtension));
+    }
+    let hosted = matches!(
+        delivery,
+        MailDelivery::HostedInjected | MailDelivery::HostedIdle
+    );
+    let persisted = hosted || matches!(delivery, MailDelivery::Persisted);
     if hosted {
         extensions.thread_lifecycle_contributor(Arc::new(super::agent_control::HostRuntime));
     }
@@ -565,6 +588,7 @@ async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(move |config| {
             if !matches!(delivery, MailDelivery::Native) {
+                config.model_provider.include_internal_metadata = persisted;
                 config.multi_agent_v2.disable_native_tools = hosted;
                 config
                     .features
@@ -572,8 +596,8 @@ async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
                     .expect("enable multi-agent V2");
                 config
                     .features
-                    .disable(Feature::WakeOnAgentMessages)
-                    .expect("wake only for sleep");
+                    .set_enabled(Feature::WakeOnAgentMessages, wake_on_mail)
+                    .expect("configure root wake");
             }
         })
         .with_extensions(Arc::new(extensions.build()));
@@ -637,7 +661,7 @@ async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
             .to_model_input_item(),
         ];
         match delivery {
-            MailDelivery::Injected | MailDelivery::HostedInjected => {
+            MailDelivery::Injected | MailDelivery::HostedInjected | MailDelivery::HostedIdle => {
                 test.codex.inject_response_items(items).await?
             }
             MailDelivery::Persisted => {
@@ -653,14 +677,14 @@ async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
     wait_for_turn_complete(&test.codex).await;
 
     let captured = requests.requests();
-    assert_eq!(
-        captured
-            .last()
-            .expect("wake request")
-            .inputs_of_type("agent_message")
-            .len(),
-        1
-    );
+    let wake = captured.last().expect("wake request");
+    assert_eq!(wake.inputs_of_type("agent_message").len(), 1);
+    if persisted {
+        responses::assert_predecessors(&captured[0].body_json(), Some(&[]))?;
+        let metadata = responses::canonical_turn_metadata(&wake.body_json())?;
+        assert!(metadata["sampling_request_id"].is_string());
+        assert!(metadata.get("predecessor_response_ids").is_none());
+    }
     let metadata = captured
         .iter()
         .skip(1)
@@ -1559,6 +1583,75 @@ async fn queued_inter_agent_mail_does_not_restart_after_final_answer(final_answe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mail_during_final_answer_wakes_root_on_next_turn() -> anyhow::Result<()> {
+    let (finish, gate) = oneshot::channel();
+    let mut answer = responses::ev_assistant_message("answer", "Delegated.");
+    answer["item"]["phase"] = json!("final_answer");
+    let (server, _) = start_streaming_sse_server(vec![
+        vec![
+            chunk(ev_response_created("first")),
+            chunk(ev_message_item_added("answer", "")),
+            gated_chunk(gate, vec![answer, ev_completed("first")]),
+        ],
+        response_completed_chunks("wake"),
+    ])
+    .await;
+    let mut extensions = codex_extension_api::ExtensionRegistryBuilder::new();
+    extensions.thread_lifecycle_contributor(Arc::new(super::agent_control::HostRuntime));
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(|config| {
+            config.multi_agent_v2.disable_native_tools = true;
+            for feature in [
+                Feature::MultiAgentV2,
+                Feature::WakeOnAgentMessages,
+                Feature::DeferMailboxPreemption,
+            ] {
+                config.features.enable(feature).expect("enable hosted wake");
+            }
+        })
+        .build_with_streaming_server(&server)
+        .await?;
+
+    let codex = &test.codex;
+    submit_user_input(codex, "Delegate the work.").await;
+    wait_for_event(
+        codex,
+        |event| matches!(event, EventMsg::ItemStarted(item) if item.item.id() == "answer"),
+    )
+    .await;
+    let reply = InterAgentCommunication::new(
+        AgentPath::root().join("worker").expect("worker path"),
+        AgentPath::root(),
+        Vec::new(),
+        "Worker finished".to_string(),
+        /*trigger_turn*/ false,
+    )
+    .to_model_input_item();
+    codex.inject_response_items(vec![reply.clone()]).await?;
+    finish.send(()).expect("finish the final answer");
+
+    wait_for_successful_turn(codex).await;
+    wait_for_successful_turn(codex).await;
+    let requests = server.requests().await;
+    assert_eq!(requests.len(), 2);
+    let wake: Value = from_slice(&requests[1])?;
+    let mail = wake["input"]
+        .as_array()
+        .expect("wake input")
+        .iter()
+        .filter(|item| item["type"] == "agent_message")
+        .collect::<Vec<_>>();
+    let mail = responses::strip_metadata_from_json(json!(mail));
+    assert_eq!(
+        responses::strip_response_item_ids_from_json(mail),
+        json!([reply])
+    );
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn injected_response_item_reopens_turn_after_final_answer() {
     const INITIAL_PROMPT: &str = "first prompt";
     const INJECTED_CONTEXT: &str = "late injected context";
@@ -1665,15 +1758,17 @@ async fn steer_interrupts_and_drains_websocket(
     core_test_support::skip_if_no_network!(Ok(()));
 
     const CALL_ID: &str = "stale-write";
+    const FIRST_RESPONSE: &str = "resp_11111111111111111111111111111111";
     const FILE_NAME: &str = "stale-write.txt";
     let mut write = responses::ev_apply_patch_custom_tool_call(
         CALL_ID,
         &format!("*** Begin Patch\n*** Add File: {FILE_NAME}\n+stale\n*** End Patch"),
     );
     write["item"]["id"] = json!("stale-write-item");
-    let mut interrupted = ev_completed_with_tokens("resp-interrupted", /*total_tokens*/ 42);
+    let mut interrupted = ev_completed_with_tokens(FIRST_RESPONSE, /*total_tokens*/ 42);
     interrupted["response"]["usage"]["codex_rollout_budget_units"] = json!(17);
-    if acknowledgement == Some("response.interrupt.accepted") {
+    let was_interrupted = acknowledgement == Some("response.interrupt.accepted");
+    if was_interrupted {
         interrupted["type"] = json!("response.incomplete");
         interrupted["response"]["status"] = json!("incomplete");
         interrupted["response"]["incomplete_details"] = json!({"reason": "interrupted"});
@@ -1681,10 +1776,10 @@ async fn steer_interrupts_and_drains_websocket(
     let server = responses::start_websocket_server(vec![vec![
         vec![ev_response_created("warm-1"), ev_completed("warm-1")],
         vec![
-            ev_response_created("resp-interrupted"),
+            ev_response_created(FIRST_RESPONSE),
             write,
             ev_reasoning_item_added("reason-1", &["thinking"]),
-            json!({"type":"response.metadata", "response_id":"resp-interrupted",
+            json!({"type":"response.metadata", "response_id":FIRST_RESPONSE,
                 "metadata":{"type":"safety_buffering","use_cases":["cyber"],"reasons":["policy-check"]}}),
         ],
         // Finish the active response only after receiving response.interrupt.
@@ -1692,14 +1787,14 @@ async fn steer_interrupts_and_drains_websocket(
             acknowledgement.map(|kind| {
                 json!({
                     "type": kind,
-                    "response_id": "resp-interrupted",
+                    "response_id": FIRST_RESPONSE,
                     "sequence_number": 3,
                 })
             }),
             Some(if discard_partial {
                 json!({
                     "type": "response.output_item.interrupted",
-                    "response_id": "resp-interrupted",
+                    "response_id": FIRST_RESPONSE,
                     "item_id": "reason-1",
                     "output_index": 1,
                     "sequence_number": 4,
@@ -1728,6 +1823,7 @@ async fn steer_interrupts_and_drains_websocket(
             model_info.use_responses_lite = true;
         })
         .with_config(|config| {
+            config.model_provider.include_internal_metadata = true;
             config.response_process_mode = ResponseProcessMode::AfterCompleteResponse;
             config.workspace_roots = vec![config.cwd.clone()];
             config
@@ -1744,7 +1840,7 @@ async fn steer_interrupts_and_drains_websocket(
                 .enable(Feature::InstantInterrupt)
                 .expect("enable InstantInterrupt feature");
         })
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await?;
     let codex = &test.codex;
 
@@ -1770,10 +1866,11 @@ async fn steer_interrupts_and_drains_websocket(
     .body_json();
     assert_eq!(
         server.single_connection()[2].body_json(),
-        json!({"type": "response.interrupt", "response_id": "resp-interrupted", "mode": "discard_partial_items"}),
+        json!({"type": "response.interrupt", "response_id": FIRST_RESPONSE, "mode": "discard_partial_items"}),
     );
     // Incremental continuation is only possible when the drained output made it into history.
-    assert_eq!(follow_up["previous_response_id"], "resp-interrupted");
+    assert_eq!(follow_up["previous_response_id"], FIRST_RESPONSE);
+    responses::assert_predecessors(&follow_up, Some(&[FIRST_RESPONSE]))?;
     let prompts = message_input_texts(&follow_up, "user")
         .into_iter()
         .filter(|text| text == "first prompt" || text == "second prompt")
@@ -1857,7 +1954,7 @@ async fn turn_interrupt_stops_websocket_inference(
                 .enable(Feature::InstantInterrupt)
                 .expect("enable InstantInterrupt feature");
         })
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await?;
     let codex = &test.codex;
     submit_user_input(codex, "first prompt").await;
@@ -1931,6 +2028,189 @@ async fn turn_interrupt_stops_websocket_inference(
         if interrupt_on_cancel { 3 } else { 2 }
     );
     server.shutdown().await;
+    Ok(())
+}
+
+// Hold tool preparation after the turn has checked its input queue.
+#[derive(Default)]
+struct StepPreparationGate {
+    pause_at: usize,
+    steps: AtomicUsize,
+    preparing: Notify,
+    resume: Notify,
+}
+
+impl StepPreparationGate {
+    async fn steer(&self, thread: &CodexThread, text: &str) -> anyhow::Result<()> {
+        timeout(Duration::from_secs(10), self.preparing.notified()).await?;
+        steer_user_input(thread, text).await;
+        self.resume.notify_one();
+        Ok(())
+    }
+}
+
+impl ToolContributor for StepPreparationGate {
+    fn prepare_for_step<'a>(&'a self, _input: StepPreparationInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            if self.steps.fetch_add(1, Ordering::Relaxed) == self.pause_at {
+                self.preparing.notify_one();
+                self.resume.notified().await;
+            }
+        })
+    }
+}
+
+fn test_with_paused_step(pause_at: usize) -> (TestCodexBuilder, Arc<StepPreparationGate>) {
+    let preparation = Arc::new(StepPreparationGate {
+        pause_at,
+        ..Default::default()
+    });
+    let mut extensions = ExtensionRegistryBuilder::new();
+    extensions.tool_contributor(preparation.clone());
+    let builder = test_codex().with_extensions(Arc::new(extensions.build()));
+    (builder, preparation)
+}
+
+#[test_case(0, true; "first_request")]
+#[test_case(1, true; "continuation")]
+#[test_case(1, false; "instant_interrupt_disabled")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_during_step_preparation(
+    pause_at: usize,
+    instant_interrupt: bool,
+) -> anyhow::Result<()> {
+    let (builder, preparation) = test_with_paused_step(pause_at);
+    let server = responses::start_mock_server().await;
+    let first = if pause_at == 0 {
+        responses::sse_completed("resp-1")
+    } else {
+        responses::sse(vec![
+            ev_response_created("resp-1"),
+            ev_function_call("call-1", "test_tool", "{}"),
+            ev_completed("resp-1"),
+        ])
+    };
+    let mut bodies = vec![first, responses::sse_completed("resp-2")];
+    if !instant_interrupt {
+        bodies.push(responses::sse_completed("resp-3"));
+    }
+    let requests = responses::mount_sse_sequence(&server, bodies).await;
+    let test = builder
+        .with_config(move |config| {
+            config
+                .features
+                .set_enabled(Feature::InstantInterrupt, instant_interrupt)
+                .expect("set instant interrupt");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    submit_user_input(&test.codex, "do some work").await;
+    preparation.steer(&test.codex, "change course").await?;
+    wait_for_successful_turn(&test.codex).await;
+
+    let requests = requests.requests();
+    assert_eq!(requests.len(), if instant_interrupt { 2 } else { 3 });
+    assert!(!requests[0].has_message_with_input_texts("user", |texts| texts == ["change course"]));
+    if pause_at == 1 {
+        assert!(requests[1].function_call_output_text("call-1").is_some());
+    }
+    assert_eq!(
+        requests[1].has_message_with_input_texts("user", |texts| texts == ["change course"]),
+        instant_interrupt
+    );
+    let messages = requests
+        .last()
+        .expect("final model request")
+        .message_input_texts("user")
+        .into_iter()
+        .filter(|text| text == "do some work" || text == "change course")
+        .collect::<Vec<_>>();
+    assert_eq!(messages, vec!["do some work", "change course"]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_during_steer_hook_uses_last_executed_step() -> anyhow::Result<()> {
+    let server = responses::start_mock_server().await;
+    let requests = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            ev_response_created("resp-1"),
+            ev_function_call("call-1", "test_tool", "{}"),
+            ev_completed("resp-1"),
+        ]),
+    )
+    .await;
+    let (builder, preparation) = test_with_paused_step(/*pause_at*/ 1);
+    let test = builder
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::CodexHooks)
+                .expect("enable hooks");
+            config
+                .features
+                .enable(Feature::InstantInterrupt)
+                .expect("enable instant interrupt");
+        })
+        // The environment hook connects to a listener on the test host.
+        .build(&server)
+        .await?;
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = gate.local_addr()?.port();
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let hold_prompt = format!(
+        r#"{python} -c "import socket; socket.create_connection(('127.0.0.1', {port})).recv(1)""#
+    );
+    let thread = &test.codex;
+    let selection = thread
+        .environment_selections()
+        .await
+        .pop()
+        .expect("local environment");
+    let environment = |step: &str| -> anyhow::Result<_> {
+        let mut config = environment_config_for_selection(&test.config, &selection);
+        config.allow_login_shell = false;
+        config.environment_hooks = serde_json::from_value(json!({
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": hold_prompt}]}],
+            "Interrupt": [{"hooks": [{
+                "type": "command",
+                "command": "true",
+                "commandWindows": "Out-Null",
+                "statusMessage": step,
+                "timeout": 3
+            }]}],
+        }))?;
+        Ok(config)
+    };
+    thread
+        .environment_ready(&selection, environment("original")?)
+        .await?;
+    submit_user_input(thread, "do some work").await;
+
+    // The opening step has captured its hooks. Only the continuation sees the update.
+    let (opening_hook, _) = timeout(Duration::from_secs(10), gate.accept()).await??;
+    thread
+        .environment_ready(&selection, environment("continuation")?)
+        .await?;
+    drop(opening_hook);
+
+    preparation.steer(thread, "change course").await?;
+    let (steer_hook, _) = timeout(Duration::from_secs(10), gate.accept()).await??;
+    thread.submit(Op::Interrupt).await?;
+    let interrupt = wait_for_event_match(thread, |event| match event {
+        EventMsg::HookCompleted(hook) if hook.run.event_name == HookEventName::Interrupt => {
+            Some(hook.run.clone())
+        }
+        _ => None,
+    })
+    .await;
+    wait_for_event(thread, |event| matches!(event, EventMsg::TurnAborted(_))).await;
+    drop(steer_hook);
+
+    assert_eq!(interrupt.status_message.as_deref(), Some("original"));
+    assert_eq!(interrupt.status, HookRunStatus::Completed, "{interrupt:?}");
+    requests.single_request();
     Ok(())
 }
 
@@ -2627,6 +2907,13 @@ async fn interrupt_if_no_pending_input_checks_turn_and_queue(
     let test = test_codex()
         .with_model("gpt-5.4")
         .with_config(move |config| {
+            // Keep the steer queued behind the gated response until the interrupt checks it.
+            if matches!(case, ConditionalInterruptCase::PendingUserInput) {
+                config
+                    .features
+                    .disable(Feature::InstantInterrupt)
+                    .expect("disable instant interruption for queued user input");
+            }
             config.model_provider.base_url = Some(base_url);
             let _ = config.features.disable(Feature::EnableRequestCompression);
         })

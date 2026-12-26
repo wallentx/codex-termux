@@ -7,7 +7,7 @@ use crate::bottom_pane::picker_option_list;
 use crate::bottom_pane::render_menu_surface;
 use crate::key_hint;
 #[cfg(not(debug_assertions))]
-use crate::legacy_core::config::Config;
+use crate::local_settings::LocalSettings;
 use crate::render::Insets;
 use crate::render::renderable::FlexRenderable;
 use crate::render::renderable::Renderable;
@@ -41,8 +41,6 @@ use ratatui::widgets::Wrap;
 #[cfg(not(debug_assertions))]
 use tokio_stream::StreamExt;
 
-const RELEASE_NOTES_URL: &str = "https://github.com/openai/codex/releases/latest";
-
 #[cfg(not(debug_assertions))]
 pub(crate) enum UpdatePromptOutcome {
     Continue,
@@ -52,9 +50,10 @@ pub(crate) enum UpdatePromptOutcome {
 #[cfg(not(debug_assertions))]
 pub(crate) async fn run_update_prompt_if_needed(
     tui: &mut Tui,
-    config: &Config,
+    config: &LocalSettings,
+    policy: &codex_http_client::NetworkPolicy,
 ) -> Result<UpdatePromptOutcome> {
-    let Some(latest_version) = updates::get_upgrade_version_for_popup(config) else {
+    let Some(latest_version) = updates::get_upgrade_version_for_popup(config, policy) else {
         return Ok(UpdatePromptOutcome::Continue);
     };
     let Some(update_action) = crate::update_action::get_update_action() else {
@@ -98,7 +97,9 @@ pub(crate) async fn run_update_prompt_if_needed(
         }
         Some(UpdateSelection::NotNow) | None => Ok(UpdatePromptOutcome::Continue),
         Some(UpdateSelection::DontRemind) => {
-            if let Err(err) = updates::dismiss_version(config, screen.latest_version()).await {
+            if let Err(err) =
+                updates::dismiss_version(&config.codex_home, screen.latest_version()).await
+            {
                 tracing::error!("Failed to persist update dismissal: {err}");
             }
             Ok(UpdatePromptOutcome::Continue)
@@ -211,6 +212,7 @@ impl WidgetRef for &UpdatePromptScreen {
         let mut column = FlexRenderable::new();
 
         let update_command = self.update_action.command_str();
+        let release_notes_url = self.update_action.release_notes_url();
 
         column.push(/*flex*/ 1, RenderableItem::Borrowed(&""));
         column.push(
@@ -232,7 +234,7 @@ impl WidgetRef for &UpdatePromptScreen {
             /*flex*/ 1,
             Paragraph::new(Line::from(vec![
                 "Release notes: ".dim(),
-                RELEASE_NOTES_URL.dim().underlined(),
+                release_notes_url.dim().underlined(),
             ]))
             .wrap(Wrap { trim: false })
             .inset(Insets::vh(/*v*/ 0, /*h*/ 2)),
@@ -271,7 +273,7 @@ impl WidgetRef for &UpdatePromptScreen {
         };
         render_menu_surface(panel, buf);
         column.render(panel, buf);
-        crate::terminal_hyperlinks::mark_underlined_hyperlink(buf, area, RELEASE_NOTES_URL);
+        crate::terminal_hyperlinks::mark_underlined_hyperlink(buf, area, release_notes_url);
     }
 }
 

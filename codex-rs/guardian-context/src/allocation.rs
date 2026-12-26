@@ -154,7 +154,7 @@ pub(crate) fn allocation_section(
         "retained_user_instructions" => ElasticSection::RetainedUserInstructions,
         "trusted_user_answers" => ElasticSection::TrustedUserAnswers,
         "sender_user_messages" => ElasticSection::SenderUserMessages,
-        "planned_action" => ElasticSection::PlannedAction,
+        "pending_action_intro" | "planned_action" => ElasticSection::PlannedAction,
         "previous_reviews" => ElasticSection::PreviousReviews,
         "trusted_tool" => ElasticSection::TrustedTools,
         "trusted_skills" => ElasticSection::TrustedSkills,
@@ -184,7 +184,7 @@ impl PreparedElasticContext<'_> {
             history
                 .iter()
                 .filter_map(|item| item.metadata.as_ref())
-                .flat_map(|metadata| &metadata.guardian_sources),
+                .flat_map(codex_history::CodexHarnessMetadata::guardian_delivery_sources),
             crate::ContextBudgeting::Elastic,
         );
         self.context.retain_new_native_messages(history)?;
@@ -331,6 +331,12 @@ impl ReservedElasticItemIds {
                     has_user_content |=
                         !items.is_empty() || section.id == "retained_user_instructions";
                 }
+                SectionDelivery::DeveloperEntries(_) => {
+                    if std::mem::take(&mut has_user_content) {
+                        reserve(MESSAGE_ID_PREFIX);
+                    }
+                    reserve(MESSAGE_ID_PREFIX);
+                }
                 SectionDelivery::Message(message) => {
                     if std::mem::take(&mut has_user_content) {
                         reserve(MESSAGE_ID_PREFIX);
@@ -403,7 +409,7 @@ fn collect_demand(context: &ComposedContext) -> Result<ContextDemand, SectionErr
             SectionDelivery::UserContent(items) => {
                 Some(items.iter().filter(|item| protected(item)).count())
             }
-            SectionDelivery::Message(_) => None,
+            SectionDelivery::Message(_) | SectionDelivery::DeveloperEntries(_) => None,
         };
         content_counts.push(protected_count);
         protected_tokens =
@@ -426,6 +432,11 @@ fn collect_demand(context: &ComposedContext) -> Result<ContextDemand, SectionErr
             Ok(())
         };
         match &section.delivery {
+            SectionDelivery::DeveloperEntries(group) => {
+                for (index, tokens) in group.entry_tokens().enumerate() {
+                    add(index, Retention::Required, tokens)?;
+                }
+            }
             SectionDelivery::Message(message) => {
                 let cost = section_tokens(section);
                 if message.protected || section.id == "intro" {
@@ -570,7 +581,26 @@ fn retain_selected(context: &mut ComposedContext, selected: &HashSet<(usize, usi
         if section.id == "intro" {
             continue;
         }
-        match &section.delivery {
+        match &mut section.delivery {
+            SectionDelivery::DeveloperEntries(group) if !selected.contains(&(section_index, 0)) => {
+                let original_bytes = group.wire_bytes();
+                group.retain_suffix(|index| selected.contains(&(section_index, index)));
+                let retained_bytes = group.wire_bytes();
+                context.truncated.record_budget(
+                    section.id,
+                    Retention::Required,
+                    original_bytes - retained_bytes,
+                );
+                context.truncations.push(TruncationObservation {
+                    source: None,
+                    component: section.id,
+                    original_bytes,
+                    retained_bytes,
+                });
+                if retained_bytes == 0 {
+                    section.delivery = SectionDelivery::UserContent(Vec::new());
+                }
+            }
             SectionDelivery::Message(message)
                 if !message.protected && !selected.contains(&(section_index, 0)) =>
             {
@@ -601,7 +631,7 @@ fn retain_selected(context: &mut ComposedContext, selected: &HashSet<(usize, usi
                     |index, _| keep[index],
                 );
             }
-            SectionDelivery::Message(_) => {}
+            SectionDelivery::Message(_) | SectionDelivery::DeveloperEntries(_) => {}
         }
     }
 }

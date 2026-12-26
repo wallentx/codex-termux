@@ -44,6 +44,7 @@ use codex_utils_path_uri::PathUri;
 use codex_utils_string::truncate_middle_chars;
 use serde_json::Value;
 
+use super::super::shell_spec::ShellToolContext;
 use super::super::shell_spec::create_exec_command_tool;
 use super::ExecCommandArgs;
 use super::ExecCommandWorkdirArgs;
@@ -140,15 +141,9 @@ impl ExecCommandHandler {
             lifetime: ExecCommandLifetime::OneShot,
         }
     }
-}
 
-impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
-    fn tool_name(&self) -> ToolName {
-        ToolName::plain("exec_command")
-    }
-
-    fn spec(&self) -> ToolSpec {
-        let spec = create_exec_command_tool(self.options);
+    fn spec_for(&self, context: ShellToolContext) -> ToolSpec {
+        let spec = create_exec_command_tool(self.options, context);
         let mut spec = match self.lifetime {
             ExecCommandLifetime::Interactive => spec,
             ExecCommandLifetime::OneShot => one_shot_exec_command_spec(spec),
@@ -162,6 +157,16 @@ impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
                 .remove("tty");
         }
         spec
+    }
+}
+
+impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
+    fn tool_name(&self) -> ToolName {
+        ToolName::plain("exec_command")
+    }
+
+    fn spec(&self) -> ToolSpec {
+        self.spec_for(ShellToolContext::Direct)
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -206,7 +211,7 @@ impl ExecCommandHandler {
             cancellation_token,
             call_id.to_string(),
         );
-        let turn_environment = selected_executor(&environments, &step_context.environments)?;
+        let turn_environment = selected_executor(&environments, &step_context)?;
         let parsed =
             ParsedExecCommand::parse(&arguments, &session, &step_context, turn_environment)?;
         maybe_emit_implicit_skill_invocation(
@@ -280,7 +285,7 @@ impl ExecCommandHandler {
         if prepared.completion_timeout.is_none() && context.cancellation_token.is_cancelled() {
             return Ok(aborted());
         }
-        let process_id = manager.allocate_process_id().await;
+        let reservation = manager.reserve_process_id().await;
         let hook_command = prepared.hook_command.clone();
         let tool_cwd =
             (!prepared.turn_environment.environment().is_remote()).then(|| prepared.cwd.clone());
@@ -291,7 +296,7 @@ impl ExecCommandHandler {
                 .network_for(prepared.turn_environment.permission_profile())
                 .cloned(),
             prepared,
-            process_id,
+            reservation,
         };
         let result = match request.prepared.completion_timeout {
             Some(timeout) => {
@@ -387,6 +392,10 @@ fn one_shot_exec_command_spec(spec: ToolSpec) -> ToolSpec {
 }
 
 impl CoreToolRuntime for ExecCommandHandler {
+    fn code_mode_spec(&self) -> Option<ToolSpec> {
+        Some(self.spec_for(ShellToolContext::CodeMode))
+    }
+
     fn telemetry_tags(&self, invocation: &ToolInvocation) -> ToolTelemetryTags {
         let (key, mode) = shell_snapshot_mode_tag(&invocation.session);
         vec![(key, mode.to_string())]
@@ -424,10 +433,7 @@ impl CoreToolRuntime for ExecCommandHandler {
             return Ok(None);
         };
         let args: ExecCommandWorkdirArgs = parse_arguments(arguments)?;
-        let environment = selected_executor(
-            &invocation.environments,
-            &invocation.step_context.environments,
-        )?;
+        let environment = selected_executor(&invocation.environments, &invocation.step_context)?;
         let cwd = args.resolve_cwd(environment)?;
         // Hook scripts execute on the host. Remote command paths cannot replace
         // the host cwd in hook input, even when both machines use the same OS.

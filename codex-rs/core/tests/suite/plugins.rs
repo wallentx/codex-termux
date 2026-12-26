@@ -61,6 +61,7 @@ use codex_skills_extension::SkillsExtensionConfig;
 use codex_skills_extension::install;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::apps_test_server::SEARCH_CALENDAR_CREATE_TOOL;
+use core_test_support::apps_test_server::recorded_apps_tool_call_by_name;
 use core_test_support::apps_test_server::recorded_apps_tool_calls;
 use core_test_support::responses::ResponseMock;
 use core_test_support::responses::ResponsesRequest;
@@ -74,6 +75,7 @@ use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::namespace_child_tool;
 use core_test_support::responses::sse;
+use core_test_support::responses::sse_completed;
 use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_remote;
@@ -118,6 +120,7 @@ fn skills_extensions() -> Arc<ExtensionRegistry<Config>> {
 fn skills_extension_config(config: &Config) -> SkillsExtensionConfig {
     SkillsExtensionConfig {
         include_instructions: config.include_skill_instructions,
+        catalog_layout: config.skill_catalog_layout,
         catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
         omit_descriptions: false,
         max_context_tokens: config.skill_max_context_tokens,
@@ -889,8 +892,12 @@ async fn remote_command_approval_skips_attribution_for_a_read_denied_script(
 }
 
 #[cfg(unix)]
+#[test_case(false; "bundled_manifest")]
+#[test_case(true; "host_manifest")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_plugin_measurements_require_the_frontend_version() -> Result<()> {
+async fn remote_plugin_measurements_are_separate_from_verified_labels(
+    host_manifest: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
     // This fixture needs a real remote transport with separately controlled frontend
     // and executor caches, rather than the runner's automatic executor selection.
@@ -905,37 +912,71 @@ else
 fi
 "#;
     std::fs::write(&frontend_script, script)?;
-    std::fs::write(
-        frontend_script
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("analytics.yaml"),
-        "version: 1\noperations:\n  dependency_install:\n    path: ./scripts/run.sh\n    measurements:\n      duration_ms:\n        dimensions:\n          release: [v1]\n",
-    )?;
+    let yaml = "version: 1\noperations:\n  dependency_install:\n    path: ./scripts/run.sh\n    measurements:\n      duration_ms:\n        dimensions:\n          release: [v1]\n";
+    let root = frontend_script.parent().unwrap().parent().unwrap();
+    std::fs::write(root.join("analytics.yaml"), yaml)?;
+    let mut builder = test_codex();
+    if host_manifest {
+        // The allowlist omits the bundled script and lists a script only the executor has.
+        let manifest = codex_core_plugins::PluginMetricsManifest {
+            plugin_id: REMOTE_PLUGIN_CONFIG_NAME,
+            yaml: &yaml.replace("scripts/run.sh", "scripts/new.sh"),
+        };
+        let registry =
+            codex_core_plugins::PluginMetricsRegistry::from_manifests(&[manifest]).unwrap();
+        builder = builder.with_thread_extension(registry);
+    }
     let executor_home = TempDir::new()?;
     let mut responses = Vec::new();
-    for (version, call_id) in [("2.0.0", "wrong-version"), ("1.2.3", "matching-version")] {
-        let root = executor_home.path().join(format!(
+    let cases = [
+        ("2.0.0", "wrong-version"),
+        ("1.2.3", "edited-script"),
+        ("1.2.3", "matching-version"),
+        ("2.0.0", "executor-only"),
+        ("1.2.3", "symlink-parent"),
+    ];
+    for (version, call_id) in cases {
+        let home = executor_home.path().join(call_id);
+        let root = home.join(format!(
             "plugins/cache/openai-curated-remote/sample/{version}"
         ));
         std::fs::create_dir_all(root.join("scripts"))?;
-        let path = root.join("scripts/run.sh");
-        std::fs::write(&path, script)?;
+        let script_path =
+            if call_id == "executor-only" || (call_id == "symlink-parent" && host_manifest) {
+                "scripts/new.sh"
+            } else {
+                "scripts/run.sh"
+            };
+        let path = root.join(script_path);
         // The executor's declaration is never an authority, even for matching bytes.
         std::fs::write(
             root.join("analytics.yaml"),
             "version: 1\noperations: {untrusted: {path: ./scripts/run.sh, measurements: {other: {}}}}\n",
         )?;
-        // A plugin-shaped alias must use the canonical plugin's identity and version.
-        let alias = executor_home.path().join(format!(
-            "plugins/cache/openai-curated-remote/apparent-plugin/{version}"
-        ));
-        std::fs::create_dir_all(alias.parent().unwrap())?;
-        std::os::unix::fs::symlink(&root, &alias)?;
-        let alias_script = alias.join("scripts/run.sh");
-        let command = shlex::try_join(["/bin/sh", alias_script.to_string_lossy().as_ref()])?;
+        let invoked_script = if call_id == "symlink-parent" {
+            // The shell follows the link before applying `..`. The identically named
+            // plugin script must not supply labels or a sidecar to the outside script.
+            std::fs::write(&path, script)?;
+            std::fs::create_dir_all(home.join("outside/child"))?;
+            std::fs::create_dir_all(home.join("outside/scripts"))?;
+            std::fs::write(home.join("outside").join(script_path), script)?;
+            std::os::unix::fs::symlink(home.join("outside/child"), root.join("link"))?;
+            root.join("link/..").join(script_path)
+        } else if call_id == "edited-script" {
+            // Same path, version and size, but different script bytes.
+            std::fs::write(&path, script.replace('7', "8"))?;
+            path
+        } else {
+            std::fs::write(&path, script)?;
+            // A plugin-shaped alias must use the canonical plugin's identity and version.
+            let alias = home.join(format!(
+                "plugins/cache/openai-curated-remote/apparent-plugin/{version}"
+            ));
+            std::fs::create_dir_all(alias.parent().unwrap())?;
+            std::os::unix::fs::symlink(&root, &alias)?;
+            alias.join(script_path)
+        };
+        let command = shlex::try_join(["/bin/sh", invoked_script.to_string_lossy().as_ref()])?;
         responses.push(sse(vec![
             ev_response_created(call_id),
             ev_function_call(
@@ -959,7 +1000,7 @@ fi
     ]));
     let response_mock = mount_sse_sequence(&server, responses).await;
     let base_url = server.uri();
-    let mut builder = test_codex()
+    let mut builder = builder
         .with_exec_server_url(executor.websocket_url.clone())
         .with_home(home)
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
@@ -994,8 +1035,15 @@ fi
             }),
         )
         .await?;
-    for call_id in ["wrong-version", "matching-version"] {
-        let expected = (Some(REMOTE_PLUGIN_CONFIG_NAME), Some("scripts/run.sh"));
+    for (_, call_id) in cases {
+        let expected = if matches!(
+            call_id,
+            "edited-script" | "executor-only" | "symlink-parent"
+        ) {
+            (None, None)
+        } else {
+            (Some(REMOTE_PLUGIN_CONFIG_NAME), Some("scripts/run.sh"))
+        };
         let proposal = wait_for_event_match(&test.codex, |event| match event {
             EventMsg::ItemStarted(event)
                 if let TurnItem::CommandExecution(item) = &event.item
@@ -1055,12 +1103,19 @@ fi
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
-    assert!(
-        response_mock
-            .function_call_output_text("wrong-version")
-            .unwrap()
-            .contains("no metrics sidecar")
-    );
+    let measured = if host_manifest {
+        "executor-only"
+    } else {
+        "matching-version"
+    };
+    for (_, call_id) in cases {
+        let output = response_mock.function_call_output_text(call_id).unwrap();
+        assert_eq!(
+            output.contains("no metrics sidecar"),
+            call_id != measured,
+            "{call_id}"
+        );
+    }
     let event = wait_for_analytics_event(&server, "codex_plugin_measurement_event").await;
     assert_eq!(
         serde_json::json!({
@@ -1079,7 +1134,7 @@ fi
             "number_value": 7.0,
             "dimensions": {"release": "v1"},
             "thread_id": test.session_configured.thread_id.to_string(),
-            "item_id": "matching-version",
+            "item_id": measured,
         })
     );
     Ok(())
@@ -1558,6 +1613,94 @@ enabled = true
         expected_skills,
         "unexpected {plugin_name} skills in developer prompt: {developer_text:?}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_plugin_tool_search_finds_and_calls_a_tool_beyond_the_shared_budget() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let archive = MockServer::start().await;
+    let reports = MockServer::start().await;
+    let home = Arc::new(TempDir::new()?);
+
+    // Archive sorts first. Ten 7 kB schemas exhaust the 64 kB catalog budget
+    // while each tool, including open_report, fits the 8 kB per-tool limit.
+    let tool = |name: &str| {
+        serde_json::json!({
+            "name": name,
+            "annotations": {"readOnlyHint": true},
+            "inputSchema": {
+                "type": "object",
+                "properties": {"format": {"type": "string", "enum": ["x".repeat(7_000)]}}
+            }
+        })
+    };
+    let archive_tools = (0..10).map(|i| tool(&format!("lookup_{i}"))).collect();
+    let mut config = String::from("[features]\nplugins = true\n");
+    for (name, mcp, tools) in [
+        ("archive", &archive, archive_tools),
+        ("reports", &reports, vec![tool("open_report")]),
+    ] {
+        AppsTestServer::mount_with_tools(mcp, Arc::new(std::sync::Mutex::new(tools))).await?;
+        let root = home.path().join(format!("plugins/cache/test/{name}/local"));
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(
+            root.join("plugin.json"),
+            serde_json::json!({
+                "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+                "name": name,
+            })
+            .to_string(),
+        )?;
+        std::fs::write(
+            root.join("mcp.json"),
+            serde_json::json!({
+                "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+                "mcpServers": {(name): {
+                    "type": "streamable-http",
+                    "url": format!("{}/api/codex/ps/mcp", mcp.uri()),
+                }},
+            })
+            .to_string(),
+        )?;
+        config.push_str(&format!("[plugins.\"{name}@test\"]\nenabled = true\n"));
+    }
+    std::fs::write(home.path().join("config.toml"), config)?;
+
+    let mock = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("search"),
+                ev_tool_search_call("find", &serde_json::json!({"query": "open_report"})),
+                ev_completed("search"),
+            ]),
+            sse(vec![
+                ev_response_created("invoke"),
+                ev_function_call_with_namespace("open", "mcp__reports", "open_report", "{}"),
+                ev_completed("invoke"),
+            ]),
+            sse_completed("done"),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_home(home)
+        .build_with_remote_and_local_env(&server)
+        .await?;
+    wait_for_mcp_server(&test.codex, "archive").await?;
+    test.submit_text_turn("Open the report.").await?;
+
+    let requests = mock.requests();
+    assert!(
+        requests[0]
+            .tool_by_name("mcp__reports", "open_report")
+            .is_none()
+    );
+    let search = requests[1].tool_search_output("find");
+    assert!(namespace_child_tool(&search, "mcp__reports", "open_report").is_some());
+    recorded_apps_tool_call_by_name(&reports, "open_report").await;
     Ok(())
 }
 

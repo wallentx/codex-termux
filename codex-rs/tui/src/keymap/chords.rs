@@ -69,6 +69,7 @@ const COMPOSER_EDIT_ONLY: u64 = 1 << 31;
 const CLOUD_ENVIRONMENT_SELECTION: u64 = 1 << 32;
 const COMPOSER_SUBMIT: u64 = 1 << 33;
 const CHAT_SCROLL: u64 = 1 << 34;
+const VIEW_NAVIGATION: u64 = 1 << 35;
 
 const TRANSCRIPT_BROWSING: u64 = 1 << 14;
 
@@ -108,6 +109,14 @@ impl KeymapContextSet {
     /// Add only the detail-close action to an owned composer path.
     pub(crate) const fn with_transcript_close(self) -> Self {
         Self(self.0 | context_bit(KeymapContext::Pager) | TRANSCRIPT_CLOSE)
+    }
+
+    pub(crate) const fn with_view_navigation(self) -> Self {
+        Self(self.0 | VIEW_NAVIGATION)
+    }
+
+    pub(crate) const fn allows_view_navigation(self) -> bool {
+        self.0 & VIEW_NAVIGATION != 0
     }
 
     pub(crate) const fn with_chat_scroll(self) -> Self {
@@ -205,6 +214,10 @@ impl KeymapContextSet {
         }
     }
 
+    pub(crate) const fn with_command_center_navigation(self) -> Self {
+        self.with_pane_directions().with_main_composer_focus()
+    }
+
     pub(crate) const fn with_pane_directions(self) -> Self {
         Self(self.0 | PANE_DIRECTION)
     }
@@ -269,17 +282,21 @@ impl KeymapContextSet {
                 _ => {}
             }
         }
+        if action.is_view_navigation() {
+            return self.allows_view_navigation();
+        }
         if action.is_side_pane() {
             let required = match action.action {
                 "focus_pane_left" | "focus_pane_right" => PANE_DIRECTION,
                 "move_divider_left" | "move_divider_right" => FOCUSED_SIDE_PANE,
                 "toggle_pane_zoom" => OPEN_PANE,
+                "close_sidebar_tab" => SIDE_PANE | FOCUSED_SIDEBAR,
                 "sidebar_up" | "sidebar_down" => FOCUSED_SIDEBAR,
                 "equalize_pane_widths"
                 | "minimize_pane_width"
                 | "maximize_pane_width"
                 | "resize_panes" => SIDEBAR_RESIZE,
-                "focus_main_composer" => MAIN_COMPOSER_FOCUS,
+                "focus_main_composer" | "hide_all_sidebars" => MAIN_COMPOSER_FOCUS,
                 "focus_sidebar_content" | "focus_sidebar_tabs" => SIDE_PANE | SIDEBAR_CHOOSER,
                 _ => SIDE_PANE,
             };
@@ -364,6 +381,21 @@ pub(crate) struct RuntimeChordBinding {
 impl RuntimeChordBinding {
     fn is_leader(&self) -> bool {
         self.spec.starts_with("leader ")
+    }
+
+    // Selection copy and offline quit can intercept either stroke before routing.
+    fn conflicts_with_workspace_shortcut(&self) -> bool {
+        let reserved = |key: KeyBinding| {
+            let (code, mods) = key.parts();
+            crate::text_selection::is_copy_key(KeyEvent::new(code, mods))
+                || (mods.contains(KeyModifiers::CONTROL)
+                    && matches!(code, KeyCode::Char('c' | 'C' | 'd' | 'D')))
+                // Only Ctrl alone can fall back to the base-layout quit keys.
+                || (mods == KeyModifiers::CONTROL
+                    && matches!(code, KeyCode::Char(ch) if !ch.is_ascii()))
+        };
+        self.action == KeymapActionId::HIDE_ALL_SIDEBARS
+            && (reserved(self.chord.prefix) || reserved(self.chord.completion))
     }
 
     /// Transcript selection remains active beside pager actions on native transcript surfaces.
@@ -451,6 +483,11 @@ or a two-stroke chord such as `ctrl-x ctrl-t`.",
                         },
                         spec: raw.to_string(),
                     });
+                } else if action == KeymapActionId::HIDE_ALL_SIDEBARS {
+                    return Err(format!(
+                        "Invalid `{}` = `{raw}`. Use a key chord such as `leader o`.",
+                        action.config_path()
+                    ));
                 }
                 configured_specs.push(raw.to_string());
             }
@@ -1021,6 +1058,13 @@ fn validate_reserved_strokes(binding: &RuntimeChordBinding) -> Result<(), String
         binding.chord.prefix.parts(),
         binding.chord.completion.parts(),
     ];
+
+    if binding.conflicts_with_workspace_shortcut() {
+        return Err(format!(
+            "Invalid `{path}` = `{}`: this combination can copy a selection or quit Codex. Choose a different chord or leader.",
+            binding.spec
+        ));
+    }
 
     if strokes.contains(&(KeyCode::Esc, KeyModifiers::NONE)) {
         return Err(format!(

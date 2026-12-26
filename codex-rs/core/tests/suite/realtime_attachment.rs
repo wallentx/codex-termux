@@ -1,6 +1,7 @@
 //! Exercises attachment races through Core submissions and real sideband sockets.
 
 use anyhow::Result;
+use assert_matches::assert_matches;
 use codex_api::RealtimeEvent;
 use codex_features::Feature;
 use codex_protocol::protocol::ConversationStartParams;
@@ -135,6 +136,7 @@ impl codex_extension_api::ToolLifecycleContributor for CaptureMcpOrigin {
         _thread: &codex_extension_api::ExtensionData,
         turn: &codex_extension_api::ExtensionData,
         tool: &codex_extension_api::McpToolContext,
+        _history: &dyn codex_extension_api::ConversationHistorySnapshot,
     ) -> Option<(&'static str, Value)> {
         if let Some((id, origin)) = tool.native_realtime_origin() {
             self.calls
@@ -404,13 +406,11 @@ async fn existing_call_exposes_native_realtime_origin_at_mcp_dispatch(
             expected
         }
         FollowUp::Typed => {
-            assert_eq!(
+            assert_matches!(
                 test.codex
                     .steer_turn(typed_input(steer_prompt), turn_id.clone())
                     .await?,
-                SteerSubmission::Steered {
-                    turn_id: turn_id.clone(),
-                },
+                SteerSubmission::Steered { turn_id: actual, user_item_uuid: Some(_) } if actual == turn_id
             );
             NativeRealtimeOrigin::Ambiguous
         }
@@ -1246,6 +1246,7 @@ async fn failed_close_requires_history_recovery_before_another_call() -> Result<
     let error = timeout(Duration::from_secs(10), result)
         .await??
         .expect_err("an uncertain close must fail End");
+    assert!(test.codex.realtime_history_recovery_required());
     assert!(
         matches!(error.details(), CodexErrorDetails::Fatal(message) if message == "realtime history recovery required; reload the thread before continuing")
     );
@@ -1280,6 +1281,7 @@ async fn failed_close_requires_history_recovery_before_another_call() -> Result<
         .await??
         .expect_err("a new attachment must wait for recovery");
     assert!(matches!(error.details(), CodexErrorDetails::Fatal(_)));
+    assert!(test.codex.realtime_history_recovery_required());
     let error = test
         .codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
@@ -1791,6 +1793,7 @@ async fn failed_attachment_leaves_core_disconnected() -> Result<()> {
     );
     connection.accept.send(false).expect("handshake pending");
     assert!(timeout(Duration::from_secs(10), result).await??.is_err());
+    assert!(!test.codex.realtime_history_recovery_required());
     let (_, mut retry) = attached(&test, &mut newer, "newer").await?;
     assert_text_routes_to(&test, &mut retry).await?;
     test.codex.shutdown_and_wait().await?;
@@ -1881,7 +1884,8 @@ async fn completed_turns_reach_history_before_the_next_handoff(
     wait_for_event(&test.codex, |event| matches!(event, EventMsg::RealtimeConversationRealtime(event) if matches!(event.payload, RealtimeEvent::OutputTranscriptDelta(_)))).await;
     end(&test, "transcript").await?;
     test.submit_text_turn("continue").await?;
-    let after_close = transcript(model.last_request().expect("text turn"));
+    let next_turn = model.last_request().expect("text turn");
+    let after_close = transcript(next_turn);
     assert_eq!(after_close.len(), completed.len() + 1);
     assert_eq!(&after_close[..completed.len()], completed.as_slice());
     assert!(after_close[completed.len()].contains(&format!(

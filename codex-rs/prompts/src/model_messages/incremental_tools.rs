@@ -10,6 +10,10 @@ pub struct ResolvedIncrementalToolMessages {
     pub tool_update_hint: CodexCachedStr,
     pub removed_tools_header: CodexCachedStr,
     pub removed_namespaces_header: CodexCachedStr,
+    pub added_direct_tool_namespaces_header: CodexCachedStr,
+    pub removed_direct_tool_namespaces_header: CodexCachedStr,
+    pub deferred_tools_exec_header: CodexCachedStr,
+    pub deferred_tools_search_header: CodexCachedStr,
     pub namespace_instructions_prefix: CodexCachedStr,
     pub namespace_instructions_cleared: CodexCachedStr,
     pub exec_tools_update_hint: CodexCachedStr,
@@ -40,6 +44,26 @@ impl ResolvedIncrementalToolMessages {
             removed_namespaces_header: resolve(
                 messages.and_then(|m| m.removed_namespaces_header.as_ref()),
                 "The following namespaces are no longer available. Do not call tools in them unless those tools are declared in a later update:",
+            ),
+            added_direct_tool_namespaces_header: resolve(
+                messages
+                    .and_then(|m| m.added_direct_tool_namespaces_header.as_ref())
+                    .filter(|text| !text.trim().is_empty()),
+                "Restored direct tool namespaces (call directly again):",
+            ),
+            removed_direct_tool_namespaces_header: resolve(
+                messages
+                    .and_then(|m| m.removed_direct_tool_namespaces_header.as_ref())
+                    .filter(|text| !text.trim().is_empty()),
+                "Removed direct tool namespaces (disabled, don't search):",
+            ),
+            deferred_tools_exec_header: resolve(
+                messages.and_then(|m| m.deferred_tools_exec_header.as_ref()),
+                "The following tools are now deferred. Find them in ALL_TOOLS:",
+            ),
+            deferred_tools_search_header: resolve(
+                messages.and_then(|m| m.deferred_tools_search_header.as_ref()),
+                "The following tools are now deferred. They are available through tool_search:",
             ),
             namespace_instructions_prefix: resolve(
                 messages.and_then(|m| m.namespace_instructions_prefix.as_ref()),
@@ -83,5 +107,18 @@ mod tests {
             catalog.removed_tools_header.as_deref().unwrap(),
             resolved.removed_tools_header.as_str()
         ));
+    }
+
+    #[test]
+    fn invalid_direct_tool_namespace_headers_keep_bundled_defaults() {
+        let catalog = IncrementalToolMessages {
+            added_direct_tool_namespaces_header: Some("x".repeat(513).into()),
+            removed_direct_tool_namespaces_header: Some(" ".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            ResolvedIncrementalToolMessages::new(Some(&catalog)),
+            ResolvedIncrementalToolMessages::default()
+        );
     }
 }

@@ -8,6 +8,7 @@ use clap::Parser;
 use codex_arg0::Arg0DispatchPaths;
 use codex_core::config::Config;
 use codex_exec_server::ExecServerRuntimeOptions;
+use codex_exec_server::RequestDispatchMode;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_utils_cli::CliConfigOverrides;
@@ -59,13 +60,13 @@ pub struct ExecServerCommand {
     )]
     proxy_private_ips_via_upstream: bool,
 
-    /// Maximum number of requests to process concurrently on each connection.
+    /// Concurrent requests per connection. Use 1 for sequential processing.
     #[arg(
         long = "concurrent-requests",
         value_name = "COUNT",
-        default_value = "1"
+        default_value = RequestDispatchMode::DEFAULT_CONCURRENT_REQUESTS
     )]
-    request_dispatch_mode: codex_exec_server::RequestDispatchMode,
+    request_dispatch_mode: RequestDispatchMode,
 
     /// Transport endpoint URL. Supported values: `ws://IP:PORT` (default), `stdio`, `stdio://`, `stdio-mux`.
     #[arg(long = "listen", value_name = "URL")]
@@ -247,7 +248,7 @@ impl ExecServerCommand {
             } else {
                 ParentLifetime::Independent
             };
-            let config = match &mut parent_lifetime {
+            let (config, config_builder) = match &mut parent_lifetime {
                 ParentLifetime::MonitoredStdin(closed) => tokio::select! {
                     biased;
                     _ = closed => return Ok(()),
@@ -261,6 +262,7 @@ impl ExecServerCommand {
             let telemetry_config = (!self.executor_credential_stdin).then_some(&config);
             let (_otel, telemetry) = exec_server_telemetry::init(telemetry_config);
             let mut credential_provider = None;
+            let mut plugin_config = None;
             let auth_provider: codex_api::SharedAuthProvider = if self.executor_credential_stdin {
                 let ExecutorCredentialPipe {
                     provider,
@@ -289,12 +291,15 @@ impl ExecServerCommand {
             } else if let Some(provider) = registration_auth {
                 provider
             } else {
-                load_exec_server_remote_auth_provider(
+                let (provider, plugins) = load_exec_server_remote_auth_provider(
                     &config,
                     &base_url,
                     self.use_agent_identity_auth,
+                    self.command.is_none().then_some(config_builder),
                 )
-                .await?
+                .await?;
+                plugin_config = plugins;
+                provider
             };
             let mut remote_config = codex_exec_server::RemoteEnvironmentConfig::new_with_transport(
                 base_url,
@@ -317,6 +322,9 @@ impl ExecServerCommand {
                 remote_config = remote_config.with_executor_credential_auth()?;
             } else if self.chatgpt_token_stdin {
                 remote_config = remote_config.with_registry_bearer_redaction();
+            }
+            if let Some(plugin_config) = plugin_config {
+                remote_config = remote_config.with_plugin_config(plugin_config);
             }
             if let Some(name) = self.name {
                 remote_config.name = name;
@@ -382,7 +390,8 @@ impl ExecServerCommand {
                 enable_cloud_config,
                 /*stdin_auth*/ None,
             )
-            .await;
+            .await
+            .map(|(config, _)| config);
             let config = if strict_config {
                 Some(config_result?)
             } else {

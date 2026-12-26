@@ -1,6 +1,7 @@
 use super::step_settings::ResolvedStepSettings;
 use super::*;
 use codex_protocol::openai_models::ModelOrigin;
+use codex_protocol::protocol::ReviewTarget;
 
 /// Spawn a review thread using the given prompt.
 pub(super) async fn spawn_review_thread(
@@ -34,7 +35,6 @@ pub(super) async fn spawn_review_thread(
     let _ = review_features.disable(Feature::Goals);
     let review_web_search_mode = WebSearchMode::Disabled;
 
-    let review_prompt = resolved.prompt.clone();
     let model_info = review_model_info.clone();
     let mut selected = parent_turn_context.initial_settings.selected().clone();
     let mut reasoning_effort = selected.collaboration_mode.reasoning_effort();
@@ -144,11 +144,14 @@ pub(super) async fn spawn_review_thread(
     );
 
     // Seed the child task with the review prompt as the initial user message.
-    let input = vec![TurnInput::UserInput {
-        metadata: Default::default(),
-        content: vec![ResolvedUserInput::text(review_prompt)],
-        client_id: None,
-    }];
+    let review_prompt = match &resolved.target {
+        ReviewTarget::Custom { .. } => ResolvedUserInput::text(resolved.prompt),
+        ReviewTarget::UncommittedChanges
+        | ReviewTarget::BaseBranch { .. }
+        | ReviewTarget::Commit { .. } => ResolvedUserInput::ReviewPrompt {
+            text: resolved.prompt,
+        },
+    };
     let tc = Arc::new(review_turn_context);
     if tc
         .initial_environments
@@ -158,21 +161,17 @@ pub(super) async fn spawn_review_thread(
         tc.turn_metadata_state
             .spawn_git_enrichment_task(Arc::clone(&sess.services.git_root_discovery));
     }
-    sess.abort_all_tasks(TurnAbortReason::Replaced).await;
-    sess.clear_connector_selection().await;
+    sess.prepare_turn_replacement().await;
 
     // Announce entering review mode so UIs can switch modes.
     let item = TurnItem::EnteredReviewMode(EnteredReviewModeItem {
-        id: uuid::Uuid::now_v7().to_string(),
+        id: sess.context_ids.next_turn_item_id().to_string(),
         target: resolved.target,
         user_facing_hint: resolved.user_facing_hint,
     });
     sess.emit_turn_item_started(&tc, &item).await;
     sess.emit_turn_item_completed(&tc, item).await;
 
-    // TODO(ccunningham): Review turns currently rely on `spawn_task` for TurnComplete but do not
-    // emit a parent TurnStarted. Consider giving review a full parent turn lifecycle
-    // (TurnStarted + TurnComplete) for consistency with other standalone tasks.
-    sess.start_task(Arc::clone(&tc), input, ReviewTask::new())
-        .await;
+    // The delegate supplies TurnStarted and the parent still publishes TurnComplete.
+    sess.start_review(tc, review_prompt).await;
 }

@@ -1,6 +1,7 @@
 use codex_protocol::ThreadId;
 use sqlx::FromRow;
 use sqlx::QueryBuilder;
+use sqlx::Row;
 use sqlx::Sqlite;
 
 use super::super::rollout_lineage::LineageWalk;
@@ -24,6 +25,7 @@ use crate::ListItemsPosition;
 use crate::ListTurnsParams;
 use crate::SortDirection;
 use crate::StoredTurnItemsView;
+use crate::ThreadHistoryHead;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
@@ -84,15 +86,96 @@ pub(super) fn validate_page_size(page_size: usize) -> ThreadStoreResult<()> {
     Ok(())
 }
 
+fn push_items_revision(query: &mut QueryBuilder<Sqlite>, segment: &RolloutLineageSegment) {
+    // Realtime history disqualifies saved metadata even when ordinary items are unchanged.
+    query
+        .push(
+            r#"(SELECT items_revision || CASE WHEN EXISTS (
+                    SELECT 1 FROM thread_realtime_items WHERE thread_id = s.thread_id
+                ) THEN ':r' ELSE '' END
+                FROM thread_history_projection_state AS s
+                WHERE items_revision_byte_offset = next_rollout_byte_offset AND thread_id = "#,
+        )
+        .push_bind(segment.rollout_id().to_string())
+        .push(") AS items_revision");
+}
+
+/// Finds the newest visible turn and item independently. A fork can start a
+/// new turn before writing any items, leaving the newest item in the parent.
+///
+/// Returns a revision only if the leaf supplies the entire history.
+pub(super) async fn read_history_head_from_segments(
+    pool: &sqlx::SqlitePool,
+    lineage: &mut LineageWalk<'_>,
+    thread_id: ThreadId,
+) -> ThreadStoreResult<ThreadHistoryHead> {
+    let mut segments =
+        PageSegments::from_cursor(lineage, SortDirection::Desc, /*cursor*/ None).await?;
+    let mut history_head = ThreadHistoryHead::default();
+    while let Some(range) = segments.next().await? {
+        let segment = range.segment;
+        // Both indexed seeks and the revision share one SQLite snapshot. No item JSON or
+        // pagination lookahead is needed to build an inclusive backwards cursor.
+        let mut query = QueryBuilder::new(
+            "SELECT (SELECT MAX(rollout_ordinal) FROM thread_turns WHERE thread_id = ",
+        );
+        query.push_bind(segment.rollout_id().to_string());
+        push_segment_range(&mut query, segment, HistoryOrdinalColumn::Rollout)?;
+        query
+            .push("), (SELECT MAX(rollout_ordinal) FROM thread_items WHERE thread_id = ")
+            .push_bind(segment.rollout_id().to_string());
+        push_segment_range(&mut query, segment, HistoryOrdinalColumn::Rollout)?;
+        query.push("), ");
+        push_items_revision(&mut query, segment);
+        let (turn, item, revision) = query
+            .build_query_as::<(Option<i64>, Option<i64>, Option<String>)>()
+            .fetch_one(pool)
+            .await?;
+
+        // Walk newest first. A parent turn can only win if no newer segment has a turn.
+        if history_head.turns_backwards_cursor.is_none()
+            && let Some(ordinal) = turn
+        {
+            history_head.turns_backwards_cursor = Some(serialize_cursor(
+                thread_id,
+                CursorScope::Turns,
+                ordinal,
+                /*include_anchor*/ true,
+            )?);
+            history_head.items_revision = revision;
+        }
+        if history_head.items_backwards_cursor.is_none()
+            && let Some(ordinal) = item
+        {
+            history_head.items_backwards_cursor = Some(serialize_cursor(
+                thread_id,
+                CursorScope::ItemsByCreatedAtOrdinal,
+                ordinal,
+                /*include_anchor*/ true,
+            )?);
+        }
+        if history_head.turns_backwards_cursor.is_some()
+            && history_head.items_backwards_cursor.is_some()
+        {
+            break;
+        }
+    }
+    if !lineage.leaf_covers_history() {
+        history_head.items_revision = None;
+    }
+    Ok(history_head)
+}
+
 pub(super) async fn page_turn_rows(
     pool: &sqlx::SqlitePool,
     lineage: &mut LineageWalk<'_>,
     params: &ListTurnsParams,
     options: TurnReadOptions<'_>,
-) -> ThreadStoreResult<SegmentPage<StoredTurnRow>> {
+) -> ThreadStoreResult<(SegmentPage<StoredTurnRow>, Option<String>)> {
     let TurnReadOptions {
         include_sources: include_metadata,
         turn_id,
+        ..
     } = options;
     let ListTurnsParams {
         items_view,
@@ -105,6 +188,7 @@ pub(super) async fn page_turn_rows(
     let cursor = parse_cursor(cursor.as_deref(), requested_thread_id, CursorScope::Turns)?;
     let ordinal_column = HistoryOrdinalColumn::Rollout;
     let mut rows = Vec::new();
+    let mut items_revision = None;
     let mut segments = PageSegments::from_cursor(lineage, direction, cursor).await?;
     while rows.len() <= page_size {
         let Some(range) = segments.next().await? else {
@@ -131,6 +215,7 @@ pub(super) async fn page_turn_rows(
     final_agent_item_id,
 "#,
         );
+        let include_metadata = include_metadata && segment.metadata_eligible;
         if include_metadata {
             // Match metadata to the same projected history as the turn summary.
             query.push(
@@ -138,14 +223,30 @@ pub(super) async fn page_turn_rows(
                   AND NOT EXISTS (SELECT 1 FROM thread_realtime_items WHERE thread_id = thread_turns.thread_id)
                   AND NOT EXISTS (SELECT 1 FROM thread_items
                                   WHERE thread_id = thread_turns.thread_id AND turn_id = thread_turns.turn_id
-                                    AND updated_at_ordinal > thread_turns.rollout_end_ordinal)
-                  THEN rollout_end_ordinal END",
+                                    AND updated_at_ordinal > thread_turns.rollout_end_ordinal)",
             );
+            // The range filter checks the start. Cached facts cover the whole turn.
+            if let Some(end) = segment.end_ordinal() {
+                query
+                    .push(" AND rollout_end_ordinal < ")
+                    .push_bind(sqlite_integer(end)?);
+            }
+            query.push(" THEN rollout_end_ordinal END");
         } else {
             query.push("NULL");
         }
-        query.push(" AS metadata_position FROM thread_turns WHERE thread_id = ");
-        query.push_bind(segment.rollout_id().to_string());
+        query.push(" AS metadata_position");
+        let read_revision = (matches!(items_view, StoredTurnItemsView::NotLoaded)
+            || include_metadata)
+            && range.newer.is_empty();
+        if read_revision {
+            // SQLite evaluates this uncorrelated lookup once, in the turn rows' read snapshot.
+            query.push(", ");
+            push_items_revision(&mut query, segment);
+        }
+        query
+            .push(" FROM thread_turns WHERE thread_id = ")
+            .push_bind(segment.rollout_id().to_string());
         if let Some(turn_id) = turn_id {
             query.push(" AND turn_id = ").push_bind(turn_id);
         }
@@ -208,30 +309,43 @@ LEFT JOIN thread_items AS final_agent
                 .push(" ORDER BY page_turns.rollout_ordinal ")
                 .push(order);
         }
+        let segment_rows = query
+            .build()
+            .fetch_all(pool)
+            .await
+            .map_err(thread_history_error)?;
+        if read_revision && let Some(row) = segment_rows.first() {
+            items_revision = row.try_get("items_revision")?;
+        }
         rows.extend(
-            query
-                .build()
-                .fetch_all(pool)
-                .await
-                .map_err(thread_history_error)?
+            segment_rows
                 .into_iter()
-                .map(|row| {
-                    let summary_items = if matches!(items_view, StoredTurnItemsView::Summary) {
-                        StoredSummaryColumns::from_row(&row)?.into_stored_items()?
-                    } else {
-                        Vec::new()
-                    };
-                    let mut turn = stored_turn_row(row)?;
-                    turn.summary_items = summary_items;
-                    Ok(turn)
-                })
-                .collect::<ThreadStoreResult<Vec<_>>>()?,
+                .map(|row| (segment.rollout_id(), row)),
         );
         if turn_id.is_some() && !rows.is_empty() {
             break;
         }
     }
-    finish_page(requested_thread_id, CursorScope::Turns, rows, page_size)
+    let page = finish_page(
+        requested_thread_id,
+        CursorScope::Turns,
+        rows,
+        page_size,
+        |(rollout, row)| {
+            let summary_items = if matches!(items_view, StoredTurnItemsView::Summary) {
+                StoredSummaryColumns::from_row(&row)?.into_stored_items()?
+            } else {
+                Vec::new()
+            };
+            let mut turn = stored_turn_row(rollout, row)?;
+            turn.summary_items = summary_items;
+            Ok(turn)
+        },
+    )?;
+    Ok((
+        page,
+        items_revision.filter(|_| lineage.leaf_covers_history()),
+    ))
 }
 
 fn push_summary_item_join(
@@ -401,10 +515,7 @@ FROM thread_items"#,
                 .build()
                 .fetch_all(pool)
                 .await
-                .map_err(thread_history_error)?
-                .into_iter()
-                .map(stored_thread_item_row)
-                .collect::<ThreadStoreResult<Vec<_>>>()?,
+                .map_err(thread_history_error)?,
         );
     }
     finish_page(
@@ -412,6 +523,7 @@ FROM thread_items"#,
         CursorScope::ItemsByCreatedAtOrdinal,
         rows,
         params.page_size,
+        stored_thread_item_row,
     )
 }
 
@@ -461,10 +573,7 @@ WHERE thread_id =
                 .build()
                 .fetch_all(pool)
                 .await
-                .map_err(thread_history_error)?
-                .into_iter()
-                .map(stored_thread_item_row)
-                .collect::<ThreadStoreResult<Vec<_>>>()?,
+                .map_err(thread_history_error)?,
         );
     }
     finish_page(
@@ -472,6 +581,7 @@ WHERE thread_id =
         CursorScope::ItemsByUpdatedAtOrdinal,
         rows,
         params.page_size,
+        stored_thread_item_row,
     )
 }
 
@@ -540,14 +650,20 @@ fn remaining_limit(page_size: usize, row_count: usize) -> ThreadStoreResult<i64>
     i64::try_from(limit).map_err(|_| page_size_too_large())
 }
 
-fn finish_page<T: HasPosition>(
+fn finish_page<R, T: HasPosition>(
     requested_thread_id: ThreadId,
     scope: CursorScope,
-    mut rows: Vec<T>,
+    mut rows: Vec<R>,
     page_size: usize,
+    decode: impl Fn(R) -> ThreadStoreResult<T>,
 ) -> ThreadStoreResult<SegmentPage<T>> {
     let has_more = rows.len() > page_size;
+    // A lookahead payload can use a newer schema than the requested page.
     rows.truncate(page_size);
+    let rows = rows
+        .into_iter()
+        .map(decode)
+        .collect::<ThreadStoreResult<Vec<_>>>()?;
     let backwards_cursor = rows
         .first()
         .map(|row| {

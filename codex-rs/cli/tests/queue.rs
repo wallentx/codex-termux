@@ -224,6 +224,10 @@ fn queue_rejects_unsupported_options() -> Result<()> {
 
 async fn run_remote_queue_command(response: QueueResponse) -> Result<(Output, Value)> {
     let codex_home = TempDir::new()?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        "model_provider = \"server-only\"\n",
+    )?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("ws://{}", listener.local_addr()?);
     let remote_first = matches!(response, QueueResponse::MethodNotFound);
@@ -259,7 +263,10 @@ async fn run_remote_queue_command(response: QueueResponse) -> Result<(Output, Va
         .args(["--thread", THREAD_ID, "--message", "do the thing"])
         .output()
         .await?;
-    Ok((output, server.await??))
+    let request = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .with_context(|| String::from_utf8_lossy(&output.stderr).into_owned())???;
+    Ok((output, request))
 }
 
 #[cfg(unix)]
@@ -414,7 +421,7 @@ async fn exec_keeps_saved_approval_settings_for_local_and_remote() -> Result<()>
     insta::assert_snapshot!(warning, @r#"
     WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.
     - To review requests yourself, run this turn from the TUI.
-    - To change the thread's saved reviewer, pass `--config 'approvals_reviewer="auto_review"'` to `codex exec resume`.
+    - To change the thread's saved reviewer, pass `--approvals-reviewer auto-review` to `codex exec resume`.
     - To disable approval prompts for this and future turns, pass `--config 'approval_policy="never"'` to `codex exec resume`.
     "#);
     run(&["resume", &auto], auto_denial).await?;
@@ -424,7 +431,11 @@ async fn exec_keeps_saved_approval_settings_for_local_and_remote() -> Result<()>
     let (explicit_fresh, _) = run(&["-c", on_request], human_denial).await?;
     let (fresh, _) = run(&[], never_denial).await?;
     run(&["-c", on_request, "resume", &fresh], human_warning).await?;
-    run(&["-c", auto_review, "resume", &fresh], auto_denial).await?;
+    run(
+        &["resume", &fresh, "--approvals-reviewer", "auto-review"],
+        auto_denial,
+    )
+    .await?;
     std::fs::write(home.path().join("bot.config.toml"), never)?;
     run(&["--profile", "bot", "resume", &fresh], never_denial).await?;
 
@@ -661,6 +672,10 @@ async fn remote_session_commands_with_workload_identity_use_server_auth() -> Res
         .await?;
     // A separate caller home makes name resolution rely on the selected server.
     let caller_home = TempDir::new()?;
+    std::fs::write(
+        caller_home.path().join("config.toml"),
+        "model_provider = \"server-only\"\n",
+    )?;
     let remote_command = || {
         let mut command = Command::new(&codex);
         command
@@ -868,6 +883,13 @@ fn remote_session_commands_validate_config() -> Result<()> {
             "config.toml",
             "unknown_queue_option = true\n",
         ),
+        (&[], "config.toml", "profile = \"team\"\n"),
+        (&[], "config.toml", "approval_policy = \"untrusted\"\n"),
+        (
+            &["--strict-config"],
+            "config.toml",
+            "[tui.presets.work]\ninput = 'hello'\n",
+        ),
         (&["--profile", "queue"], "queue.config.toml", "model = 42\n"),
         (
             &[],
@@ -907,6 +929,10 @@ fn remote_session_commands_validate_config() -> Result<()> {
 #[tokio::test]
 async fn queue_rejects_local_daemon_that_does_not_support_queueing() -> Result<()> {
     let codex_home = socket_test_home()?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        "model_provider = \"daemon-only\"\n",
+    )?;
     let socket_path = codex_app_server::app_server_control_socket_path(codex_home.path())?;
     std::fs::create_dir_all(
         socket_path
@@ -930,10 +956,15 @@ async fn queue_rejects_local_daemon_that_does_not_support_queueing() -> Result<(
 
     let output = tokio::process::Command::new(codex_utils_cargo_bin::cargo_bin("codex")?)
         .env("CODEX_HOME", codex_home.path())
+        .env("CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID", "unused")
+        .arg("--cd")
+        .arg(codex_home.path().join("executor-only"))
         .args(["queue", "--thread", THREAD_ID, "--message", "do the thing"])
         .output()
         .await?;
-    server.await??;
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .with_context(|| String::from_utf8_lossy(&output.stderr).into_owned())???;
 
     assert!(!output.status.success());
     assert!(
@@ -947,7 +978,19 @@ async fn queue_rejects_local_daemon_that_does_not_support_queueing() -> Result<(
 #[cfg(unix)]
 #[tokio::test]
 async fn queue_rejects_overrides_that_bypass_local_daemon() -> Result<()> {
+    assert_queue_rejects_daemon_bypass(&["-c", "analytics.enabled=false"]).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queue_rejects_fallback_when_daemon_refuses_handshake() -> Result<()> {
+    assert_queue_rejects_daemon_bypass(&[]).await
+}
+
+#[cfg(unix)]
+async fn assert_queue_rejects_daemon_bypass(overrides: &[&str]) -> Result<()> {
     let codex_home = socket_test_home()?;
+    let sqlite = codex_state::SqliteConfig::new_for_testing(codex_home.path().try_into()?);
     let socket_path = codex_app_server::app_server_control_socket_path(codex_home.path())?;
     std::fs::create_dir_all(
         socket_path
@@ -956,32 +999,33 @@ async fn queue_rejects_overrides_that_bypass_local_daemon() -> Result<()> {
             .context("missing socket parent")?,
     )?;
     let listener = tokio::net::UnixListener::bind(socket_path.as_path())?;
+    // Stay reachable for probes, but close any connection before initialization.
     let server = tokio::spawn(async move {
-        let (probe, _) = listener.accept().await?;
-        drop(probe);
-        Ok::<_, std::io::Error>(())
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
     });
 
-    let output = tokio::process::Command::new(codex_utils_cargo_bin::cargo_bin("codex")?)
+    // Inherited workload identity or executor selection would skip the handshake.
+    let mut command = tokio::process::Command::new(codex_utils_cargo_bin::cargo_bin("codex")?);
+    for key in codex_protocol::shell_environment::NON_INHERITABLE_ENV_VARS {
+        command.env_remove(key);
+    }
+    let output = command
         .env("CODEX_HOME", codex_home.path())
-        .args([
-            "queue",
-            "-C",
-            ".",
-            "-c",
-            "analytics.enabled=false",
-            "--thread",
-            THREAD_ID,
-            "--message",
-            "do the thing",
-        ])
+        .env("CODEX_SQLITE_HOME", codex_home.path())
+        .env_remove("CODEX_EXEC_SERVER_URL")
+        .args(["queue", "-C", "."])
+        .args(overrides)
+        .args(["--thread", THREAD_ID, "--message", "do the thing"])
         .output()
         .await?;
+    server.abort();
     assert!(!output.status.success());
     assert!(
         String::from_utf8(output.stderr)?
             .contains("embedded app server while a local app-server daemon is running")
     );
-    server.await??;
+    assert!(!sqlite.state_db_path().exists());
     Ok(())
 }

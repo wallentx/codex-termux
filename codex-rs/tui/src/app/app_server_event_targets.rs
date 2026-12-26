@@ -53,6 +53,7 @@ pub(super) fn server_notification_thread_target(
         ServerNotification::ThreadDeleted(notification) => Some(notification.thread_id.as_str()),
         ServerNotification::ThreadUnarchived(notification) => Some(notification.thread_id.as_str()),
         ServerNotification::ThreadClosed(notification) => Some(notification.thread_id.as_str()),
+        ServerNotification::ThreadSectionChanged(n) => Some(n.thread_id.as_str()),
         ServerNotification::ThreadNameUpdated(notification) => {
             Some(notification.thread_id.as_str())
         }
@@ -202,10 +203,10 @@ pub(super) fn server_notification_thread_target(
         ServerNotification::ProjectChanged(_)
         | ServerNotification::SkillsChanged(_)
         | ServerNotification::AccountUpdated(_)
-        | ServerNotification::ThreadSectionChanged(_)
         | ServerNotification::GatewayOAuthChanged(_)
         | ServerNotification::AccountRateLimitsUpdated(_)
         | ServerNotification::AppListUpdated(_)
+        | ServerNotification::ModelListChanged(_)
         | ServerNotification::EnvironmentConnected(_)
         | ServerNotification::EnvironmentDisconnected(_)
         | ServerNotification::RemoteControlStatusChanged(_)
@@ -237,7 +238,7 @@ pub(super) fn server_notification_thread_target(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::ServerNotificationThreadTarget;
     use super::server_notification_thread_target;
     use crate::test_support::PathBufExt;
@@ -258,7 +259,7 @@ mod tests {
     use codex_protocol::openai_models::ReasoningEffort;
     use pretty_assertions::assert_eq;
 
-    fn test_thread_settings() -> ThreadSettings {
+    pub(in crate::app) fn test_thread_settings() -> ThreadSettings {
         ThreadSettings {
             disabled_plugin_ids: Vec::new(),
             environments: None,

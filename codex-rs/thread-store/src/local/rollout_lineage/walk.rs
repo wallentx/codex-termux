@@ -27,7 +27,7 @@ enum NextRollout {
 }
 
 pub(in crate::local) struct LineageWalk<'a> {
-    standalone: bool,
+    project_missing: bool,
     store: &'a LocalThreadStore,
     requested_thread_id: ThreadId,
     mode: LineageResolutionMode,
@@ -49,7 +49,7 @@ impl<'a> LineageWalk<'a> {
         excluded: Option<&'a HashMap<ThreadId, FailedAncestor>>,
     ) -> Self {
         Self {
-            standalone: false,
+            project_missing: false,
             store,
             requested_thread_id,
             mode,
@@ -75,21 +75,27 @@ impl<'a> LineageWalk<'a> {
         )
     }
 
-    pub(in crate::local) async fn is_standalone(&mut self) -> ThreadStoreResult<bool> {
-        self.at_depth(/*depth*/ 0).await?;
-        Ok(self.standalone)
+    /// Only readers of projected rows need replay. Resolving paths needs headers alone.
+    pub(in crate::local) fn with_missing_history_replay(mut self) -> Self {
+        self.project_missing = true;
+        self
     }
 
     /// Opens all remaining ancestors, oldest first in the resulting lineage.
     pub(in crate::local) async fn finish(mut self) -> ThreadStoreResult<RolloutLineage> {
         self.resolve_all().await?;
+        Ok(self.into_resolved_lineage())
+    }
+
+    /// Consume only the visited ranges, without opening older ancestors for an image read.
+    pub(in crate::local) fn into_resolved_lineage(mut self) -> RolloutLineage {
         self.segments.reverse();
-        Ok(RolloutLineage {
+        RolloutLineage {
             segments: self.segments,
             reads: AncestorReads::new(self.ancestor_paths),
             requested_thread_id: self.requested_thread_id,
             mode: self.mode,
-        })
+        }
     }
 
     pub(in crate::local) async fn resolve_all(
@@ -97,6 +103,16 @@ impl<'a> LineageWalk<'a> {
     ) -> ThreadStoreResult<&[RolloutLineageSegment]> {
         while self.next_older().await? {}
         Ok(&self.segments)
+    }
+
+    /// Whether the leaf's item revision covers the entire thread history.
+    pub(in crate::local) fn leaf_covers_history(&self) -> bool {
+        let [leaf] = self.segments.as_slice() else {
+            return false;
+        };
+        // A page can fill before we visit the parent. An attached thread can
+        // also hide its parent and start after the first history ordinal.
+        self.next.is_none() && leaf.start_ordinal == 1
     }
 
     /// Returns the segment at the given depth from the leaf and all newer segments.
@@ -155,9 +171,6 @@ impl<'a> LineageWalk<'a> {
                     .mode
                     .read_rollout(store, path, requested_thread_id, Some(requested_thread_id))
                     .await?;
-                self.standalone = bounds.standalone
-                    && rollout_id == requested_thread_id
-                    && path.extension().is_some_and(|ext| ext == "jsonl");
                 match self.mode {
                     LineageResolutionMode::HistoryPage => {
                         bounds
@@ -222,10 +235,23 @@ impl<'a> LineageWalk<'a> {
         self.segments.push(RolloutLineageSegment {
             rollout_id,
             rollout_path,
+            // Only a same-thread revert can extend the chain of readable metadata.
+            metadata_eligible: bounds.metadata_eligible
+                && (bounds.parent.is_none() || rollout_id != requested_thread_id)
+                && self
+                    .segments
+                    .last()
+                    .is_none_or(|child| child.metadata_eligible),
             start_ordinal: bounds.start_ordinal,
             end,
             hides_parent: bounds.hides_parent,
         });
+        if self.project_missing
+            && let Some(segment) = self.segments.last()
+        {
+            super::super::thread_history_materialization::materialize_missing(store, segment)
+                .await?;
+        }
         Ok(true)
     }
 }

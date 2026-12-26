@@ -47,10 +47,15 @@ pub(super) fn observation_budget(
 }
 
 pub(super) fn execute_request(request: proto::ExecuteRequest) -> Result<ExecuteRequest, Status> {
-    validation::identifier(&request.tool_call_id, "tool call ID")?;
+    validation::identifier_with_limit(
+        &request.tool_call_id,
+        "tool call ID",
+        proto::MAX_TOOL_CALL_ID_BYTES,
+    )?;
     Ok(ExecuteRequest {
         tool_call_id: request.tool_call_id,
         source: request.source,
+        namespace_instructions: request.namespace_instructions,
         enabled_tools: request
             .enabled_tools
             .into_iter()

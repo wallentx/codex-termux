@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use codex_extension_items::ExtensionItem;
 use codex_extension_items::image_generation::GeneratedImageRef;
 use codex_extension_items::image_generation::ImageGenerationItem;
@@ -16,6 +18,8 @@ use super::persisted_event_msg;
 
 fn image_item(image: GeneratedImageRef) -> ImageGenerationItem {
     ImageGenerationItem {
+        saved_path_display: None,
+        saved_path_uri: None,
         id: "image-1".to_string(),
         status: "completed".to_string(),
         revised_prompt: Some("paint a blue whale".to_string()),
@@ -27,6 +31,43 @@ fn image_item(image: GeneratedImageRef) -> ImageGenerationItem {
         imagegen_request_id: None,
         generation_id: None,
         image_metadata: Default::default(),
+    }
+}
+
+#[test]
+fn legacy_keeps_viewed_image_owner_when_the_transient_event_cannot() {
+    let mut image = codex_protocol::items::ImageViewItem {
+        id: "view".into(),
+        path: serde_json::from_str(r#""file:///work/a.png""#).unwrap(),
+        environment_id: None,
+    };
+    let completed = |item| {
+        EventMsg::ItemCompleted(ItemCompletedEvent {
+            content_token_count: None,
+            thread_id: ThreadId::new(),
+            turn_id: "turn".into(),
+            item: TurnItem::ImageView(item),
+            started_at_ms: None,
+            completed_at_ms: 1,
+        })
+    };
+    assert!(
+        persisted_event_msg(
+            &completed(image.clone()),
+            ThreadHistoryMode::Legacy,
+            /*metadata*/ None
+        )
+        .is_none()
+    );
+    image.environment_id = Some("lab-linux".into());
+    let event = completed(image);
+    for mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
+        let persisted =
+            persisted_event_msg(&event, mode, /*metadata*/ None).expect("qualified view");
+        assert_eq!(
+            serde_json::to_value(persisted).unwrap(),
+            serde_json::to_value(&event).unwrap()
+        );
     }
 }
 
@@ -45,8 +86,9 @@ fn paginated_image_generation_preserves_file_reference() {
         completed_at_ms: 2,
     });
 
-    let persisted = persisted_event_msg(&event, ThreadHistoryMode::Paginated)
-        .expect("expected persisted image-generation item");
+    let persisted =
+        persisted_event_msg(&event, ThreadHistoryMode::Paginated, /*metadata*/ None)
+            .expect("expected persisted image-generation item");
     let EventMsg::ItemCompleted(persisted) = persisted.as_ref() else {
         panic!("expected persisted image-generation item");
     };
@@ -65,6 +107,7 @@ fn paginated_image_generation_preserves_file_reference() {
 #[test]
 fn legacy_image_generation_preserves_file_reference() {
     let event = EventMsg::ImageGenerationEnd(ImageGenerationEndEvent {
+        saved_path_uri: None,
         call_id: "image-1".to_string(),
         status: "completed".to_string(),
         revised_prompt: Some("paint a blue whale".to_string()),
@@ -79,7 +122,7 @@ fn legacy_image_generation_preserves_file_reference() {
         image_metadata: Default::default(),
     });
 
-    let persisted = persisted_event_msg(&event, ThreadHistoryMode::Legacy)
+    let persisted = persisted_event_msg(&event, ThreadHistoryMode::Legacy, /*metadata*/ None)
         .expect("expected persisted legacy image-generation event");
     let EventMsg::ImageGenerationEnd(persisted) = persisted.as_ref() else {
         panic!("expected persisted legacy image-generation event");
@@ -101,15 +144,16 @@ fn inline_image_generation_result_is_preserved() {
         turn_id: "turn-1".to_string(),
         item: TurnItem::Extension(ExtensionItem::ImageGeneration(image_item(
             GeneratedImageRef::Inline {
-                result: "base64-image".to_string(),
+                result: Arc::from("base64-image"),
             },
         ))),
         started_at_ms: Some(1),
         completed_at_ms: 2,
     });
 
-    let persisted = persisted_event_msg(&event, ThreadHistoryMode::Paginated)
-        .expect("expected persisted inline image-generation item");
+    let persisted =
+        persisted_event_msg(&event, ThreadHistoryMode::Paginated, /*metadata*/ None)
+            .expect("expected persisted inline image-generation item");
     let EventMsg::ItemCompleted(persisted) = persisted.as_ref() else {
         panic!("expected persisted inline image-generation item");
     };
@@ -120,7 +164,7 @@ fn inline_image_generation_result_is_preserved() {
     assert_eq!(
         image,
         &image_item(GeneratedImageRef::Inline {
-            result: "base64-image".to_string(),
+            result: Arc::from("base64-image"),
         })
     );
 }
@@ -137,13 +181,43 @@ fn persisted_mcp_call(call: McpToolCallItem) -> McpToolCallItem {
     let EventMsg::ItemCompleted(ItemCompletedEvent {
         item: TurnItem::McpToolCall(call),
         ..
-    }) = persisted_event_msg(&event, ThreadHistoryMode::Paginated)
+    }) = persisted_event_msg(&event, ThreadHistoryMode::Paginated, /*metadata*/ None)
         .unwrap()
         .into_owned()
     else {
         panic!("expected MCP completion");
     };
     call
+}
+
+#[test]
+fn mcp_history_omits_auth_challenges() {
+    // If serialized before redaction, the challenge would end up in the truncated text preview.
+    let challenge = "Bearer secret".repeat(6_000);
+    let mut call: McpToolCallItem = serde_json::from_value(json!({
+        "id": "call", "server": "test", "tool": "update", "status": "failed", "arguments": {},
+        "result": {"content": [], "isError": true, "_meta": {
+            "mcp/www_authenticate": [challenge], "other": "keep"
+        }}
+    }))
+    .unwrap();
+    call.duration = Some(std::time::Duration::ZERO);
+    let legacy = call.as_legacy_end_event("turn-1".to_string()).unwrap();
+    let mut expected = call.clone();
+    expected.result.as_mut().unwrap().meta = Some(json!({"other": "keep"}));
+    assert_eq!(persisted_mcp_call(call.clone()), expected);
+    let EventMsg::McpToolCallEnd(stored) =
+        persisted_event_msg(&legacy, ThreadHistoryMode::Legacy, /*metadata*/ None)
+            .unwrap()
+            .into_owned()
+    else {
+        panic!("expected legacy MCP completion");
+    };
+    assert_eq!(stored.result.ok(), expected.result);
+    let EventMsg::McpToolCallEnd(live) = legacy else {
+        panic!("expected live MCP completion");
+    };
+    assert_eq!(live.result.ok(), call.result);
 }
 
 #[test]
@@ -169,7 +243,7 @@ fn paginated_mcp_arguments_use_encoded_bytes_and_preserve_widget_account_checks(
 
     call.link_id = Some("other".to_string());
     let projected = persisted_mcp_call(call.clone());
-    call.arguments = json!(null);
+    call.arguments = json!({"link_id": "requested"});
     call.mcp_app_resource_uri = None;
     call.mcp_app_ui = None;
     assert_eq!(projected, call);
@@ -192,6 +266,25 @@ fn paginated_mcp_caps_arguments_and_results_independently() {
             .len()
             <= 64 * 1024
     );
+    assert_eq!(persisted_mcp_call(call.clone()), call);
+}
+
+#[test]
+fn paginated_mcp_keeps_links_and_account_mismatches_in_large_calls() {
+    let link = json!({"type": "resource_link", "uri": "package://one", "name": "one"});
+    let call = persisted_mcp_call(
+        serde_json::from_value(json!({
+            "id": "call", "server": "codex_apps", "tool": "export", "status": "completed",
+            "connectorId": "app", "linkId": "personal",
+            "arguments": {"link_id": "work", "q": "x".repeat(256 * 1024)},
+            "result": {"content": [{"type": "text", "text": "y".repeat(128 * 1024)}, link]}
+        }))
+        .unwrap(),
+    );
+    assert_eq!(call.arguments, json!({"link_id": "work"}));
+    let result = call.result.as_ref().unwrap();
+    assert!(result.content.contains(&link));
+    assert!(serde_json::to_vec(result).unwrap().len() <= 64 * 1024);
     assert_eq!(persisted_mcp_call(call.clone()), call);
 }
 

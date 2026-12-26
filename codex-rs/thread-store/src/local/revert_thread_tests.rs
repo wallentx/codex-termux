@@ -7,6 +7,7 @@ use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
+use codex_rollout::RolloutImageMode;
 use codex_rollout::RolloutItem;
 use codex_utils_absolute_path::test_support::PathExt;
 use pretty_assertions::assert_eq;
@@ -95,6 +96,7 @@ async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
         .expect("read replacement metadata")
         .meta;
     assert_eq!(replacement_meta.id, thread_id);
+    assert!(replacement_meta.short_environment_ids);
     assert_eq!(
         (
             replacement_meta.account_scoped,
@@ -108,7 +110,13 @@ async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
         replacement_meta.runtime_workspace_roots,
         Some(vec![home.path().join("workspace")])
     );
-    assert_eq!(turn_ids(&store, thread_id).await, vec!["turn-1"]);
+    assert_eq!(
+        codex_rollout::rollout_image_owner(first_replacement_path.as_path())
+            .await
+            .expect("read replacement image owner"),
+        codex_rollout::RolloutImageOwner::new(thread_id.into(), thread_id)
+    );
+    assert_eq!(reverted_turn_ids(&store, thread_id).await, vec!["turn-1"]);
 
     // Simulate an older binary replacing the rollout without the creator fields it does not know.
     let rollout = tokio::fs::read_to_string(&first_replacement_path)
@@ -156,7 +164,10 @@ async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
         })
         .await
         .expect("revert before first turn");
-    assert_eq!(turn_ids(&store, thread_id).await, Vec::<String>::new());
+    assert_eq!(
+        reverted_turn_ids(&store, thread_id).await,
+        Vec::<String>::new()
+    );
     let stored = state_db
         .get_thread(thread_id)
         .await
@@ -365,6 +376,7 @@ async fn create_paginated_thread(store: &LocalThreadStore, thread_id: ThreadId) 
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            short_environment_ids: true,
             history_mode: ThreadHistoryMode::Paginated,
             history_base: None,
             last_inherited_turn_id: None,
@@ -376,14 +388,15 @@ async fn create_paginated_thread(store: &LocalThreadStore, thread_id: ThreadId) 
                 cwd: Some(std::env::current_dir().expect("cwd")),
                 model_provider: "test-provider".to_string(),
                 memory_mode: ThreadMemoryMode::Enabled,
+                rollout_image_mode: RolloutImageMode::BlobReferences,
             },
         })
         .await
         .expect("create paginated thread");
 }
 
-async fn turn_ids(store: &LocalThreadStore, thread_id: ThreadId) -> Vec<String> {
-    store
+async fn reverted_turn_ids(store: &LocalThreadStore, thread_id: ThreadId) -> Vec<String> {
+    let page = store
         .list_turns(ListTurnsParams {
             thread_id,
             include_archived: false,
@@ -393,11 +406,9 @@ async fn turn_ids(store: &LocalThreadStore, thread_id: ThreadId) -> Vec<String> 
             items_view: StoredTurnItemsView::NotLoaded,
         })
         .await
-        .expect("list turns")
-        .turns
-        .into_iter()
-        .map(|turn| turn.turn_id)
-        .collect()
+        .expect("list turns");
+    assert_eq!(page.items_revision, None);
+    page.turns.into_iter().map(|turn| turn.turn_id).collect()
 }
 
 fn turn_started(turn_id: &str) -> RolloutItem {

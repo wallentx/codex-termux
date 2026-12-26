@@ -28,12 +28,14 @@ pub(super) async fn run_startup_for_test(
     app_server_target: AppServerTarget,
 ) -> Result<AppExitInfo> {
     let local_settings = crate::test_support::client_settings(&config);
+    let mut daemon_update_task = None;
     crate::boxed_future!(App::run(
         tui,
         initial_backends,
         config.clone(),
         local_settings,
         Default::default(),
+        config.otel.log_user_prompt,
         config.cwd.to_path_buf(),
         backend_selection::BackendPreferenceContext::new(
             &config,
@@ -52,16 +54,17 @@ pub(super) async fn run_startup_for_test(
         selection,
         /*initial_permission_config*/ None,
         codex_feedback::CodexFeedback::new(),
+        config.log_dir.clone(),
         /*is_first_run*/ false,
         /*should_prompt_windows_sandbox_nux_at_startup*/ false,
         app_server_target,
-        /*state_db*/ None,
         Arc::new(EnvironmentManager::default_for_tests()),
         Duration::ZERO,
         bootstrap,
         /*startup_hooks_browser*/ None,
         /*daemon_startup_warning*/ None,
         /*managed_daemon*/ false,
+        &mut daemon_update_task,
         crate::startup_draft::tests::quiet_startup_test_pump(),
         /*managed_worktree*/ None,
         /*daemon_cli_executable*/ None,
@@ -70,7 +73,18 @@ pub(super) async fn run_startup_for_test(
 }
 
 #[tokio::test]
-async fn agents_overview_startup_restores_saved_grouping() -> Result<()> {
+async fn cloud_login_completed_behind_a_modal_is_rechecked() {
+    use crate::app::backend_sessions::confirm_cloud_login;
+    use crate::reactive::Task;
+    let (done, wait) = tokio::sync::oneshot::channel();
+    let mut pending = Some(Task::spawn(async move { done.send(()).is_ok() }));
+    wait.await.unwrap();
+    assert!(!confirm_cloud_login(&mut pending, || Task::spawn(async { false })).await);
+}
+
+#[tokio::test]
+async fn agents_overview_startup_restores_saved_grouping_and_lists_late_cloud_threads() -> Result<()>
+{
     let home = tempdir()?;
     std::fs::write(
         home.path().join("config.toml"),
@@ -88,9 +102,18 @@ async fn agents_overview_startup_restores_saved_grouping() -> Result<()> {
     let endpoint = crate::resolve_remote_addr("ws://127.0.0.1:4500")?;
     // The saved client preference should win over the resolved core field.
     config.tui_agents_overview_grouping = codex_config::types::AgentsOverviewGrouping::Project;
+    let (discover, pending) = tokio::sync::oneshot::channel();
+    let mut backends = InitialBackendSessions::singleton(server);
+    let mut pending = Some(pending);
+    backends.discover_cloud = Some(Box::new(move || {
+        let pending = pending.take().unwrap();
+        Box::pin(async move { pending.await.ok() })
+    }));
+    backends.check_cloud_login = |_| crate::reactive::Task::spawn(async { true });
+    let cloud_config = config.clone();
     let run = run_startup_for_test(
         &mut tui,
-        InitialBackendSessions::singleton(server),
+        backends,
         config,
         /*initial_prompt*/ None,
         Some(bootstrap),
@@ -120,8 +143,38 @@ async fn agents_overview_startup_restores_saved_grouping() -> Result<()> {
         }
     })
     .await??;
+    insta::assert_snapshot!(grouping_header, @"Agent command center  Group: Status  ⌃g");
+
+    // Local renders before discovery finishes. Cross the old startup deadline without
+    // a wall-clock sleep, then deliver Cloud while Command Center is still open.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(/*secs*/ 3)).await;
+    tokio::time::resume();
+    let (client, mut commands, _events) =
+        codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+    assert!(
+        discover
+            .send(Box::new((
+                codex_app_server_client::AppServerClient::Cloud(client),
+                cloud_config
+            )))
+            .is_ok()
+    );
+    let command = tokio::select! {
+        result = &mut run => {
+            result?;
+            color_eyre::eyre::bail!("startup exited before listing Cloud threads");
+        }
+        command = tokio::time::timeout(Duration::from_secs(/*secs*/ 15), commands.recv()) => {
+            command?.expect("late Cloud request")
+        }
+    };
+    assert!(matches!(
+        command.operation,
+        codex_app_server_client::CloudOperation::Request(request)
+            if matches!(*request, codex_app_server_protocol::ClientRequest::ThreadList { .. })
+    ));
     drop(run);
-    insta::assert_snapshot!(grouping_header, @"Agent command center  Group: Status  g");
     stop_interrupted_startup_recorder(proxy).await
 }
 
@@ -298,6 +351,10 @@ async fn fresh_startup_uses_server_defaults_with_explicit_and_managed_precedence
         ("tier_reset", false, None, None, None),
         ("disabled_fast", false, None, None, None),
         ("embedded_saved", false, None, None, None),
+        ("embedded_picker", false, None, None, None),
+        ("named", false, None, None, None),
+        ("selector_precedence", false, None, None, None),
+        ("sandbox", false, None, None, None),
         ("typed_reviewer", false, None, None, None),
         ("kv_reviewer", false, None, None, None),
         ("cli_model", true, Some("cli-model"), None, None),
@@ -363,6 +420,9 @@ requires_openai_auth = false
             server_home.path().join("config.toml"),
             match choice {
                 "managed" => "",
+                "named" => {
+                    "model = 'server-model'\ndefault_permissions = ':workspace'\n[permissions.server-only]\nextends = ':read-only'\n"
+                }
                 "kv_reviewer" => {
                     "model = \"server-model\"\napproval_policy = { granular = { sandbox_approval = false, rules = false, request_permissions = true, mcp_elicitations = false } }\n"
                 }
@@ -391,6 +451,16 @@ requires_openai_auth = false
             "embedded_saved" => harness_overrides
                 .additional_writable_roots
                 .push(client_home.path().canonicalize()?.abs().into_path_buf()),
+            "selector_precedence" => {
+                std::fs::write(
+                    server_home.path().join("managed.toml"),
+                    "default_permissions = ':read-only'\napproval_policy = 'on-request'\napprovals_reviewer = 'user'",
+                )?;
+            }
+            "sandbox" => {
+                harness_overrides.sandbox_mode =
+                    Some(codex_protocol::config_types::SandboxMode::ReadOnly)
+            }
             "tier_reset" => harness_overrides.service_tier = Some(None),
             "disabled_fast" => cli_kv_overrides.extend([
                 ("service_tier".into(), "fast".into()),
@@ -436,7 +506,9 @@ requires_openai_auth = false
                 let path = client_home.path().join("work.config.toml");
                 let profile = match choice {
                     "profile_model" => "model = \"profile-model\"\n",
-                    "profile_effort" => "model_reasoning_effort = \"low\"\n",
+                    "profile_effort" => {
+                        "model_reasoning_effort = \"low\"\nsandbox_mode = 'read-only'\n"
+                    }
                     _ => {
                         std::fs::write(
                             client_home.path().join("config.toml"),
@@ -452,8 +524,8 @@ requires_openai_auth = false
             _ => {}
         }
         let (target, server_home) = match choice {
-            "embedded_saved" => (AppServerTarget::Embedded, &client_home),
-            "managed_embedded" => (AppServerTarget::Embedded, &server_home),
+            "embedded_picker" => (AppServerTarget::Embedded, &client_home),
+            "embedded_saved" | "managed_embedded" => (AppServerTarget::Embedded, &server_home),
             "managed_daemon" | "managed_preset" | "oss_daemon" => (
                 AppServerTarget::LocalDaemon {
                     endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
@@ -474,6 +546,16 @@ requires_openai_auth = false
             .harness_overrides(harness_overrides.clone())
             .build()
             .await?;
+        // These inputs are deliberately absent from the client config.
+        if choice == "named" {
+            harness_overrides.default_permissions = Some("server-only".into());
+        } else if choice == "selector_precedence" {
+            cli_kv_overrides.extend([
+                ("default_permissions".into(), ":danger-full-access".into()),
+                ("approval_policy".into(), "never".into()),
+                ("approvals_reviewer".into(), "auto_review".into()),
+            ]);
+        }
         let mut launch_choices = crate::app_server_session::StartupLaunchChoices::from_launch(
             &cli_kv_overrides,
             &harness_overrides,
@@ -492,6 +574,8 @@ requires_openai_auth = false
             target.thread_params_mode(),
             LoaderOverrides {
                 user_config_path: Some(server_home.path().join("config.toml").abs()),
+                managed_config_path: (choice == "selector_precedence")
+                    .then(|| server_home.path().join("managed.toml")),
                 system_requirements_path: Some(server_home.path().join("requirements.toml")),
                 ..LoaderOverrides::without_managed_config_for_tests()
             },
@@ -556,8 +640,8 @@ requires_openai_auth = false
                 .await?;
             launch_choices.select_startup_permissions(
                 Some(&preset),
-                /*policy*/ None,
-                /*allowed*/ None,
+                &crate::projectless::AppliedDefaults::default(),
+                /*bootstrap*/ None,
             );
             config.permissions = preset.permissions;
             config.approvals_reviewer = preset.approvals_reviewer;
@@ -590,13 +674,35 @@ requires_openai_auth = false
                 assert_eq!(starts[0].get("serviceTier"), Some(&serde_json::Value::Null))
             }
             "disabled_fast" => assert_eq!(starts[0]["serviceTier"], "default"),
-            "saved" => assert!(starts[0].get("serviceTier").is_none()),
+            "saved" | "embedded_saved" => assert!(starts[0].get("serviceTier").is_none()),
+            "sandbox" => assert_eq!(starts[0]["sandbox"], "read-only"),
+            "named" => {
+                assert_eq!(starts[0]["permissions"], "server-only");
+                let active = started.session.active_permission_profile.as_ref().unwrap();
+                assert_eq!(active.id, "server-only");
+            }
+            "selector_precedence" => {
+                let flags = &starts[0]["config"];
+                assert_eq!(flags["default_permissions"], ":danger-full-access");
+                assert_eq!(flags["approval_policy"], "never");
+                assert_eq!(flags["approvals_reviewer"], "auto_review");
+                assert_eq!(
+                    started.session.active_permission_profile,
+                    Some(ActivePermissionProfile::read_only())
+                );
+                assert_eq!(started.session.approval_policy, AskForApproval::OnRequest);
+                assert_eq!(started.session.approvals_reviewer, ApprovalsReviewer::User);
+            }
             _ => {}
         }
+        if matches!(choice, "saved" | "embedded_saved") || choice.starts_with("profile_") {
+            assert!(starts[0]["permissions"].is_null());
+            assert!(starts[0]["sandbox"].is_null());
+            assert!(starts[0]["config"]["default_permissions"].is_null());
+            assert!(starts[0]["config"]["sandbox_mode"].is_null());
+        }
         let expected_reviewer = match choice {
-            "kv_reviewer" | "profile_model" | "profile_effort" | "managed_preset" => {
-                Some("auto_review")
-            }
+            "managed_preset" => Some("auto_review"),
             "typed_reviewer" => Some("user"),
             _ => None,
         };
@@ -605,14 +711,12 @@ requires_openai_auth = false
             serde_json::json!(expected_reviewer),
             "{choice}"
         );
-        if choice == "profile_workspace" {
+        if choice.starts_with("profile_") {
             assert_eq!(started.session.approvals_reviewer, ApprovalsReviewer::User);
+            assert_eq!(started.session.approval_policy, AskForApproval::OnRequest);
         }
         let expected_policy = match choice {
-            "typed_reviewer" | "profile_workspace" | "managed_preset" => {
-                Some(AskForApproval::OnRequest)
-            }
-            "kv_model" | "profile_model" | "profile_effort" => Some(AskForApproval::Never),
+            "typed_reviewer" | "managed_preset" => Some(AskForApproval::OnRequest),
             _ => None,
         };
         assert_eq!(
@@ -620,7 +724,15 @@ requires_openai_auth = false
             serde_json::json!(expected_policy),
             "{choice}"
         );
+        if choice == "kv_model" {
+            assert_eq!(starts[0]["config"]["approval_policy"], "never");
+            assert_eq!(started.session.approval_policy, AskForApproval::Never);
+        }
         if choice == "kv_reviewer" {
+            assert_eq!(
+                started.session.approvals_reviewer,
+                ApprovalsReviewer::AutoReview
+            );
             assert_eq!(
                 started.session.approval_policy,
                 AskForApproval::Granular {
@@ -656,10 +768,6 @@ requires_openai_auth = false
                     .runtime_workspace_roots
                     .contains(&client_home.path().canonicalize()?.abs().into())
             );
-            assert_eq!(
-                started.session.approvals_reviewer,
-                ApprovalsReviewer::AutoReview
-            );
         }
         assert_eq!(
             (
@@ -680,28 +788,30 @@ requires_openai_auth = false
                 .filter(|params| !params["cwd"].is_null())
                 .collect::<Vec<_>>(),
             vec![
-                serde_json::json!({"cwd": server_config.cwd.display().to_string(), "includeLayers": true})
+                serde_json::json!({"cwd": server_config.cwd.display().to_string(), "includeLayers": true, "excludeOrigins": null})
             ],
         );
-        if matches!(choice, "saved" | "embedded_saved") {
-            let expected_turn_policy = if choice == "saved" {
-                AskForApproval::OnRequest
+        if matches!(choice, "saved" | "embedded_saved" | "embedded_picker") {
+            let editing = choice == "embedded_picker";
+            let (expected_turn_policy, reviewer) = if editing {
+                (AskForApproval::Never, ApprovalsReviewer::AutoReview)
             } else {
-                AskForApproval::Never
+                (AskForApproval::OnRequest, ApprovalsReviewer::User)
             };
-            assert_eq!(
-                started.session.approvals_reviewer,
-                if choice == "saved" {
-                    ApprovalsReviewer::User
-                } else {
-                    ApprovalsReviewer::AutoReview
-                }
-            );
+            assert_eq!(started.session.approvals_reviewer, reviewer);
             let (mut app, _events, mut ops) = make_test_app_with_channels().await;
             app.app_server_target = target;
             app.config.permissions.approval_policy =
                 codex_config::Constrained::allow_only(AskForApproval::Never.to_core());
             app.set_approvals_reviewer_in_app_and_widget(ApprovalsReviewer::AutoReview);
+            let server_profile = started.session.active_permission_profile.clone();
+            if choice == "embedded_saved" {
+                app.chat_widget.set_permission_profile_with_active_profile(
+                    PermissionProfile::Disabled,
+                    /*active_permission_profile*/ None,
+                )?;
+                assert!(server_profile.is_some());
+            }
             app.pending_startup_thread_start = true;
             let thread_id = started.session.thread_id;
             app.handle_startup_thread_started(&mut server, Ok(started))
@@ -710,19 +820,46 @@ requires_openai_auth = false
                 app.config.permissions.approval_policy.value(),
                 expected_turn_policy.to_core()
             );
+            if choice == "embedded_saved" {
+                assert_eq!(
+                    app.chat_widget
+                        .config_ref()
+                        .permissions
+                        .active_permission_profile(),
+                    server_profile
+                );
+            }
             app.chat_widget.insert_str("first turn");
             app.chat_widget
                 .handle_key_event(KeyEvent::from(KeyCode::Enter));
-            app.submit_thread_op(&mut server, thread_id, next_user_turn_op(&mut ops))
-                .await?;
+            let op = next_user_turn_op(&mut ops);
+            if editing {
+                // The prompt was composed before the edit. Its confirmation is still queued.
+                app.select_permission_profile(
+                    &mut server,
+                    PermissionProfileSelection {
+                        profile_id: ":read-only".into(),
+                        approval_policy: Some(AskForApproval::OnRequest),
+                        approvals_reviewer: Some(ApprovalsReviewer::User),
+                        display_label: "Read only".into(),
+                    },
+                )
+                .await;
+            }
+            app.submit_thread_op(&mut server, thread_id, op).await?;
             let turn = &recorded_params(&requests, "turn/start")[0];
-            assert!(turn["approvalsReviewer"].is_null());
+            if editing {
+                assert_eq!(turn["permissions"], ":read-only");
+                assert_eq!(turn["approvalPolicy"], "on-request");
+                assert_eq!(turn["approvalsReviewer"], "user");
+            } else {
+                assert!(turn["permissions"].is_null());
+                assert!(turn["approvalsReviewer"].is_null());
+                assert!(turn["approvalPolicy"].is_null());
+            }
+            assert!(turn["sandboxPolicy"].is_null());
             assert!(turn["runtimeWorkspaceRoots"].is_null());
             assert!(turn["cwd"].is_null());
-            assert_eq!(
-                turn["approvalPolicy"],
-                serde_json::json!(expected_turn_policy)
-            );
         }
         server.shutdown().await?;
         proxy.await??;
@@ -996,12 +1133,12 @@ async fn fresh_startup_reads_destination_and_cleared_model_uses_catalog() -> Res
         let (mut app, _, _) = make_test_app_with_channels().await;
         app.configure_test_session_quiet(started.session);
         if !remote {
-            let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 80)
+            let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 120)
                 .replace(&destination.path().display().to_string(), "<PROJECT>");
             insta::assert_snapshot!(rendered, @"
             › Ask Codex to do anything
 
-              GPT-6.2-Sol high · <PROJECT>
+              GPT-6.3-Astra high · <PROJECT>
               ? for shortcuts
             ");
         }
@@ -1132,8 +1269,20 @@ async fn startup_with_server_defaults() -> Result<()> {
         },
     )
     .await?;
-    let bootstrap = server.bootstrap(&config).await?;
+    let mut bootstrap = server.bootstrap(&config).await?;
+    let mut model = crate::test_support::TEST_MODEL_PRESETS[0].clone();
+    model.show_in_picker = true;
+    model
+        .supported_reasoning_efforts
+        .push(codex_protocol::openai_models::ReasoningEffortPreset {
+            effort: codex_protocol::openai_models::ReasoningEffort::Persistent,
+            description: "Continue working".into(),
+        });
+    bootstrap.available_models = vec![model];
+    bootstrap.catalog_provider = Some(config.model_provider_id.clone());
     run_until_thread_start(server, config, bootstrap, &requests).await?;
+    let start = &recorded_params(&requests, "thread/start")[0];
+    assert_eq!(start["config"]["features.goals"], serde_json::json!(false));
     {
         let recorded = requests.lock().expect("request recorder lock");
         let read = recorded
@@ -1298,12 +1447,13 @@ async fn startup_failure_shuts_down_every_initial_backend() -> Result<()> {
         )
     });
     let mut initial_backends = InitialBackendSessions::singleton(first);
-    initial_backends.register(
-        second,
-        AppServerTarget::Embedded,
-        app.config.clone(),
-        app.local_settings.clone(),
-    );
+    initial_backends.others.push(second);
+    let (discover, pending) = tokio::sync::oneshot::channel();
+    let mut pending = Some(pending);
+    initial_backends.discover_cloud = Some(Box::new(move || {
+        let pending = pending.take().unwrap();
+        Box::pin(async move { pending.await.ok() })
+    }));
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let (result, ()) = tokio::join!(
         run_startup_for_test(
@@ -1336,6 +1486,7 @@ async fn startup_failure_shuts_down_every_initial_backend() -> Result<()> {
             }
         }
     );
+    assert!(discover.is_closed());
     assert!(result.unwrap_err().to_string().contains("config/read"));
     Ok(())
 }

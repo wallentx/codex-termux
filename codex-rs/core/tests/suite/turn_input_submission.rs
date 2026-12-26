@@ -1,3 +1,4 @@
+use assert_matches::assert_matches;
 use codex_core::NotSubmittedReason;
 use codex_core::PromptCacheTtl;
 use codex_core::RecoverTurnRequest;
@@ -30,6 +31,7 @@ use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Settings;
 use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::FunctionCallOutputKind;
 use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::AdditionalContextKind;
@@ -71,6 +73,32 @@ use tokio::sync::Barrier;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+
+#[tokio::test]
+async fn hosted_agent_message_without_parent_turn_has_unknown_predecessors() -> anyhow::Result<()> {
+    let server = responses::start_mock_server().await;
+    let response = responses::mount_sse_once(&server, responses::sse_completed("response")).await;
+    let test = test_codex()
+        .with_config(|config| config.model_provider.include_internal_metadata = true)
+        .build_with_auto_env(&server)
+        .await?;
+    let request = TurnInputRequest::new(TurnInput::InterAgentCommunication(
+        InterAgentCommunication::new(
+            AgentPath::try_from("/root/worker").expect("valid worker path"),
+            AgentPath::root(),
+            Vec::new(),
+            "Continue the work.".to_owned(),
+            /*trigger_turn*/ true,
+        ),
+    ));
+    test.codex.start_or_steer_turn(request).await?;
+    wait_for_successful_turn(&test.codex).await;
+    responses::assert_predecessors(
+        &response.single_request().body_json(),
+        /*expected*/ None,
+    )?;
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 enum FirstText {
@@ -496,17 +524,15 @@ async fn turn_extension_data_is_captured_for_automatic_turns() -> anyhow::Result
     );
     let mut next = ExtensionDataInit::new();
     next.insert("next".to_owned());
-    assert_eq!(
+    assert_matches!(
         thread
             .start_or_steer_turn(WithTurnExtensionData::new(
                 user_message_request("steer"),
                 next
             ))
             .await?,
-        TurnInputSubmission::Steered {
-            root_turn_id: turn_id.clone(),
-            turn_id: turn_id.clone()
-        }
+        TurnInputSubmission::Steered { turn_id: actual, root_turn_id: root, user_item_uuid: Some(_) }
+            if actual == turn_id && root == turn_id
     );
     let mut rejected = ExtensionDataInit::new();
     rejected.insert("rejected".to_owned());
@@ -827,11 +853,11 @@ async fn host_drain_allows_spawned_agent_input_but_not_automatic_work() -> anyho
         TurnInputSubmission::Started { .. }
     ));
     wait_for_event(&child, |event| matches!(event, EventMsg::TurnComplete(_))).await;
-    assert!(
-        response
-            .single_request()
-            .body_contains_text("delegated input")
-    );
+    let request = response.single_request();
+    assert!(request.body_contains_text("delegated input"));
+    let metadata = responses::canonical_turn_metadata(&request.body_json())?;
+    assert!(metadata.get("sampling_request_id").is_some());
+    assert!(metadata.get("predecessor_response_ids").is_none());
     Ok(())
 }
 
@@ -1156,6 +1182,7 @@ async fn recover_turn_if_idle_preserves_id_and_resumes_plan_mode() {
     assert_eq!(
         submission,
         StartIfIdleSubmission::Started {
+            user_item_uuid: None,
             root_turn_id: turn_id.to_string(),
             turn_id: turn_id.to_string()
         }
@@ -1266,7 +1293,9 @@ async fn recovery_preserves_durable_turn_attribution(
     let barrier = Arc::new(RecoveryLifecycleBarrier::default());
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.turn_lifecycle_contributor(barrier.clone());
-    let mut builder = test_codex().with_extensions(Arc::new(extensions.build()));
+    let mut builder = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(|config| config.model_provider.include_internal_metadata = true);
     let mut test = builder.build_with_auto_env(&server).await?;
     barrier.block_stop.store(
         matches!(pause, RecoveryPause::AfterLateCompletion),
@@ -1405,6 +1434,7 @@ async fn recovery_preserves_durable_turn_attribution(
                 })
                 .await?,
             StartIfIdleSubmission::Started {
+                user_item_uuid: None,
                 root_turn_id: root.to_owned(),
                 turn_id: turn_id.clone()
             },
@@ -1431,6 +1461,7 @@ async fn recovery_preserves_durable_turn_attribution(
             response.wait_for_request(/*index*/ 0),
         )
         .await?;
+        responses::assert_predecessors(&request.body_json(), /*expected*/ None)?;
         let metadata: Value = serde_json::from_str(
             &request
                 .header("x-codex-turn-metadata")
@@ -1523,6 +1554,7 @@ async fn continue_turn_if_idle_starts_new_turn_with_internal_input() {
         .with_model("gpt-5.6-sol")
         .with_extensions(Arc::new(extensions.build()))
         .with_config(|config| {
+            config.model_provider.include_internal_metadata = true;
             config
                 .features
                 .enable(codex_features::Feature::FastMode)
@@ -1621,6 +1653,7 @@ async fn continue_turn_if_idle_starts_new_turn_with_internal_input() {
     .unwrap();
     assert_eq!(metadata["root_turn_id"], "originating-turn");
     let body = request.body_json();
+    responses::assert_predecessors(&body, Some(&[])).unwrap();
     assert_eq!(body["text"]["format"]["schema"], schema);
     assert_eq!(body["service_tier"], "priority");
     // The continuation has completed, but the saved previous ID is still stale.
@@ -1919,12 +1952,10 @@ async fn turn_input_submission_applies_thread_settings_only_after_accepted_input
         )
         .await
         .expect("persistent settings should not reject a steer");
-    assert_eq!(
+    assert_matches!(
         steered,
-        TurnInputSubmission::Steered {
-            root_turn_id: turn_id.clone(),
-            turn_id
-        }
+        TurnInputSubmission::Steered { turn_id: actual, root_turn_id: root, user_item_uuid: Some(_) }
+            if actual == turn_id && root == turn_id
     );
     assert_eq!(
         codex.config_snapshot().await.approval_policy,
@@ -2066,12 +2097,10 @@ async fn start_or_steer_turn_requires_matching_active_output_schema() {
         )
         .await
         .expect("matching schema should steer");
-    assert_eq!(
+    assert_matches!(
         steered,
-        TurnInputSubmission::Steered {
-            root_turn_id: turn_id.clone(),
-            turn_id
-        }
+        TurnInputSubmission::Steered { turn_id: actual, root_turn_id: root, user_item_uuid: Some(_) }
+            if actual == turn_id && root == turn_id
     );
 
     release_response
@@ -2226,7 +2255,7 @@ async fn daemon_recovery_includes_local_environment_that_finished_starting() -> 
     Ok(())
 }
 
-/// Retention follows accepted outputs through idle submission, steering, and rollout storage.
+/// Retention and output kind follow each output through submission, steering, and storage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
     let (release, gate) = oneshot::channel();
@@ -2251,7 +2280,11 @@ async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
         .with_extensions(Arc::new(extensions.build()))
         .build_with_streaming_server(&server)
         .await?;
-    for (name, retain) in [("started", true), ("steered", true), ("ordinary", false)] {
+    for (name, retain, kind) in [
+        ("started", true, Some(FunctionCallOutputKind::Delegation)),
+        ("steered", true, Some(FunctionCallOutputKind::ToolResult)),
+        ("ordinary", false, None),
+    ] {
         let item = serde_json::from_value(serde_json::json!({
             "type": "function_call_output", "name": name,
             "namespace": "example", "output": "Inspect the failing tests.",
@@ -2259,7 +2292,7 @@ async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
         let input = if retain {
             TurnInput::AnnotatedResponseItem(AnnotatedResponseItem {
                 item,
-                annotations: ResponseItemAnnotations { retain },
+                annotations: ResponseItemAnnotations { retain, kind },
             })
         } else {
             TurnInput::ResponseItem(item)
@@ -2286,7 +2319,10 @@ async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
             "type": "function_call_output", "name": "idle",
             "namespace": "example", "output": "Report your findings.",
         }))?,
-        annotations: ResponseItemAnnotations { retain: true },
+        annotations: ResponseItemAnnotations {
+            retain: true,
+            kind: Some(FunctionCallOutputKind::Automation),
+        },
     }));
     assert!(matches!(
         test.codex.start_turn_if_idle(request).await?,
@@ -2326,10 +2362,36 @@ async fn tool_output_retention_is_submission_metadata() -> anyhow::Result<()> {
             ("idle", true)
         ]
     );
+    let output_kinds = history
+        .get_rollout_items()
+        .iter()
+        .filter_map(|item| {
+            let EventMsg::ItemCompleted(event) = item.event_msg()? else {
+                return None;
+            };
+            let TurnItem::FunctionCallOutput(output) = &event.item else {
+                return None;
+            };
+            Some((output.name.as_str(), output.kind, output.is_steer))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        output_kinds,
+        vec![
+            ("started", Some(FunctionCallOutputKind::Delegation), false),
+            ("steered", Some(FunctionCallOutputKind::ToolResult), true),
+            ("ordinary", None, true),
+            ("idle", Some(FunctionCallOutputKind::Automation), false),
+        ]
+    );
     for request in server.requests().await {
         let body: Value = serde_json::from_slice(&request)?;
         for item in body["input"].as_array().unwrap() {
             assert!(item.get("retain").is_none());
+            if item["type"] == "function_call_output" {
+                assert!(item.get("kind").is_none());
+            }
+            assert!(item.get("is_steer").is_none());
             assert!(item.get("client_authored").is_none());
         }
     }

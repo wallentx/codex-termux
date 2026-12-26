@@ -1,4 +1,5 @@
 use super::cache::FileModelsCache;
+use crate::EtagHint;
 use crate::ModelCatalogOriginator;
 use crate::cache::ModelsCache;
 use crate::cache::ModelsCacheEntry;
@@ -82,6 +83,16 @@ pub trait ModelsEndpointClient: fmt::Debug + Send + Sync {
 
     /// Returns whether the currently resolved auth can use Codex backend-only models.
     fn uses_codex_backend(&self) -> ModelsEndpointFuture<'_, bool>;
+
+    /// Current auth for a direct OpenAI route where bundled metadata applies.
+    fn bundled_model_auth(&self) -> Option<AuthMode> {
+        None
+    }
+
+    /// Whether the inference route supports tool search without model metadata.
+    fn supports_tool_search_fallback(&self) -> bool {
+        false
+    }
 
     /// Returns whether this provider supports an authoritative catalog with OpenAI API keys.
     fn supports_api_key_models(&self) -> bool {
@@ -168,6 +179,7 @@ type SharedModelsEndpointClient = Arc<dyn ModelsEndpointClient>;
 pub struct RefreshedModelCatalog {
     identity: String,
     models: Arc<[ModelInfo]>,
+    fetched_at: DateTime<Utc>,
 }
 
 /// Coordinates model discovery plus cached metadata on disk.
@@ -191,8 +203,27 @@ pub trait ModelsManager: fmt::Debug + Send + Sync {
         None
     }
 
+    /// Wakes the picker on a provider response, cache load, access denial or discovery opt-out.
+    /// The value starts false and stays true after the first update. Only a provider
+    /// response can confirm access, so cache reads don't wake `model_catalog_updates`.
+    fn model_list_updates(&self) -> Option<watch::Receiver<bool>> {
+        None
+    }
+
     /// Latest successful provider response, only while its credentials are still current.
     fn refreshed_model_catalog(&self) -> Option<Arc<[ModelInfo]>> {
+        None
+    }
+
+    /// Confirm a complete exact match before inferring a program. Model settings may
+    /// come from a prefix, a namespaced suffix, or a cached account snapshot.
+    fn confirms_access_programs(&self, _model: &ModelInfo) -> bool {
+        false
+    }
+
+    /// Only a recent provider fetch can establish access for an automatic switch.
+    /// A matching ETag can renew the disk cache without confirming access.
+    fn fresh_provider_models(&self) -> Option<Vec<ModelInfo>> {
         None
     }
 
@@ -349,12 +380,11 @@ pub trait ModelsManager: fmt::Debug + Send + Sync {
         config: &'a ModelsManagerConfig,
     ) -> ModelsManagerFuture<'a, CatalogModel>;
 
-    /// Refresh models if the provided ETag differs from the cached ETag.
-    ///
-    /// Uses `Online` strategy to fetch latest models when ETags differ.
+    /// Refresh the full catalog when an exact provider row has a missing or different
+    /// ETag. Only a matching full catalog hint can renew the catalog TTL.
     fn refresh_if_new_etag(
         &self,
-        etag: String,
+        hint: EtagHint,
         http_client_factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, ()>;
 }
@@ -434,6 +464,7 @@ pub struct OpenAiModelsManager {
     originator_managers: std::sync::Mutex<HashMap<ModelCatalogOriginator, SharedModelsManager>>,
     remote_models: RwLock<CatalogState>,
     catalog_updates: watch::Sender<Option<Arc<RefreshedModelCatalog>>>,
+    list_updates: watch::Sender<bool>,
     settings: ModelCatalogSettings,
     endpoint_client: SharedModelsEndpointClient,
     catalog_source: CatalogSource,
@@ -498,6 +529,7 @@ impl OpenAiModelsManager {
         Self {
             originator_managers: std::sync::Mutex::new(HashMap::new()),
             catalog_updates: watch::Sender::new(None),
+            list_updates: watch::Sender::new(false),
             remote_models: RwLock::new(CatalogState::bundled(ModelsCacheEntry {
                 fetched_at: Utc::now(),
                 etag: None,
@@ -595,15 +627,21 @@ impl ModelsManager for OpenAiModelsManager {
         Some(self.catalog_updates.subscribe())
     }
 
+    fn model_list_updates(&self) -> Option<watch::Receiver<bool>> {
+        Some(self.list_updates.subscribe())
+    }
+
     fn refreshed_model_catalog(&self) -> Option<Arc<[ModelInfo]>> {
-        let catalog = self.catalog_updates.borrow();
-        let catalog = catalog.as_ref()?;
-        if self.api_key_discovery_disabled()
-            || self.endpoint_client.identity().as_ref() != Some(&catalog.identity)
-        {
-            return None;
-        }
-        Some(Arc::clone(&catalog.models))
+        Some(Arc::clone(&self.current_provider_catalog()?.models))
+    }
+
+    fn confirms_access_programs(&self, model: &ModelInfo) -> bool {
+        self.fresh_provider_catalog()
+            .is_some_and(|catalog| matches_access_programs(&catalog.models, model))
+    }
+
+    fn fresh_provider_models(&self) -> Option<Vec<ModelInfo>> {
+        Some(self.fresh_provider_catalog()?.models.to_vec())
     }
 
     fn refresh_originator_catalogs(
@@ -756,7 +794,46 @@ impl ModelsManager for OpenAiModelsManager {
                     model: model.into(),
                 })
             };
-            construct_model_info(model, remote, config)
+            // Recover settings for a requested model without adding it to the provider's picker.
+            let remote = remote.or_else(|| {
+                if config.model_catalog.is_some() || self.settings.skip_bundled_seed {
+                    return None;
+                }
+                let bundled = self.catalog_source.fallback_models()?;
+                let auth = self.endpoint_client.bundled_model_auth()?;
+                let Some(entry) = bundled.iter().find(|entry| entry.slug == model) else {
+                    if !auth.has_chatgpt_account() {
+                        return None;
+                    }
+                    // Keep the bundled default's instructions, tools and request format together.
+                    let default = bundled
+                        .iter()
+                        .filter(|entry| entry.visibility == ModelVisibility::List)
+                        .min_by_key(|entry| entry.priority)?;
+                    tracing::warn!("Unknown ChatGPT model. Using the bundled default's metadata.");
+                    return Some(CatalogModel {
+                        model: ModelInfo {
+                            display_name: model.to_owned(),
+                            ..default.clone()
+                        }
+                        .into(),
+                        origin: ModelOrigin::Synthetic,
+                    });
+                };
+                (auth.uses_codex_backend() || entry.supported_in_api).then(|| CatalogModel {
+                    model: entry.clone().into(),
+                    origin: ModelOrigin::Bundled,
+                })
+            });
+            let mut resolved = construct_model_info(model, remote, config);
+            // Sending every tool schema can exhaust the context even after compaction.
+            if resolved.origin == ModelOrigin::Synthetic
+                && config.model_catalog.is_none()
+                && self.endpoint_client.supports_tool_search_fallback()
+            {
+                resolved.supports_search_tool = true;
+            }
+            resolved
         })
     }
 
@@ -766,12 +843,12 @@ impl ModelsManager for OpenAiModelsManager {
 
     fn refresh_if_new_etag(
         &self,
-        etag: String,
+        hint: EtagHint,
         http_client_factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, ()> {
         Box::pin(OpenAiModelsManager::refresh_if_new_etag(
             self,
-            etag,
+            hint,
             http_client_factory,
         ))
     }
@@ -796,6 +873,24 @@ impl OpenAiModelsManager {
             && catalog.entry.identity == self.endpoint_client.identity()
     }
 
+    fn current_provider_catalog(&self) -> Option<Arc<RefreshedModelCatalog>> {
+        let catalog = self.catalog_updates.borrow().clone()?;
+        if self.api_key_discovery_disabled()
+            || self.endpoint_client.identity().as_ref() != Some(&catalog.identity)
+        {
+            return None;
+        }
+        Some(catalog)
+    }
+
+    fn fresh_provider_catalog(&self) -> Option<Arc<RefreshedModelCatalog>> {
+        let catalog = self.current_provider_catalog()?;
+        if (Utc::now() - catalog.fetched_at).to_std().ok()? > DEFAULT_MODEL_CACHE_TTL {
+            return None;
+        }
+        Some(catalog)
+    }
+
     /// Selects the catalog available under the current provider and auth identity.
     fn models_for_entry<'a>(&self, entry: &'a ModelsCacheEntry) -> SelectedCatalog<'a> {
         let selection = if self.api_key_discovery_disabled() {
@@ -817,34 +912,62 @@ impl OpenAiModelsManager {
         }
     }
 
-    async fn refresh_if_new_etag(&self, etag: String, http_client_factory: HttpClientFactory) {
+    async fn refresh_if_new_etag(&self, hint: EtagHint, http_client_factory: HttpClientFactory) {
         let refresh_guard = self.catalog_source.refresh_lock().await;
-        let (identity, current_etag) = {
-            let entry = self.remote_models.read().await;
-            (entry.entry.identity.clone(), entry.entry.etag.clone())
+        let (identity, cached) = {
+            let state = self.remote_models.read().await;
+            let entry = &state.entry;
+            let identity = entry
+                .identity
+                .clone()
+                .filter(|id| Some(id) == self.endpoint_client.identity().as_ref());
+            let cached = match &hint {
+                EtagHint::Catalog(_) => entry.etag.clone(),
+                EtagHint::Model { slug, .. } => {
+                    // Only exact provider rows can acquire a baseline from discovery.
+                    if identity.is_none() || !state.provider_model_ids.contains(slug) {
+                        return;
+                    }
+                    entry
+                        .models
+                        .iter()
+                        .find(|model| model.slug == *slug)
+                        .and_then(|model| model.model_etag.clone())
+                }
+            };
+            (identity, cached)
         };
-        let identity = identity.filter(|id| Some(id) == self.endpoint_client.identity().as_ref());
-        let (result, matched_identity) = match (identity.as_deref(), current_etag.as_deref()) {
-            (Some(id), Some(cached)) if cached == etag => ("match", Some(id)),
-            (Some(_), Some(_)) => ("mismatch", None),
-            _ => ("no_baseline", None),
-        };
-        if let Some(metrics) = codex_otel::global() {
-            let _ = metrics.counter(
-                "codex.remote_models.etag_hint",
-                /*inc*/ 1,
-                &[("result", result)],
-            );
-        }
-        if let Some(identity) = matched_identity {
-            if let Some(cache) = self.settings.cache.as_ref()
-                && let Err(err) = cache
-                    .refresh_ttl(&crate::client_version_to_whole(), identity, &etag)
-                    .await
-            {
-                error!("failed to renew cache TTL: {err}");
+        match &hint {
+            EtagHint::Model { etag, .. } => {
+                // Refresh untagged provider rows. A match says nothing about other rows' TTL.
+                if cached.as_ref() == Some(etag) {
+                    return;
+                }
             }
-            return;
+            EtagHint::Catalog(etag) => {
+                let (result, matched_identity) = match (identity.as_deref(), cached.as_ref()) {
+                    (Some(id), Some(cached)) if cached == etag => ("match", Some(id)),
+                    (Some(_), Some(_)) => ("mismatch", None),
+                    _ => ("no_baseline", None),
+                };
+                if let Some(metrics) = codex_otel::global() {
+                    let _ = metrics.counter(
+                        "codex.remote_models.etag_hint",
+                        /*inc*/ 1,
+                        &[("result", result)],
+                    );
+                }
+                if let Some(identity) = matched_identity {
+                    if let Some(cache) = self.settings.cache.as_ref()
+                        && let Err(err) = cache
+                            .refresh_ttl(&crate::client_version_to_whole(), identity, etag)
+                            .await
+                    {
+                        error!("failed to renew cache TTL: {err}");
+                    }
+                    return;
+                }
+            }
         }
         drop(refresh_guard);
         if let Err(err) = self
@@ -880,6 +1003,8 @@ impl OpenAiModelsManager {
         // Otherwise even a matching cache from an earlier run would bypass bundled-only behavior.
         // Command-auth providers retain their existing discovery behavior.
         if self.api_key_discovery_disabled() {
+            // Turning discovery off can hide previously listed models without a fetch.
+            self.list_updates.send_replace(true);
             return Ok(Resolution::Disabled);
         }
         let should_refresh = self.should_refresh_models().await;
@@ -962,6 +1087,7 @@ impl OpenAiModelsManager {
                         let CatalogState {
                             entry: current,
                             provider_model_ids,
+                            denied_identity,
                             initialized,
                             ..
                         } = &mut *current;
@@ -969,6 +1095,7 @@ impl OpenAiModelsManager {
                             return Err(error);
                         }
                         // Keep this failure in memory even if persistent invalidation fails.
+                        denied_identity.clone_from(&request_identity);
                         current.fetched_at = DateTime::<Utc>::MIN_UTC;
                         current.models.clear();
                         provider_model_ids.clear();
@@ -982,6 +1109,7 @@ impl OpenAiModelsManager {
                         }
                         *initialized = true;
                         self.catalog_updates.send_replace(None);
+                        self.list_updates.send_replace(true);
                     }
                     if let Some(identity) = request_identity
                         && let Some(cache) = self.settings.cache.as_ref()
@@ -1020,12 +1148,14 @@ impl OpenAiModelsManager {
         {
             return Ok(Resolution::Fetched(None));
         }
+        let fetched_at = Utc::now();
         let refreshed = Arc::new(RefreshedModelCatalog {
             identity: identity.clone(),
             models: models.clone().into(),
+            fetched_at,
         });
         let entry = ModelsCacheEntry {
-            fetched_at: Utc::now(),
+            fetched_at,
             etag,
             client_version: Some(client_version),
             identity: Some(identity),
@@ -1119,6 +1249,9 @@ impl OpenAiModelsManager {
         }
         catalog.generation = current.generation.wrapping_add(1);
         *current = catalog;
+        // Another process can save new choices to disk. Once we load them, the
+        // next inference may see a matching ETag and skip the network refresh.
+        self.list_updates.send_replace(true);
         true
     }
 
@@ -1130,14 +1263,9 @@ impl OpenAiModelsManager {
         let client_version = crate::client_version_to_whole();
         info!(client_version, "models cache: evaluating cache eligibility");
         let identity = self.endpoint_client.identity()?;
-        {
-            let current = self.remote_models.read().await;
-            // An access rejection must not be replaced by stale cache data if invalidation failed.
-            if current.entry.fetched_at == DateTime::<Utc>::MIN_UTC
-                && current.entry.identity.as_ref() == Some(&identity)
-            {
-                return None;
-            }
+        // A client may reread the list while we're still clearing the disk cache.
+        if self.remote_models.read().await.denied_identity.as_ref() == Some(&identity) {
+            return None;
         }
         let (cache_entry, layer) = match cache.load_with_source(&client_version).await {
             Ok(Some(cache_entry)) => cache_entry,
@@ -1168,6 +1296,10 @@ impl OpenAiModelsManager {
             return None;
         }
         let mut current = self.remote_models.write().await;
+        // Access may have been revoked while the cache was loading.
+        if current.denied_identity.as_ref() == Some(&identity) {
+            return None;
+        }
         if mode == CatalogLoadMode::Initialize && self.catalog_is_initialized(&current) {
             return Some(Resolution::Snapshot);
         }
@@ -1177,6 +1309,10 @@ impl OpenAiModelsManager {
 }
 
 impl ModelsManager for StaticModelsManager {
+    fn confirms_access_programs(&self, model: &ModelInfo) -> bool {
+        matches_access_programs(&self.remote_models, model)
+    }
+
     fn needs_initialization(&self) -> bool {
         false
     }
@@ -1269,7 +1405,7 @@ impl ModelsManager for StaticModelsManager {
 
     fn refresh_if_new_etag(
         &self,
-        _etag: String,
+        _hint: EtagHint,
         _http_client_factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, ()> {
         Box::pin(async {})
@@ -1298,6 +1434,18 @@ fn requested_model_is_available(
             .iter()
             .any(|available_model| available_model.model == requested_model)
     })
+}
+
+fn matches_access_programs(catalog: &[ModelInfo], model: &ModelInfo) -> bool {
+    let mut matches = catalog.iter().filter(|entry| entry.slug == model.slug);
+    matches.next().is_some_and(|entry| {
+        entry
+            .available_access_programs
+            .as_ref()
+            .is_some_and(|programs| !programs.has_unknown_cyber_programs)
+            && entry.available_access_programs == model.available_access_programs
+            && entry.model_specialty == model.model_specialty
+    }) && matches.next().is_none()
 }
 
 fn find_model_by_longest_prefix(model: &str, candidates: &[ModelInfo]) -> Option<ModelInfo> {

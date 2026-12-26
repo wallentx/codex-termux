@@ -131,14 +131,19 @@ impl<'a> CatalogRenderingContext<'a> {
             }
         });
 
-        let render_policy = if step_state.discovery_v2 {
+        let mut render_policy = if step_state.discovery_v2 {
             SkillCatalogRenderPolicy::DISCOVERY_V2
         } else {
             SkillCatalogRenderPolicy::EXTENSION_COMPATIBLE
         }
         .with_omitted_descriptions(step_state.config.omit_descriptions);
+        render_policy.omit_package_paths = input
+            .step_store
+            .get::<crate::PathlessHostSkills>()
+            .is_some();
         let host_render_policy = SkillCatalogRenderPolicy::CORE_COMPATIBLE
             .with_omitted_descriptions(step_state.config.omit_descriptions)
+            .with_pathless_host_skills(step_state.pathless_host_skills(input.step_store))
             .with_host_path_compression(
                 input
                     .step_store
@@ -193,6 +198,19 @@ impl<'a> CatalogRenderingContext<'a> {
             })
         {
             skill.prompt_visible = true;
+            if let Some(reads) = &self.step_state.host_reads {
+                reads.settings.get_or_init(|| skill.id.clone());
+            }
+        }
+        if self.step_state.pathless_host_skills(self.input.step_store) {
+            self.step_state
+                .apply_host_read_names(&mut catalogs.host.catalog);
+        }
+        if self.render_policy.omit_package_paths && self.step_state.host_reads.is_none() {
+            // V1 can only read the canonical name without a package ID.
+            for entry in &mut catalogs.cloud.catalog.entries {
+                entry.prompt_name = None;
+            }
         }
         let total_limit = self.metadata_budget.limit();
         let default_cloud_limit = total_limit - total_limit / FILESYSTEM_BUDGET_DIVISOR;

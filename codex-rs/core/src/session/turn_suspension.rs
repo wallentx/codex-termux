@@ -1,8 +1,9 @@
 use super::handlers;
 use super::input_queue::PendingInputInFlight;
 use super::session::Session;
-use crate::state::RunningTask;
-use crate::state::TaskKind;
+use crate::state::ActiveTurn;
+use crate::state::RunningTurn;
+use crate::state::TurnKind;
 use crate::thread_manager::AgentTreeShutdownFailure;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -11,7 +12,6 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::turn_input::SuspendTurnOutcome;
 use std::sync::Arc;
-use std::time::Duration;
 use tracing::warn;
 
 pub(super) async fn suspend_turn_and_shutdown(
@@ -20,17 +20,21 @@ pub(super) async fn suspend_turn_and_shutdown(
 ) -> CodexResult<SuspendTurnOutcome> {
     let runtime = &session.services.local_agent_runtime;
     // Only the hosted root can defer. Tree suspension already fenced its members.
-    let hosted_root = |task: &RunningTask| {
-        task.turn_context.config.multi_agent_v2.disable_native_tools
+    let hosted_root = |running: &RunningTurn| {
+        running
+            .turn_context
+            .config
+            .multi_agent_v2
+            .disable_native_tools
             && runtime.suspension_root().is_none()
     };
-    let ready = |task: &RunningTask| {
-        if !hosted_root(task) {
-            return task.kind == TaskKind::Regular;
+    let ready = |running: &RunningTurn| {
+        if !hosted_root(running) {
+            return running.kind == TurnKind::Regular;
         }
         // A graceful handoff must also preserve mail the sampler took off the queue.
-        task.is_recovery_candidate()
-            && task
+        running.is_recovery_candidate()
+            && running
                 .turn_context
                 .extension_data
                 .get::<PendingInputInFlight>()
@@ -38,13 +42,13 @@ pub(super) async fn suspend_turn_and_shutdown(
     };
     let hosted_context = {
         let active = session.active_turn.lock().await;
-        let Some(task) = active.as_ref().and_then(|turn| turn.task.as_ref()) else {
+        let Some(running) = active.as_ref().and_then(ActiveTurn::running) else {
             return Ok(SuspendTurnOutcome::NotActive);
         };
-        if !ready(task) {
+        if !ready(running) {
             return Ok(SuspendTurnOutcome::UnsupportedTask);
         }
-        hosted_root(task).then(|| Arc::clone(&task.turn_context))
+        hosted_root(running).then(|| Arc::clone(&running.turn_context))
     };
 
     let live_thread = session
@@ -55,74 +59,59 @@ pub(super) async fn suspend_turn_and_shutdown(
         CodexErr::Fatal(format!("flush before root turn suspension failed: {error}"))
     })?;
 
-    // A replacement task has not passed the preflight flush, even if it reused the ID.
-    let mut turn = {
+    // A replacement turn has not passed the preflight flush, even if it reused the ID.
+    let mut closing = {
         let mut active = session.active_turn.lock().await;
         let Some(active_turn) = active.as_ref() else {
             return Ok(SuspendTurnOutcome::NotActive);
         };
-        let Some(task) = active_turn.task.as_ref() else {
+        let Some(running) = active_turn.running() else {
             return Ok(SuspendTurnOutcome::NotActive);
         };
-        if !ready(task)
+        if !ready(running)
             || hosted_context
                 .as_ref()
-                .is_some_and(|context| !Arc::ptr_eq(&task.turn_context, context))
+                .is_some_and(|context| !Arc::ptr_eq(&running.turn_context, context))
         {
             return Ok(SuspendTurnOutcome::UnsupportedTask);
         }
-        active.take().ok_or_else(|| {
-            CodexErr::Fatal("accepted root turn suspension had no running turn".to_string())
-        })?
+        let turn = active.take().and_then(ActiveTurn::detach).ok_or_else(|| {
+            CodexErr::Fatal("accepted root turn suspension had no running task".to_string())
+        })?;
+        // A late reply can wake an idle root while we save the suspended prompt.
+        // Close admission before anyone can observe the empty slot.
+        session.shutting_down.cancel();
+        turn
     };
-
-    let task = turn.task.take().ok_or_else(|| {
-        CodexErr::Fatal("accepted root turn suspension had no running task".to_string())
-    })?;
-    let turn_id = task.turn_context.sub_id.clone();
-    // A suspended task emits no terminal outcome.
-    drop(task.outcome_handoff);
+    let running = &mut closing.running;
+    let turn_id = running.turn_context.sub_id.clone();
+    // A suspended turn emits no terminal outcome.
+    drop(running.outcome_handoff.take());
     // Normal shutdown records a terminal turn event, preventing another worker from
-    // recovering this turn under its original ID. Cancel the task without that event.
-    task.cancellation_token.cancel();
-    task.turn_context
+    // recovering this turn under its original ID. Cancel the turn without that event.
+    running.cancellation_token.cancel();
+    running
+        .turn_context
         .turn_metadata_state
         .cancel_git_enrichment_task();
-    let mut task_handle = task.handle.detach();
-    match tokio::time::timeout(
-        Duration::from_millis(crate::tasks::GRACEFULL_INTERRUPTION_TIMEOUT_MS),
-        &mut task_handle,
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            warn!(thread_id = %session.thread_id, %error, "suspended turn task exited abnormally");
-        }
-        Err(_) => {
-            warn!(
-                thread_id = %session.thread_id,
-                "suspended turn task did not stop gracefully; aborting it"
-            );
-            task_handle.abort();
-            let _ = task_handle.await;
-        }
-    }
-    // Save any initial input the task had not claimed so a new worker can recover the turn.
-    let recorded = session
-        .record_pending_initial_input(
-            &task.turn_context,
-            &turn.turn_state,
-            /*abort_reason*/ None,
-        )
+    let recorded = closing
+        .settle_cancelled(session, /*abort_reason*/ None)
         .await;
+    let mut running = closing.running;
+    drop(running.handle);
     if let Some(context) = hosted_context {
-        session.record_pending_agent_mail(&context, &turn).await;
+        running
+            .pending_input
+            .record_agent_mail(session, &context)
+            .await;
     }
-    session.input_queue.clear_pending(&turn).await;
+    session
+        .input_queue
+        .clear_pending(&closing.state, &closing.prompts, running.pending_input)
+        .await;
 
-    // The root task has stopped without a terminal event. Fence new starts and stop every
-    // other local session, even if the suspension caller disconnects during cleanup.
+    // The root turn has stopped without a terminal event. Stop the rest of the tree
+    // even if the suspension caller disconnects during cleanup.
     // The host owns the separate tree-cleanup wait and any persistence-writer fencing.
     runtime.request_shutdown();
 
@@ -137,7 +126,7 @@ pub(super) async fn suspend_turn_and_shutdown(
         CodexErr::Fatal(format!("close suspended root turn writer failed: {error}"))
     })?;
     recorded?;
-    crate::agent::turn_metrics::record_suspension(&task.turn_context);
+    crate::agent::turn_metrics::record_suspension(&running.turn_context);
     // Announce completion only after extension cleanup and writer closure so a
     // replacement worker cannot write the same thread concurrently.
     session

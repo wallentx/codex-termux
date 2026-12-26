@@ -9,6 +9,14 @@ use chrono::NaiveDate;
 use codex_app_server_protocol::Turn;
 use std::collections::HashMap;
 
+/// A settled turn may gain a separator when its items load, then timing metadata.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CompletionBoundary {
+    Deferred,
+    Untimed,
+    Timed,
+}
+
 /// Completion metadata shown after the assistant's final response.
 ///
 /// The timestamp records when the turn actually finished, including when restored from history.
@@ -27,10 +35,10 @@ pub struct FinalMessageSeparator {
     clock_format: ClockFormat,
 }
 impl FinalMessageSeparator {
-    /// Full-screen transcripts also use untimed separators to identify completed turns.
+    /// Untimed separators mark completed turns for recaps and full-screen transcripts.
     pub(crate) fn from_turn_once(
         turn: &Turn,
-        rendered_completion_turn_ids: &mut HashMap<String, bool>,
+        rendered_completion_turn_ids: &mut HashMap<String, CompletionBoundary>,
         fallback_elapsed: Option<std::time::Duration>,
         fallback_completed_at: Option<DateTime<Local>>,
     ) -> Option<Self> {
@@ -44,14 +52,18 @@ impl FinalMessageSeparator {
             .and_then(|timestamp| DateTime::from_timestamp(timestamp, /*nsecs*/ 0))
             .map(|timestamp| timestamp.with_timezone(&Local))
             .or(fallback_completed_at);
-        let has_label = completed_at.is_some() || elapsed_seconds.is_some();
+        let boundary = if completed_at.is_some() || elapsed_seconds.is_some() {
+            CompletionBoundary::Timed
+        } else {
+            CompletionBoundary::Untimed
+        };
         if rendered_completion_turn_ids
             .get(&turn.id)
-            .is_some_and(|labeled| *labeled || !has_label)
+            .is_some_and(|previous| *previous >= boundary)
         {
             return None;
         }
-        rendered_completion_turn_ids.insert(turn.id.clone(), has_label);
+        rendered_completion_turn_ids.insert(turn.id.clone(), boundary);
         let cell = Self {
             turn_id: Some(turn.id.clone()),
             ..Self::new(elapsed_seconds, /*runtime_metrics*/ None)
@@ -93,10 +105,6 @@ impl FinalMessageSeparator {
     ) -> Self {
         self.runtime_metrics = runtime_metrics;
         self
-    }
-
-    pub(crate) fn has_timing(&self) -> bool {
-        self.completed_at.is_some() || self.elapsed_seconds.is_some()
     }
 
     pub(crate) fn display_label(&self) -> Option<String> {

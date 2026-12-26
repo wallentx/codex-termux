@@ -139,7 +139,7 @@ pub(super) fn config_exclusion(
 /// Best-effort configured readback, not a guarantee about startup-captured service state.
 pub(super) async fn compatibility_warning(
     target: &AppServerTarget,
-    config: &Config,
+    cwd: &Path,
     cli_kv_overrides: &[(String, toml::Value)],
 ) -> Result<Option<String>, CompatibilityError> {
     let AppServerTarget::LocalDaemon {
@@ -158,6 +158,8 @@ pub(super) async fn compatibility_warning(
         .flatten()
         .filter_map(|(name, value)| {
             let name = match codex_features::feature_for_key(name) {
+                // The CLI sends this preference per thread, independently of daemon startup.
+                Some(Feature::PreferSearchMcp) => return None,
                 Some(feature) if feature.stage() == codex_features::Stage::Removed => return None,
                 Some(feature) => feature.key(),
                 None => name,
@@ -176,14 +178,12 @@ pub(super) async fn compatibility_warning(
             return Ok(());
         }
         // Both legacy managed config and current requirements override CLI flags.
-        let layers = crate::config_update::read_effective_config_if_supported(
-            client.request_handle(),
-            config.cwd.as_path(),
-        )
-        .await
-        .map_err(|_| "could not read daemon configuration".to_string())?
-        .and_then(|config| config.layers)
-        .unwrap_or_default();
+        let layers =
+            crate::config_update::read_effective_config_if_supported(client.request_handle(), cwd)
+                .await
+                .map_err(|_| "could not read daemon configuration".to_string())?
+                .and_then(|config| config.layers)
+                .unwrap_or_default();
         for layer in layers.iter().filter(|layer| {
             layer["disabledReason"].is_null()
                 && crate::config_update::is_legacy_managed_layer(layer)

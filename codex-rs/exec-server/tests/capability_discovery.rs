@@ -1071,11 +1071,10 @@ async fn sandboxed_discovery_batches_roots_without_combining_different_permissio
     let workspace_uri = PathUri::from_host_native_path(workspace.path())?;
     let first_uri = PathUri::from_host_native_path(&first_root)?;
     let second_uri = PathUri::from_host_native_path(&second_root)?;
-    let read_workspace = FileSystemSandboxEntry::new(
+    let policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
         AbsolutePathBuf::from_absolute_path(workspace.path())?.into(),
         FileSystemAccessMode::Read,
-    );
-    let policy = FileSystemSandboxPolicy::restricted(vec![read_workspace]);
+    )]);
     let shared_sandbox = FileSystemSandboxContext::from_permission_profile(
         PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Restricted),
         workspace_uri,
@@ -1101,6 +1100,19 @@ async fn sandboxed_discovery_batches_roots_without_combining_different_permissio
     #[cfg(not(target_os = "linux"))]
     let mut server = exec_server().await?;
     initialize(&mut server).await?;
+    #[cfg(target_os = "linux")]
+    {
+        // Fake Bubblewrap installs no mounts. Let the helper fail verification
+        // once before counting one-shot launches for the discovery batch.
+        discover_root_with_sandbox(
+            &mut server,
+            "warmup",
+            first_uri.clone(),
+            Some(shared_sandbox.clone()),
+        )
+        .await?;
+        std::fs::write(fake_bwrap.with_file_name("bwrap.log"), "")?;
+    }
     let response = discover_roots(
         &mut server,
         vec![

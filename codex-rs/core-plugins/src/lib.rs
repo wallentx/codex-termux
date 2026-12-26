@@ -1,19 +1,19 @@
 mod app_mcp_routing;
 mod artifact_operation;
 mod catalog;
-mod command_migration;
+use codex_plugin_materialization::command_migration;
 mod discoverable;
-mod error_subtype;
+use codex_plugin_materialization::error_subtype;
 mod executor_catalog;
 mod executor_hooks;
 mod executor_provider;
 mod git_policy;
-mod http_client_selector;
+use codex_plugin_materialization::http_client_selector;
 pub mod installed_marketplaces;
 mod loaded_cache_metrics;
 pub mod loader;
 mod manager;
-pub mod manifest;
+pub use codex_plugin_materialization::manifest;
 pub mod marketplace;
 pub mod marketplace_add;
 mod marketplace_policy;
@@ -21,21 +21,21 @@ pub mod marketplace_remove;
 mod marketplace_staging;
 pub mod marketplace_upgrade;
 mod npm_source;
-mod plugin_bundle_archive;
+use codex_plugin_materialization::plugin_bundle_archive;
 mod plugin_measurement_references;
 mod plugin_metrics;
 mod plugin_metrics_sidecar;
 mod provider;
 mod recommended_plugin_install;
 pub mod remote;
-pub mod remote_bundle;
+pub use codex_plugin_materialization::remote_bundle;
 pub mod remote_legacy;
 mod remote_metadata;
 mod remote_plugin_id_resolver;
 mod script_attribution;
 mod skill_snapshots;
 pub mod startup_sync;
-pub mod store;
+pub use codex_plugin_materialization::store;
 #[cfg(test)]
 mod test_support;
 pub mod toggles;
@@ -46,9 +46,9 @@ pub(crate) use git_policy::configure_trusted_git_repository;
 
 pub const OPENAI_CURATED_MARKETPLACE_NAME: &str = "openai-curated";
 pub const OPENAI_API_CURATED_MARKETPLACE_NAME: &str = "openai-api-curated";
-pub const OPENAI_BUNDLED_MARKETPLACE_NAME: &str = "openai-bundled";
-pub(crate) const OPENAI_BUNDLED_ALPHA_MARKETPLACE_NAME: &str = "openai-bundled-alpha";
-pub(crate) const OPENAI_PRIMARY_RUNTIME_MARKETPLACE_NAME: &str = "openai-primary-runtime";
+pub(crate) use codex_utils_plugins::OPENAI_BUNDLED_ALPHA_MARKETPLACE_NAME;
+pub use codex_utils_plugins::OPENAI_BUNDLED_MARKETPLACE_NAME;
+pub(crate) use codex_utils_plugins::OPENAI_PRIMARY_RUNTIME_MARKETPLACE_NAME;
 
 pub fn is_openai_curated_marketplace_name(marketplace_name: &str) -> bool {
     marketplace_name == OPENAI_CURATED_MARKETPLACE_NAME
@@ -115,6 +115,7 @@ pub use marketplace_upgrade::ConfiguredMarketplaceUpgradeOutcome as PluginMarket
 pub use plugin_measurement_references::PluginMeasurementReference;
 pub use plugin_measurement_references::RemotePluginMeasurementCache;
 pub use plugin_metrics::PluginMeasurementDefinition;
+pub use plugin_metrics::PluginMetricsManifest;
 pub use plugin_metrics::PluginMetricsOperation;
 pub use plugin_metrics::PluginMetricsRegistry;
 pub use plugin_metrics::ResolvedPluginMetricsOperation;
@@ -122,11 +123,16 @@ pub use plugin_metrics_sidecar::PLUGIN_METRICS_OUTPUT_ENV_VAR;
 pub use plugin_metrics_sidecar::PluginMeasurementBatch;
 pub use plugin_metrics_sidecar::PluginMetricsSidecar;
 pub use plugin_metrics_sidecar::strip_output_env;
+pub use provider::CompositePluginProvider;
+pub use provider::LocalMarketplaceProvider;
+pub use provider::MarketplaceQuery;
+pub use provider::MarketplaceSources;
 pub use provider::PluginListQuery;
 pub use provider::PluginProvider;
 pub use provider::PluginProviderError;
 pub use provider::PluginProviderFuture;
 pub use provider::PluginProviderResult;
+pub use provider::RemoteMarketplaceProvider;
 pub use recommended_plugin_install::hydrate_selected_recommended_plugin_install_metadata;
 pub use remote::RecommendedPlugin;
 pub use remote::RecommendedPluginsMode;
@@ -137,3 +143,6 @@ pub use script_attribution::TrustedPluginRoots;
 pub use script_attribution::command_script_arguments;
 
 pub use marketplace_policy::configured_plugins_from_stack;
+
+#[cfg(test)]
+mod remote_bundle_signing_key_cache_tests;

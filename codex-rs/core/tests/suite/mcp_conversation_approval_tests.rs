@@ -359,6 +359,23 @@ async fn auto_review_human_fallback_remembers_session_approval_after_restart() -
     Ok(())
 }
 
+fn auto_review_calendar_link_a(config: &mut Config) {
+    let policy = toml::from_str(
+        r#"
+[apps.calendar]
+default_tools_approval_mode = "auto"
+approvals_reviewer = "user"
+[apps.calendar.links.link_a]
+approvals_reviewer = "auto_review"
+"#,
+    )
+    .unwrap();
+    config.config_layer_stack = config
+        .config_layer_stack
+        .with_user_config(&config.codex_home.join("config.toml").abs(), policy)
+        .unwrap();
+}
+
 #[test_case(false; "text")]
 #[test_case(true; "audio_on_a_manual_turn")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -391,20 +408,7 @@ async fn link_auto_review_still_reviews_a_host_approved_tool(with_audio: bool) -
     let resumed = builder
         .with_config(|config| {
             config.apps_mcp_product_sku = Some("tpp".to_string());
-            let policy = toml::from_str(
-                r#"
-[apps.calendar]
-default_tools_approval_mode = "auto"
-approvals_reviewer = "user"
-[apps.calendar.links.link_a]
-approvals_reviewer = "auto_review"
-"#,
-            )
-            .unwrap();
-            config.config_layer_stack = config
-                .config_layer_stack
-                .with_user_config(&config.codex_home.join("config.toml").abs(), policy)
-                .unwrap();
+            auto_review_calendar_link_a(config);
         })
         .restart_with_auto_env(&server, &initial)
         .await?;
@@ -497,5 +501,116 @@ async fn failed_host_save_blocks_handoff_and_requires_fresh_approval() -> Result
     assert_eq!(recorded_apps_tool_calls(&server).await.len(), 1);
     create_calendar_event(&test, /*expected_prompt*/ true).await?;
     recorded_apps_tool_call_by_call_id(&server, "retry").await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabled_preapproval_prompts_and_routes_stale_always_to_the_host() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let apps = AppsTestServer::mount(&server).await?;
+    mount_calendar_write_tool(&server, Arc::new(Mutex::new(true))).await;
+    mount_sse_sequence(
+        &server,
+        ["restricted", "other_member"]
+            .into_iter()
+            .flat_map(|id| calendar_responses(id, Some("link_a")))
+            .collect(),
+    )
+    .await;
+    let test = calendar_approval_builder(&apps.chatgpt_base_url)
+        .with_config(|config| {
+            set_calendar_approval_mode(config, AppToolApproval::Approve);
+            config.config_layer_stack = config
+                .config_layer_stack
+                .clone()
+                .with_app_tool_preapproval_disabled(/*disabled*/ true);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let host = Arc::new(HostApprovals::default());
+    host.attach(&test);
+    let path = test.home.path().join("config.toml");
+    let read_config = || path.try_exists()?.then(|| std::fs::read(&path)).transpose();
+    let before = read_config()?;
+    let prompt = start_calendar_event(&test).await?.expect("approval prompt");
+    let ElicitationRequest::Form {
+        meta: Some(meta), ..
+    } = &prompt.request
+    else {
+        panic!("expected approval metadata");
+    };
+    assert_eq!(
+        meta.get(codex_protocol::mcp_approval_meta::PERSIST_KEY)
+            .and_then(serde_json::Value::as_str),
+        Some("session")
+    );
+    // A stale client can still submit a choice that the prompt no longer offers.
+    resolve_calendar_approval(&test, prompt, ElicitationAction::Accept, Some("always")).await?;
+    recorded_apps_tool_call_by_call_id(&server, "restricted").await;
+    assert_eq!(read_config()?, before);
+    assert_eq!(host.grants.lock().unwrap().len(), 1);
+
+    // An approval for the first member must not be cached locally for the next one.
+    Arc::new(HostApprovals::default()).attach(&test);
+    create_calendar_event(&test, /*expected_prompt*/ true).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restricted_thread_blocks_all_direct_apps_calls_and_user_reviewed_model_writes()
+-> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let apps = AppsTestServer::mount(&server).await?;
+    mount_calendar_write_tool(&server, Arc::new(Mutex::new(true))).await;
+    let responses = mount_sse_sequence(
+        &server,
+        ["first", "warm", "restricted"]
+            .into_iter()
+            // Select the human-reviewed account, even though the catalog advertises link_a.
+            .flat_map(|id| calendar_responses(id, Some("link_b")))
+            .collect(),
+    )
+    .await;
+    let test = calendar_approval_builder(&apps.chatgpt_base_url)
+        .with_config(auto_review_calendar_link_a)
+        .build_with_auto_env(&server)
+        .await?;
+    create_calendar_event(&test, /*expected_prompt*/ true).await?;
+    create_calendar_event(&test, /*expected_prompt*/ false).await?;
+    assert_eq!(recorded_apps_tool_calls(&server).await.len(), 2);
+    let direct = |link: &str| {
+        test.codex.call_mcp_tool(
+            "codex_apps",
+            /*environment_id*/ None,
+            "calendar_create_event",
+            Some(json!({"link_id": link, "title": "Lunch", "starts_at": "2026-03-10T12:00:00Z"})),
+            /*meta*/ None,
+        )
+    };
+    // This account uses automatic review. An unmarked thread can call it directly.
+    direct("link_a").await?;
+    assert_eq!(recorded_apps_tool_calls(&server).await.len(), 3);
+
+    test.codex
+        .thread_extension_data()
+        .insert(codex_core::DenyUserReviewedAppActions);
+
+    for link in ["link_a", "link_b"] {
+        assert_eq!(direct(link).await?.is_error, Some(true));
+    }
+    // The model still uses per-action policy, even with a remembered grant for link_b.
+    create_calendar_event(&test, /*expected_prompt*/ false).await?;
+    assert_eq!(recorded_apps_tool_calls(&server).await.len(), 3);
+    let output = responses
+        .last_request()
+        .unwrap()
+        .function_call_output("restricted");
+    assert!(
+        output["output"]
+            .to_string()
+            .contains("user-facing root agent")
+    );
     Ok(())
 }

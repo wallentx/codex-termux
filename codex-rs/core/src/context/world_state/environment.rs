@@ -10,6 +10,7 @@ use crate::context::environment_context::FileSystemFormat;
 use crate::context::environment_context::NetworkContext;
 use crate::context::environment_context::push_xml_escaped_text;
 use crate::environment_selection::EnvironmentStatus;
+use crate::environment_selection::EnvironmentStatusMode;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::environment_selection::TurnEnvironmentState;
 use crate::session::turn_context::TurnContext;
@@ -34,6 +35,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Output;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -65,6 +67,7 @@ pub(crate) struct EnvironmentsState {
     // Keep each environment named and its rules grouped together, even when there is only one.
     per_environment: bool,
     mode: EnvironmentContextMode,
+    status_mode: EnvironmentStatusMode,
     // TODO(anp): Report shell versions alongside the environments that run those shells.
     shell_version: Option<String>,
     current_date: Option<String>,
@@ -140,6 +143,7 @@ impl EnvironmentsState {
         };
         Ok(Self {
             environments: states,
+            status_mode: environments.status_mode,
             per_environment,
             mode,
             shell_version,
@@ -243,7 +247,8 @@ impl EnvironmentsState {
                     )
                 })
                 .collect(),
-            legacy_single: !self.per_environment && is_legacy_single(&self.environments),
+            legacy_single: !self.per_environment
+                && is_legacy_single(&self.environments, self.status_mode),
             legacy_labels: !self.per_environment && self.environments.len() > 1,
             shell_version: self.shell_version.clone(),
             shell_version_removed: false,
@@ -260,6 +265,10 @@ impl EnvironmentsState {
 impl WorldStateSection for EnvironmentsState {
     const ID: &'static str = "environments";
     type Snapshot = EnvironmentsSnapshot;
+
+    fn can_defer(&self) -> bool {
+        false
+    }
 
     fn render_diff(
         &self,
@@ -341,7 +350,7 @@ impl WorldStateSection for EnvironmentsState {
                 format_changed
                     || multiple_environments != previous_multiple_environments
                     || (shell_version_added && old.shell.is_none())
-                    || !current.environments[registered].has_same_diff_value(old)
+                    || !current.environments[registered].has_same_diff_value(old, self.status_mode)
             }) {
                 updates.insert(
                     display_name(registered, model_id),
@@ -357,7 +366,7 @@ impl WorldStateSection for EnvironmentsState {
             || current.network != previous.network
             || current.filesystem != previous.filesystem;
         let legacy_single = !self.per_environment
-            && is_legacy_single(&self.environments)
+            && is_legacy_single(&self.environments, self.status_mode)
             && updates
                 .values()
                 .all(|update| matches!(update, EnvironmentUpdate::Current(_)));
@@ -648,14 +657,28 @@ pub(crate) struct EnvironmentState {
 
 impl EnvironmentState {
     pub(crate) fn for_lookup(selection: &TurnEnvironmentState) -> Self {
-        // Failures in other environments must not consume this lookup's error budget.
-        project_environment(
+        let mut info = project_environment(
             selection,
             /*per_environment*/ true,
             /*legacy_environment*/ None,
             FileSystemFormat::Full,
-            &mut ErrorContextBudget::default(),
-        )
+        );
+        info.include_readiness(selection, &mut ErrorContextBudget::default());
+        info
+    }
+
+    fn include_readiness(
+        &mut self,
+        selection: &TurnEnvironmentState,
+        budget: &mut ErrorContextBudget,
+    ) {
+        let readiness = selection.readiness();
+        self.status = readiness.unwrap_or(EnvironmentStatus::Failed);
+        self.error = readiness
+            .err()
+            .map(|error| budget.take(error))
+            .filter(|detail| !detail.is_empty())
+            .map(str::to_owned);
     }
 }
 
@@ -714,19 +737,29 @@ struct EnvironmentSnapshot {
 }
 
 impl EnvironmentSnapshot {
-    fn has_same_diff_value(&self, other: &Self) -> bool {
+    fn has_same_diff_value(&self, other: &Self, mode: EnvironmentStatusMode) -> bool {
+        let same_status_and_shell = match mode {
+            EnvironmentStatusMode::Inline => {
+                self.status == other.status
+                    && self.error == other.error
+                    && self
+                        .shell
+                        .as_ref()
+                        .zip(other.shell.as_ref())
+                        .is_none_or(|(current, previous)| current == previous)
+            }
+            // Ignore readiness in older checkpoints, but publish a newly discovered shell.
+            EnvironmentStatusMode::OnUse => self
+                .shell
+                .as_ref()
+                .is_none_or(|shell| Some(shell) == other.shell.as_ref()),
+        };
         self.model_id == other.model_id
             && self.cwd == other.cwd
-            && self.status == other.status
-            && self.error == other.error
             && self.legacy_designation == other.legacy_designation
             && self.filesystem == other.filesystem
             && self.network_access == other.network_access
-            && self
-                .shell
-                .as_ref()
-                .zip(other.shell.as_ref())
-                .is_none_or(|(current, previous)| current == previous)
+            && same_status_and_shell
     }
 }
 
@@ -738,6 +771,20 @@ async fn powershell_version(shell_path: &Path) -> Option<String> {
         return version;
     }
 
+    let mut command = powershell_version_command(shell_path);
+    let version = tokio::time::timeout(Duration::from_secs(2), command.output())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(parse_powershell_version);
+    POWERSHELL_VERSIONS
+        .lock()
+        .await
+        .insert(shell_path.to_owned(), version.clone());
+    version
+}
+
+fn powershell_version_command(shell_path: &Path) -> Command {
     let mut command = Command::new(shell_path);
     command
         .args([
@@ -751,23 +798,17 @@ async fn powershell_version(shell_path: &Path) -> Option<String> {
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    command
+}
 
-    let version = tokio::time::timeout(Duration::from_secs(2), command.output())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .filter(|output| output.status.success() && output.stdout.len() <= 64)
-        .and_then(|output| {
-            let mut components = std::str::from_utf8(&output.stdout).ok()?.trim().split('.');
-            let major = components.next()?.parse::<u16>().ok()?;
-            let minor = components.next()?.parse::<u16>().ok()?;
-            Some(format!("{major}.{minor}"))
-        });
-    POWERSHELL_VERSIONS
-        .lock()
-        .await
-        .insert(shell_path.to_owned(), version.clone());
-    version
+fn parse_powershell_version(output: Output) -> Option<String> {
+    if !output.status.success() || output.stdout.len() > 64 {
+        return None;
+    }
+    let mut components = std::str::from_utf8(&output.stdout).ok()?.trim().split('.');
+    let major = components.next()?.parse::<u16>().ok()?;
+    let minor = components.next()?.parse::<u16>().ok()?;
+    Some(format!("{major}.{minor}"))
 }
 
 /// Project every selection in order, so either set of IDs can be paired with the result.
@@ -778,14 +819,17 @@ fn environment_states<'a>(
     filesystem_format: FileSystemFormat,
 ) -> impl Iterator<Item = EnvironmentState> + 'a {
     let mut error_budget = ErrorContextBudget::default();
-    snapshot.environments.iter().map(move |state| {
-        project_environment(
+    snapshot.registrations().map(move |state| {
+        let mut info = project_environment(
             state,
             per_environment,
             legacy_environment,
             filesystem_format,
-            &mut error_budget,
-        )
+        );
+        if snapshot.status_mode == EnvironmentStatusMode::Inline {
+            info.include_readiness(state, &mut error_budget);
+        }
+        info
     })
 }
 
@@ -794,14 +838,15 @@ fn project_environment(
     per_environment: bool,
     legacy_environment: Option<&TurnEnvironment>,
     filesystem_format: FileSystemFormat,
-    error_budget: &mut ErrorContextBudget,
 ) -> EnvironmentState {
-    match state {
-        TurnEnvironmentState::Ready(environment) => {
+    // Available omits the status element. Inline prompts and explicit lookups
+    // add live readiness after projecting the captured metadata.
+    match state.resolved() {
+        Some(environment) => {
             let permissions = environment.permission_profile();
             EnvironmentState {
                 cwd: environment.cwd().clone(),
-                status: EnvironmentStatus::attached(environment.environment()),
+                status: EnvironmentStatus::Available,
                 error: None,
                 shell: environment
                     .shell
@@ -826,37 +871,29 @@ fn project_environment(
                 }),
             }
         }
-        TurnEnvironmentState::Starting(environment) => EnvironmentState {
-            cwd: environment.selection.cwd.clone(),
-            status: EnvironmentStatus::Starting,
+        None => EnvironmentState {
+            cwd: state.selection().cwd.clone(),
+            status: EnvironmentStatus::Available,
             error: None,
             shell: None,
             legacy_designation: false,
             filesystem: None,
             network_access: None,
         },
-        TurnEnvironmentState::Failed {
-            selection, error, ..
-        } => {
-            let detail = error_budget.take(error);
-            EnvironmentState {
-                cwd: selection.cwd.clone(),
-                status: EnvironmentStatus::Failed,
-                shell: None,
-                error: (!detail.is_empty()).then(|| detail.to_owned()),
-                legacy_designation: false,
-                filesystem: None,
-                network_access: None,
-            }
-        }
     }
 }
 
-fn is_legacy_single(environments: &Environments) -> bool {
+fn is_legacy_single(environments: &Environments, mode: EnvironmentStatusMode) -> bool {
     let Environments::Registered(entries) = environments else {
         return false;
     };
-    matches!(entries.as_slice(), [(_, state)] if state.status == EnvironmentStatus::Available)
+    let [(_, state)] = entries.as_slice() else {
+        return false;
+    };
+    match mode {
+        EnvironmentStatusMode::Inline => state.status == EnvironmentStatus::Available,
+        EnvironmentStatusMode::OnUse => state.legacy_designation,
+    }
 }
 
 fn environment_context_markers() -> (&'static str, &'static str) {

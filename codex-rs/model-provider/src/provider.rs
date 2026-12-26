@@ -16,6 +16,7 @@ use codex_login::AuthManagerInitializationError;
 use codex_login::CodexAuth;
 use codex_login::WorkspaceRoutingRequest;
 use codex_login::default_client::ClientRedirectPolicy;
+use codex_model_provider_info::GatewayOAuthConfig;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_models_manager::cache::ModelsCache;
 use codex_models_manager::manager::ModelCatalogSettings;
@@ -25,7 +26,6 @@ use codex_models_manager::manager::StaticModelsManager;
 use codex_protocol::account::ProviderAccount;
 use codex_protocol::auth::RefreshTokenFailedError;
 use codex_protocol::error::CodexErr;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 
@@ -222,9 +222,6 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
         codex_api::map_api_error(error)
     }
 
-    /// Normalizes a completed output item before it enters model history.
-    fn normalize_completed_output_item(&self, _item: &mut ResponseItem) {}
-
     /// Returns provider configuration adapted for the API client.
     fn api_provider(&self) -> ModelProviderFuture<'_, codex_protocol::error::Result<Provider>> {
         Box::pin(async move {
@@ -259,7 +256,13 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
     ) -> ModelProviderFuture<'a, codex_protocol::error::Result<ResolvedResponsesProvider>> {
         Box::pin(async move {
             let mut redirect_policy = ClientRedirectPolicy::Default;
+            // Workspace routing can choose a different server. Keep forwarded credentials at the gateway.
             if provider_uses_first_party_auth_path(self.info())
+                && !self
+                    .info()
+                    .gateway_oauth
+                    .as_ref()
+                    .is_some_and(GatewayOAuthConfig::forwards_credentials)
                 && self.info().supports_codex_backend_routes()
                 && let Some(auth) = auth.filter(|auth| auth.is_chatgpt_auth())
                 && let Some(auth_manager) = self.auth_manager()
@@ -562,6 +565,20 @@ impl ConfiguredModelProvider {
 }
 
 impl ModelProvider for ConfiguredModelProvider {
+    fn map_api_error(&self, error: ApiError) -> CodexErr {
+        // Retrying a local request build error cannot fix a credential forwarding conflict.
+        if self
+            .info
+            .gateway_oauth
+            .as_ref()
+            .is_some_and(GatewayOAuthConfig::forwards_credentials)
+            && let ApiError::Transport(TransportError::Build(message)) = error
+        {
+            return CodexErr::InvalidRequest(message);
+        }
+        codex_api::map_api_error(error)
+    }
+
     fn is_recoverable_auth_error(&self, error: &TransportError) -> bool {
         let TransportError::Http { status, body, .. } = error else {
             return false;
@@ -654,7 +671,13 @@ impl ModelProvider for ConfiguredModelProvider {
     {
         Box::pin(async move {
             let resolved = self.resolve_auth(scope).await?;
-            let provider = self.api_provider_for_auth(resolved.credential.as_ref())?;
+            let mut provider = self.api_provider_for_auth(resolved.credential.as_ref())?;
+            if codex_http_client::is_openai_api_url(&provider.base_url) {
+                provider.headers.insert(
+                    "version",
+                    http::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+                );
+            }
             Ok((provider, resolved))
         })
     }

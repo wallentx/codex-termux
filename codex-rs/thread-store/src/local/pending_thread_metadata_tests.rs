@@ -12,6 +12,7 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::UserMessageEvent;
+use codex_rollout::RolloutImageMode;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
 use pretty_assertions::assert_eq;
@@ -700,6 +701,7 @@ fn create_thread_params(thread_id: ThreadId) -> CreateThreadParams {
         dynamic_tools: Vec::new(),
         selected_capability_roots: Vec::new(),
         multi_agent_version: None,
+        short_environment_ids: false,
         history_mode: ThreadHistoryMode::Legacy,
         history_base: None,
         last_inherited_turn_id: None,
@@ -708,6 +710,7 @@ fn create_thread_params(thread_id: ThreadId) -> CreateThreadParams {
         initial_window_id: codex_protocol::ContextWindowId::new_uuid_v7(),
         runtime_workspace_roots: None,
         metadata: ThreadPersistenceMetadata {
+            rollout_image_mode: RolloutImageMode::Inline,
             cwd: Some(std::env::current_dir().expect("cwd")),
             model_provider: "test-provider".to_string(),
             memory_mode: ThreadMemoryMode::Enabled,

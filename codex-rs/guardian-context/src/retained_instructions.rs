@@ -3,14 +3,15 @@
 //! are never truncated into partial permissions, and retained source order is preserved.
 //! Section omissions do not change fast-approval eligibility.
 //! Retained delivery compares against admitted reviewer history, so forks and compaction
-//! need no separate retained-evidence cursor. Instructions and assistant context retain
-//! their source identity and section-scoped delivery proof.
+//! need no separate retained-evidence cursor. Instructions, assistant context and sender
+//! snapshots retain their source identity and section-scoped delivery proof.
 //! Collection records semantic kind and source; budget policy is assigned later.
 
 use std::collections::HashSet;
 
 use crate::Budgeted;
 use crate::ComposedContext;
+use crate::HistoryScope;
 use crate::composition::SectionContent;
 use crate::composition::SectionDelivery;
 use codex_history::GuardianRetainedOmissions;
@@ -20,6 +21,7 @@ use codex_history::RetainedContextEntry;
 use codex_history::RetainedContextOrder;
 use codex_history::RetainedUserMessage;
 use codex_protocol::models::ContentItem;
+use codex_protocol::protocol::TruncationPolicy;
 
 use crate::ContextSection;
 use crate::GuardianRootMessage;
@@ -73,10 +75,22 @@ pub(crate) fn has_legacy_order(context: &RetainedContext) -> bool {
 pub(crate) fn source_order_labels(
     context: &RetainedContext,
 ) -> impl Iterator<Item = (String, RetainedContextEntry<'_>)> {
+    scoped_order_labels(context, HistoryScope::Conversation)
+}
+
+fn scoped_order_labels(
+    context: &RetainedContext,
+    scope: HistoryScope,
+) -> impl Iterator<Item = (String, RetainedContextEntry<'_>)> {
     let legacy = has_legacy_order(context);
     context
         .ordered_entries()
         .enumerate()
+        .filter(move |(_, (order, entry))| {
+            scope == HistoryScope::Conversation
+                || (matches!(order, RetainedContextOrder::Local(_))
+                    && matches!(entry, RetainedContextEntry::AssistantMessage(_)))
+        })
         .map(move |(index, (order, entry))| {
             let label = if legacy {
                 index.to_string()
@@ -92,8 +106,9 @@ pub(crate) fn source_order_labels(
 
 /// Collects originals even when transcript selection also includes their source messages.
 /// Presence in parent history alone cannot prove complete delivery to a reviewer.
-fn render_retained_instructions(
+fn render_scoped_instructions(
     context: &RetainedContext,
+    scope: HistoryScope,
     render_assistant: impl Fn(&RetainedUserMessage) -> Option<GuardianRootMessage>,
 ) -> Vec<RetainedInstructionItem> {
     // Legacy positional labels can shift after eviction. Keep resending their full
@@ -102,7 +117,7 @@ fn render_retained_instructions(
     let mut complete = context.user_messages_complete();
     let mut assistant_omitted = context.has_omitted_assistant_messages();
     let mut fragments = Vec::new();
-    for (order, entry) in source_order_labels(context) {
+    for (order, entry) in scoped_order_labels(context, scope) {
         let source = stable_order.then(|| context.source(entry)).flatten();
         let message = match entry {
             RetainedContextEntry::UserMessage(message) => message,
@@ -145,7 +160,7 @@ fn render_retained_instructions(
             complete = false;
         }
     }
-    if !complete {
+    if !complete && scope == HistoryScope::Conversation {
         fragments.insert(
             /*index*/ 0,
             RetainedInstructionItem {
@@ -189,7 +204,7 @@ impl SectionContributor for RetainedUserInstructionsSection {
         let Some(context) = input.history.retained_context() else {
             return Ok(None);
         };
-        let rendered = render_retained_instructions(context, |message| {
+        let rendered = render_scoped_instructions(context, input.history.scope(), |message| {
             input.history.render_original_assistant(message)
         });
         if rendered.is_empty() {
@@ -222,6 +237,23 @@ impl SectionContributor for RetainedUserInstructionsSection {
 }
 
 impl ComposedContext {
+    /// Check fixed recovery records before coalescing loses the section boundaries.
+    /// Sender snapshots have their own capture limit, even across budget changes.
+    pub fn exceeds_fixed_recovery_limit(&self) -> bool {
+        let limit = TruncationPolicy::Tokens(MAX_INSTRUCTION_TOKENS).byte_budget();
+
+        self.sections.iter().any(|section| {
+            let SectionDelivery::UserContent(items) = &section.delivery else {
+                return false;
+            };
+
+            section.id != "sender_user_messages"
+                && items
+                    .iter()
+                    .any(|item| item.content.evidence_bytes() > limit)
+        })
+    }
+
     /// Encrypted MCP calls also need their account details and handling instructions.
     pub fn retained_instructions(&self) -> Self {
         Self {
@@ -229,15 +261,23 @@ impl ComposedContext {
                 .sections
                 .iter()
                 .filter(|section| {
-                    section.id == "retained_user_instructions"
-                        || (section.id == "planned_action"
-                            && (self.encrypted_mcp_action
-                                || matches!(section.delivery, SectionDelivery::Message(_))))
+                    matches!(
+                        section.id,
+                        "retained_user_instructions" | "sender_user_messages"
+                    ) || (section.id == "planned_action"
+                        && (self.encrypted_mcp_action
+                            || matches!(section.delivery, SectionDelivery::Message(_))))
                 })
                 .cloned()
                 .collect(),
             ..Default::default()
         }
+    }
+
+    /// Restore an admitted history's retained evidence before the action it preceded.
+    pub fn prepend_retained_instructions(&mut self, history: &Self) {
+        self.sections
+            .splice(..0, history.retained_instructions().sections);
     }
 
     /// Omit complete source revisions in admitted history or required pending transcript entries.
@@ -248,7 +288,7 @@ impl ComposedContext {
             reviewer_history
                 .iter()
                 .filter_map(|item| item.metadata.as_ref())
-                .flat_map(|metadata| &metadata.guardian_sources)
+                .flat_map(codex_history::CodexHarnessMetadata::guardian_delivery_sources)
                 .chain(&transcript_sources),
             crate::ContextBudgeting::Fixed,
         );
@@ -342,14 +382,16 @@ impl ComposedContext {
     ) -> bool {
         let mut removed = false;
         let truncations = &mut self.truncations;
-        for section in self
-            .sections
-            .iter_mut()
-            .filter(|section| section.id == "retained_user_instructions")
-        {
-            let SectionDelivery::UserContent(items) = &mut section.delivery else {
-                continue;
+        self.sections.retain_mut(|section| {
+            let group = match section.id {
+                "retained_user_instructions" => crate::ElasticSection::RetainedUserInstructions,
+                "sender_user_messages" => crate::ElasticSection::SenderUserMessages,
+                _ => return true,
             };
+            let SectionDelivery::UserContent(items) = &mut section.delivery else {
+                return true;
+            };
+            let before = items.len();
             items.retain(|item| {
                 let keep = item.source.as_ref().is_none_or(|source| {
                     !delivered_sources.clone().any(|delivered| {
@@ -365,24 +407,22 @@ impl ComposedContext {
                             }
                     })
                 });
-                removed |= !keep;
                 if !keep && budgeting == crate::ContextBudgeting::Elastic {
                     truncations.retain(|observation| {
-                        if observation.component != "retained_user_instructions"
+                        if observation.component != section.id
                             || observation.source.as_ref() != item.source.as_ref()
                         {
                             return true;
                         }
                         // A complete duplicate supersedes this capped copy.
-                        let section = crate::ElasticSection::RetainedUserInstructions;
-                        if let Some(bytes) = self.truncated.per_item.get_mut(&section) {
+                        if let Some(bytes) = self.truncated.per_item.get_mut(&group) {
                             *bytes = bytes.saturating_sub(
                                 observation
                                     .original_bytes
                                     .saturating_sub(observation.retained_bytes),
                             );
                             if *bytes == 0 {
-                                self.truncated.per_item.remove(&section);
+                                self.truncated.per_item.remove(&group);
                             }
                         }
                         false
@@ -390,7 +430,11 @@ impl ComposedContext {
                 }
                 keep
             });
-        }
+            let dropped = before != items.len();
+            removed |= dropped;
+            // Each sender section frames one snapshot. Its elastic wrappers go with it.
+            !dropped || group != crate::ElasticSection::SenderUserMessages
+        });
         removed
     }
 }
