@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import AsyncGenerator, AsyncIterator, Generator, Iterator, cast, overload
 
@@ -44,8 +45,9 @@ from ._run import (
     _collect_turn_result,
 )
 from ._sandbox import Sandbox as Sandbox, _sandbox_mode, _sandbox_policy
+from ._user_input import AsyncUserInputHandler, UserInput, UserInputHandler
 from .async_client import AsyncCodexClient
-from .client import CodexClient, CodexConfig
+from .client import CodexClient, CodexConfig, _turn_completion
 from .generated.v2_all import (
     ApiKeyLoginAccountParams,
     GetAccountParams,
@@ -70,7 +72,6 @@ from .generated.v2_all import (
     ThreadSourceKind,
     ThreadStartParams,
     ThreadStartSource,
-    TurnCompletedNotification,
     TurnInterruptResponse,
     TurnStartParams,
     TurnSteerResponse,
@@ -85,13 +86,23 @@ class Codex:
     context manager so resources are closed promptly.
     """
 
-    def __init__(self, config: CodexConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: CodexConfig | None = None,
+        *,
+        on_user_input: UserInputHandler | None = None,
+        user_input_timeout_s: float = 120.0,
+    ) -> None:
         self._client = CodexClient(config=config)
+        if on_user_input is not None:
+            router = self._client._router
+            router.user_input = UserInput(router, on_user_input, user_input_timeout_s)
         try:
             self._client.start()
             self._init = validate_initialize_metadata(self._client.initialize())
-        except Exception:
-            self._client.close()
+        except BaseException:
+            with suppress(Exception):
+                self._client.close()
             raise
 
     def __enter__(self) -> "Codex":
@@ -172,6 +183,8 @@ class Codex:
             session_start_source=session_start_source,
             thread_source=thread_source,
         )
+        if service_tier is None:
+            params.model_fields_set.discard("service_tier")
         started = self._client.thread_start(params)
         return Thread(self._client, started.thread.id)
 
@@ -204,6 +217,8 @@ class Codex:
             source_kinds=source_kinds,
             use_state_db_only=use_state_db_only,
         )
+        if section_id is None:
+            params.model_fields_set.discard("section_id")
         return self._client.thread_list(params)
 
     def thread_resume(
@@ -243,6 +258,8 @@ class Codex:
             sandbox=_sandbox_mode(sandbox),
             service_tier=service_tier,
         )
+        if service_tier is None:
+            params.model_fields_set.discard("service_tier")
         resumed = self._client.thread_resume(thread_id, params)
         return Thread(self._client, resumed.thread.id)
 
@@ -285,6 +302,8 @@ class Codex:
             service_tier=service_tier,
             thread_source=thread_source,
         )
+        if service_tier is None:
+            params.model_fields_set.discard("service_tier")
         forked = self._client.thread_fork(thread_id, params)
         return Thread(self._client, forked.thread.id)
 
@@ -316,8 +335,19 @@ class AsyncCodex:
     or first awaited API use.
     """
 
-    def __init__(self, config: CodexConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: CodexConfig | None = None,
+        *,
+        on_user_input: AsyncUserInputHandler | None = None,
+        user_input_timeout_s: float = 120.0,
+    ) -> None:
         self._client = AsyncCodexClient(config=config)
+        if on_user_input is not None:
+            router = self._client._sync._router
+            router.user_input = UserInput(
+                router, on_user_input, user_input_timeout_s, asynchronous=True
+            )
         self._init: InitializeResponse | None = None
         self._initialized = False
         self._init_lock = asyncio.Lock()
@@ -335,16 +365,8 @@ class AsyncCodex:
         async with self._init_lock:
             if self._initialized:
                 return
-            try:
-                await self._client.start()
-                payload = await self._client.initialize()
-                self._init = validate_initialize_metadata(payload)
-                self._initialized = True
-            except Exception:
-                await self._client.close()
-                self._init = None
-                self._initialized = False
-                raise
+            self._init = await self._client._start_and_initialize()
+            self._initialized = True
 
     @property
     def metadata(self) -> InitializeResponse:
@@ -431,6 +453,8 @@ class AsyncCodex:
             session_start_source=session_start_source,
             thread_source=thread_source,
         )
+        if service_tier is None:
+            params.model_fields_set.discard("service_tier")
         started = await self._client.thread_start(params)
         return AsyncThread(self, started.thread.id)
 
@@ -464,6 +488,8 @@ class AsyncCodex:
             source_kinds=source_kinds,
             use_state_db_only=use_state_db_only,
         )
+        if section_id is None:
+            params.model_fields_set.discard("section_id")
         return await self._client.thread_list(params)
 
     async def thread_resume(
@@ -504,6 +530,8 @@ class AsyncCodex:
             sandbox=_sandbox_mode(sandbox),
             service_tier=service_tier,
         )
+        if service_tier is None:
+            params.model_fields_set.discard("service_tier")
         resumed = await self._client.thread_resume(thread_id, params)
         return AsyncThread(self, resumed.thread.id)
 
@@ -547,6 +575,8 @@ class AsyncCodex:
             service_tier=service_tier,
             thread_source=thread_source,
         )
+        if service_tier is None:
+            params.model_fields_set.discard("service_tier")
         forked = await self._client.thread_fork(thread_id, params)
         return AsyncThread(self, forked.thread.id)
 
@@ -704,6 +734,8 @@ class Thread:
             summary=summary,
             service_tier_for_turn=turn_service_tier,
         )
+        if service_tier is None:
+            params.model_fields_set.discard("service_tier")
         turn, subscription = self._client._start_turn(
             self.id, wire_input, params=params, for_handle=True
         )
@@ -854,6 +886,8 @@ class AsyncThread:
             summary=summary,
             service_tier_for_turn=turn_service_tier,
         )
+        if service_tier is None:
+            params.model_fields_set.discard("service_tier")
         turn, subscription = await self._codex._client._start_turn(
             self.id, wire_input, params=params, for_handle=True
         )
@@ -891,7 +925,7 @@ class TurnHandle:
         if _subscription is None:
             self.__post_init__()
         else:
-            self._subscription = _subscription
+            self._subscription = _subscription.cursor
 
     def __post_init__(self) -> None:
         self._subscription = self._client._subscribe_turn_notifications(self.id)
@@ -914,11 +948,7 @@ class TurnHandle:
             while True:
                 event = self._subscription.next()
                 yield event
-                if (
-                    event.method == "turn/completed"
-                    and isinstance(event.payload, TurnCompletedNotification)
-                    and event.payload.turn.id == self.id
-                ):
+                if _turn_completion(event, self.id):
                     break
         finally:
             self._subscription.close()
@@ -946,7 +976,7 @@ class AsyncTurnHandle:
         if _subscription is None:
             self.__post_init__()
         else:
-            self._subscription = _subscription
+            self._subscription = _subscription.cursor
 
     def __post_init__(self) -> None:
         self._subscription = self._codex._client._subscribe_turn_notifications(self.id)
@@ -970,13 +1000,9 @@ class AsyncTurnHandle:
         await self._codex._ensure_initialized()
         try:
             while True:
-                event = await asyncio.to_thread(self._subscription.next)
+                event = await self._subscription.next_async()
                 yield event
-                if (
-                    event.method == "turn/completed"
-                    and isinstance(event.payload, TurnCompletedNotification)
-                    and event.payload.turn.id == self.id
-                ):
+                if _turn_completion(event, self.id):
                     break
         finally:
             self._subscription.close()

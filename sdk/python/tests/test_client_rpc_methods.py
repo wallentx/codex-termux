@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
@@ -38,8 +39,10 @@ from openai_codex.generated.v2_all import (
     ThreadQueueChangedNotification,
     ThreadRealtimeItemCompletedNotification,
     ThreadRealtimeItemStartedNotification,
+    ThreadResumeParams,
     ThreadResumeResponse,
     ThreadStartParams,
+    ThreadStartResponse,
     ThreadTokenUsageUpdatedNotification,
     TurnCompletedNotification,
     TurnStartParams,
@@ -172,12 +175,12 @@ def _initialized_client(
     client = CodexClient()
     requests: list[tuple[str, JsonObject | None]] = []
 
-    def request_raw(method: str, params: JsonObject | None) -> JsonObject:
+    def request_raw(method: str, params: JsonObject | None, *, router) -> JsonObject:
         requests.append((method, params))
         return metadata if method == "initialize" else {}
 
     monkeypatch.setattr(client, "_request_raw", request_raw)
-    monkeypatch.setattr(client, "notify", lambda *_args: None)
+    monkeypatch.setattr(client, "_write_message", lambda *_args: None)
     client.initialize()
     requests.clear()
     return client, requests
@@ -329,6 +332,31 @@ def test_generated_params_models_are_snake_case_and_dump_by_alias() -> None:
     assert dumped == {"searchTerm": "needle", "limit": 5}
 
 
+@pytest.mark.parametrize(
+    ("model", "required", "key", "value"),
+    [
+        (ThreadStartParams, {}, "serviceTier", "priority"),
+        (ThreadResumeParams, {"threadId": "t"}, "serviceTier", "priority"),
+        (ThreadForkParams, {"threadId": "t"}, "serviceTier", "priority"),
+        (TurnStartParams, {"threadId": "t", "input": []}, "serviceTier", "priority"),
+        (ThreadListParams, {}, "sectionId", "work"),
+    ],
+)
+def test_typed_requests_preserve_omitted_null_and_explicit_values(model, required, key, value):
+    """Null clears the tier or selects unsectioned threads. Omission does neither."""
+    for option in ({}, {key: None}, {key: value}):
+        wire = {**required, **option}
+        assert _params_dict(model.model_validate(wire)) == _params_dict(wire) == wire
+
+
+def test_typed_requests_ignore_unrelated_and_deleted_null_fields() -> None:
+    params = ThreadStartParams(service_tier=None).model_copy(update={"section_id": None})
+    assert _params_dict(params) == {"serviceTier": None}
+    del params.service_tier
+    assert _params_dict(params) == {}
+    assert _params_dict(ThreadListParams().model_copy(update={"service_tier": None})) == {}
+
+
 def test_generated_v2_bundle_has_single_shared_plan_type_definition() -> None:
     source = (ROOT / "src" / "openai_codex" / "generated" / "v2_all.py").read_text()
     assert source.count("class PlanType(") == 1
@@ -361,7 +389,7 @@ def test_model_list_preserves_daybreak_availability_from_older_and_newer_hosts(
         "nextCursor": None,
     }
     client = CodexClient()
-    monkeypatch.setattr(client, "_request_raw", lambda _method, _params: wire)
+    monkeypatch.setattr(client, "_request_raw", lambda _method, _params, *, router: wire)
 
     response = client.model_list()
 
@@ -371,9 +399,9 @@ def test_model_list_preserves_daybreak_availability_from_older_and_newer_hosts(
     assert programs.daybreak_availability == (availability or "default")
 
 
-def test_plan_type_accepts_business_prolite_from_newer_runtime() -> None:
+@pytest.mark.parametrize("plan_type", ["self_serve_business_prolite", "future_plan"])
+def test_plan_type_accepts_values_from_newer_runtime(plan_type: str) -> None:
     """New runtime plan values should remain typed when using a codex_bin override."""
-    plan_type = "self_serve_business_prolite"
     response = GetAccountResponse.model_validate(
         {
             "account": {
@@ -460,34 +488,36 @@ def test_thread_source_preserves_enum_constants_and_accepts_future_values() -> N
 
 
 def test_thread_resume_response_accepts_auto_review_reviewer() -> None:
-    """Generated response models should keep accepting the auto review enum value."""
-    response = ThreadResumeResponse.model_validate(
-        {
-            "approvalPolicy": "on-request",
-            "approvalsReviewer": "auto_review",
+    """Start and resume both return the current reviewer and service tier."""
+    wire = {
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "auto_review",
+        "cwd": "/tmp",
+        "model": "gpt-5",
+        "modelProvider": "openai",
+        "sandbox": {"type": "dangerFullAccess"},
+        "serviceTier": "priority",
+        "thread": {
+            "cliVersion": "1.0.0",
+            "createdAt": 1,
             "cwd": "/tmp",
-            "model": "gpt-5",
+            "ephemeral": False,
+            "id": "thread-1",
             "modelProvider": "openai",
-            "sandbox": {"type": "dangerFullAccess"},
-            "thread": {
-                "cliVersion": "1.0.0",
-                "createdAt": 1,
-                "cwd": "/tmp",
-                "ephemeral": False,
-                "id": "thread-1",
-                "modelProvider": "openai",
-                "preview": "",
-                # The pinned runtime schema requires the session id on threads.
-                "sessionId": "session-1",
-                "source": "cli",
-                "status": {"type": "idle"},
-                "turns": [],
-                "updatedAt": 1,
-            },
-        }
-    )
+            "preview": "",
+            # The pinned runtime schema requires the session id on threads.
+            "sessionId": "session-1",
+            "source": "cli",
+            "status": {"type": "idle"},
+            "turns": [],
+            "updatedAt": 1,
+        },
+    }
 
-    assert response.approvals_reviewer is ApprovalsReviewer.auto_review
+    for model in (ThreadStartResponse, ThreadResumeResponse):
+        response = model.model_validate(wire)
+        assert response.approvals_reviewer is ApprovalsReviewer.auto_review
+        assert response.service_tier == "priority"
 
 
 def test_notifications_are_typed_with_canonical_v2_methods() -> None:
@@ -798,14 +828,8 @@ def test_client_reader_routes_interleaved_turn_notifications_by_turn_id() -> Non
         },
     ]
 
-    def fake_read_message() -> dict[str, object]:
-        """Feed the reader loop a realistic interleaved stdout sequence."""
-        if messages:
-            return messages.pop(0)
-        raise EOFError
-
-    client._read_message = fake_read_message  # type: ignore[method-assign]
-    client._reader_loop()
+    stdout = io.StringIO("".join(json.dumps(message) + "\n" for message in messages))
+    client._reader_loop(stdout, client._router)
 
     first_turn_events = [
         client.next_turn_notification("turn-1"),

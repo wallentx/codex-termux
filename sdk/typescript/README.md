@@ -259,6 +259,44 @@ the requested turn and its automatic goal continuations. It skips notifications 
 turn ID, including hooks that run outside a turn. Raw model responses and account events stay
 out of the callback. The regular SDK events still arrive through `runStreamed()`.
 
+### Tracking subagent activity
+
+Use one `SubagentTracker` per run to see which agents a parent contacted and what they reported.
+A completed `spawn_agent` call can leave the child in `pending_init`. Check `agentStatus` for
+the child's state and `toolStatus` for the call's outcome.
+
+```typescript
+import { Codex, SubagentTracker } from "@openai/codex-sdk";
+
+const thread = new Codex().startThread();
+const tracker = new SubagentTracker();
+const { events } = await thread.runStreamed("Ask a subagent to review the diff and wait for it.");
+
+for await (const event of events) {
+  for (const update of tracker.update(event)) {
+    console.log(update.subagentThreadId, update.activity, update.agentStatus);
+    if (update.message !== null) {
+      console.log(update.message);
+    }
+  }
+}
+```
+
+For a buffered `run()` result, pass each entry of `turn.items` to `tracker.update(item)`.
+The tracker skips unchanged observations for the same agent and parent item. A new item can
+report the same message again. An errored agent can supply an error message.
+
+The tracker uses only parent events. When a `sub_agent_activity` item reports
+`kind: "completed"`, the tracker returns `activity: "completed"` and uses the item's
+`agent_thread_id` when available. These items have no message or separate agent state,
+so `message` and `agentStatus` are both `null`.
+
+A spawn can fail before creating a child, and a wait can finish without naming an agent.
+Both produce an update with `subagentThreadId: null` and the reported `toolStatus`.
+The tracker never guesses a child ID, opens a child session or reads saved history.
+
+See the [streaming sample](samples/subagent_activity.ts) for handling missing results.
+
 ### Confirming tool calls in the host app (experimental)
 
 Use `toolConfirmation` to ask the user about a proposal before a trusted `PreToolUse` hook
@@ -405,7 +443,10 @@ To run the [terminal example](samples/tool_confirmation.ts), build the package, 
 
 ### Structured output
 
-The Codex agent can produce a JSON response that conforms to a specified schema. The schema can be provided for each turn as a plain JSON object.
+Pass a JSON object as `outputSchema` to request a response that follows that schema.
+If the object has a `toJSON` method, the SDK calls it with the root key `""`.
+If it returns `undefined` or serializes to anything other than an object, the SDK
+rejects the turn before sending the prompt.
 
 ```typescript
 const schema = {
@@ -474,6 +515,13 @@ const thread = codex.startThread({
 In `additionalDirectories`, `~` and `~/` use the CLI child's home directory. If you supply a
 custom `env`, include `HOME` (`USERPROFILE` on Windows) or pass absolute paths.
 
+When you set `workingDirectory`, the SDK uses that project's settings and any shared
+command rules. Relative image paths still resolve from the caller's directory.
+Credential helpers use the caller's directory unless you set `auth.cwd`.
+If App Server cannot load its configuration, the SDK stops before sending your prompt.
+To resume from a directory with a broken project configuration, pass the saved
+project's path as `workingDirectory`.
+
 If `workingDirectory` is a symlink, the SDK uses the path you supplied to resolve relative
 write permissions. If the link and its target load different project settings or different
 `.codex` directories, the SDK stops before starting the thread. Even an empty config file
@@ -520,10 +568,11 @@ the SDK keeps the saved login when you omit `apiKey`. This also applies when the
 sets `requires_openai_auth = true`.
 
 If a custom provider sets `env_key = "CODEX_API_KEY"`, the SDK passes `apiKey` through
-that variable. If you omit `apiKey`, the provider uses the inherited value. A resumed thread
-keeps its custom provider even if you switch the default to OpenAI. If you switch from
-OpenAI to a custom provider, pass `apiKey` when resuming an OpenAI thread to avoid
-using the saved login.
+that variable. If you omit `apiKey`, the provider uses the inherited value.
+
+Resuming a thread keeps its original provider even if you change the default.
+For example, if you switch from OpenAI to a provider that needs no authentication,
+the SDK still checks the OpenAI login before using `CODEX_API_KEY` on the saved thread.
 
 Shell commands can read keys in the CLI environment. The CLI can also save them in shell
 snapshots under `CODEX_HOME`. If jobs must keep credentials private from each other,
@@ -568,10 +617,10 @@ You can keep using `run()` and `runStreamed()`. Check these settings when you sw
   rejects the turn before sending your prompt. If no title matches, it starts a new thread.
 - **Stream errors.** After `turn.failed`, the next read throws with the turn's error message.
   Use the event type to identify a failed turn instead of matching the old CLI exit message.
-- **Nullable fields.** A running command has `exit_code: null`. MCP calls use `null` for unavailable
-  `result` and `error` values. Earlier versions could also emit null. The types now reflect
-  that behavior, so strict TypeScript can reject code that checks only `!== undefined`.
-  Use `!= null` before reading any of these three values. This works with both versions.
+- **Optional fields.** The SDK omits `exit_code` when a command has no exit code.
+  It also omits unavailable `result` and `error` fields on MCP calls. Earlier versions
+  could return `null` for these fields. Use `!= null` to handle both versions.
+  Raw App Server notifications still include `null` values.
 - **API keys.** The SDK leaves your saved login unchanged. Wrappers for the OpenAI provider
   no longer receive `apiKey` in the environment by default. If your organization blocks
   in-memory credential storage, the API key login fails. Omit both `apiKey` and

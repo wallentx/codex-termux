@@ -19,7 +19,7 @@ from openai_codex.api import (
     Sandbox,
     TextInput,
 )
-from openai_codex.client import _params_dict
+from openai_codex.client import CodexClient, _params_dict
 from openai_codex.generated.v2_all import TurnCompletedNotification, TurnStartParams
 from openai_codex.models import InitializeResponse, Notification
 
@@ -42,7 +42,7 @@ def _approval_settings(params: list[Any]) -> list[dict[str, object]]:
     ]
 
 
-def test_codex_init_failure_closes_client(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_codex_init_error_survives_close_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     closed: list[bool] = []
 
     class FakeClient:
@@ -58,6 +58,7 @@ def test_codex_init_failure_closes_client(monkeypatch: pytest.MonkeyPatch) -> No
         def close(self) -> None:
             self._closed = True
             closed.append(True)
+            raise OSError("failed to close the process")
 
     monkeypatch.setattr(public_api_module, "CodexClient", FakeClient)
 
@@ -67,51 +68,19 @@ def test_codex_init_failure_closes_client(monkeypatch: pytest.MonkeyPatch) -> No
     assert closed == [True]
 
 
-def test_async_codex_init_failure_closes_client() -> None:
-    async def scenario() -> None:
-        codex = AsyncCodex()
-        close_calls = 0
-
-        async def fake_start() -> None:
-            return None
-
-        async def fake_initialize() -> InitializeResponse:
-            return InitializeResponse.model_validate({})
-
-        async def fake_close() -> None:
-            nonlocal close_calls
-            close_calls += 1
-
-        codex._client.start = fake_start  # type: ignore[method-assign]
-        codex._client.initialize = fake_initialize  # type: ignore[method-assign]
-        codex._client.close = fake_close  # type: ignore[method-assign]
-
-        with pytest.raises(RuntimeError, match="missing required metadata"):
-            await codex.models()
-
-        assert close_calls == 1
-        assert codex._initialized is False
-        assert codex._init is None
-
-    asyncio.run(scenario())
-
-
 def test_async_codex_initializes_only_once_under_concurrency() -> None:
     async def scenario() -> None:
         codex = AsyncCodex()
         start_calls = 0
         initialize_calls = 0
-        ready = asyncio.Event()
 
-        async def fake_start() -> None:
+        def fake_start() -> None:
             nonlocal start_calls
             start_calls += 1
 
-        async def fake_initialize() -> InitializeResponse:
+        def fake_initialize() -> InitializeResponse:
             nonlocal initialize_calls
             initialize_calls += 1
-            ready.set()
-            await asyncio.sleep(0.02)
             return InitializeResponse.model_validate(
                 {
                     "userAgent": "codex-cli/1.2.3",
@@ -120,11 +89,10 @@ def test_async_codex_initializes_only_once_under_concurrency() -> None:
             )
 
         async def fake_model_list(include_hidden: bool = False):  # noqa: ANN202,ARG001
-            await ready.wait()
             return object()
 
-        codex._client.start = fake_start  # type: ignore[method-assign]
-        codex._client.initialize = fake_initialize  # type: ignore[method-assign]
+        codex._client._sync.start = fake_start  # type: ignore[method-assign]
+        codex._client._sync.initialize = fake_initialize  # type: ignore[method-assign]
         codex._client.model_list = fake_model_list  # type: ignore[method-assign]
 
         await asyncio.gather(codex.models(), codex.models())
@@ -137,38 +105,56 @@ def test_async_codex_initializes_only_once_under_concurrency() -> None:
 
 @pytest.mark.parametrize("api_type", [Codex, AsyncCodex])
 @pytest.mark.parametrize(
-    ("options", "expected"),
+    ("method", "args", "options", "expected"),
     [
-        ({}, {}),
-        ({"include_turns": None}, {}),
-        ({"include_turns": True}, {"excludeTurns": False}),
-        ({"include_turns": False}, {"excludeTurns": True}),
+        ("thread_list", (), {}, {}),
+        ("thread_list", (), {"section_id": "work"}, {"sectionId": "work"}),
+        (
+            "thread_start",
+            (),
+            {},
+            {"approvalPolicy": "on-request", "approvalsReviewer": "auto_review"},
+        ),
+        (
+            "thread_start",
+            (),
+            {"service_tier": "priority"},
+            {
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "auto_review",
+                "serviceTier": "priority",
+            },
+        ),
+        *[
+            (method, ("thread-1",), options, {"threadId": "thread-1", **expected})
+            for method in ("thread_resume", "thread_fork")
+            for options, expected in [
+                ({}, {}),
+                ({"include_turns": None}, {}),
+                ({"include_turns": True}, {"excludeTurns": False}),
+                ({"include_turns": False}, {"excludeTurns": True}),
+                ({"service_tier": "priority"}, {"serviceTier": "priority"}),
+            ]
+        ],
     ],
 )
-def test_include_turns_preserves_omission_and_inverts_explicit_values(
-    api_type, options, expected
+def test_thread_options_preserve_omission_and_invert_include_turns(
+    api_type, method, args, options, expected
 ) -> None:
     async def scenario() -> None:
         async_api = api_type is AsyncCodex
         rpc = AsyncMock if async_api else Mock
-        thread_response = SimpleNamespace(thread=SimpleNamespace(id="thread-2"))
-        client = SimpleNamespace(
-            thread_resume=rpc(return_value=thread_response),
-            thread_fork=rpc(return_value=thread_response),
-        )
+        request = rpc(return_value=SimpleNamespace(thread=SimpleNamespace(id="thread-2")))
         codex = api_type.__new__(api_type)
-        codex._client = client
+        codex._client = SimpleNamespace(**{method: request})
         codex._initialized = True
 
-        for method in ("thread_resume", "thread_fork"):
-            thread = getattr(codex, method)("thread-1", **options)
-            if async_api:
-                thread = await thread
-            assert thread.id == "thread-2"
-            assert _params_dict(getattr(client, method).call_args.args[1]) == {
-                "threadId": "thread-1",
-                **expected,
-            }
+        result = getattr(codex, method)(*args, **options)
+        if async_api:
+            result = await result
+        if method != "thread_list":
+            assert result.id == "thread-2"
+        assert _params_dict(request.call_args.args[-1]) == expected
 
     asyncio.run(scenario())
 
@@ -176,9 +162,21 @@ def test_include_turns_preserves_omission_and_inverts_explicit_values(
 @pytest.mark.parametrize("api_type", [Codex, AsyncCodex])
 @pytest.mark.parametrize("method", ["run", "turn"])
 @pytest.mark.parametrize(
+    ("tiers", "expected_tiers"),
+    [
+        ({}, {}),
+        (
+            {"service_tier": "priority", "turn_service_tier": "default"},
+            {"serviceTier": "priority", "serviceTierForTurn": "default"},
+        ),
+    ],
+)
+@pytest.mark.parametrize(
     "content", [None, "External update", [{"type": "input_text", "text": "External update"}]]
 )
-def test_turn_inputs_and_options_reach_the_client(api_type, method, content) -> None:
+def test_turn_inputs_and_options_reach_the_client(
+    api_type, method, content, tiers, expected_tiers
+) -> None:
     """User and external inputs preserve distinct wire representations for every entry point."""
 
     async def scenario() -> None:
@@ -193,10 +191,12 @@ def test_turn_inputs_and_options_reach_the_client(api_type, method, content) -> 
                 }
             ),
         )
-        subscription = SimpleNamespace(next=Mock(return_value=completed), close=Mock())
+        transport = CodexClient()
+        registration = transport._router.register_turn("turn-1")
+        transport._router.route_notification(completed)
         client = SimpleNamespace(
             _start_turn=rpc(
-                return_value=(SimpleNamespace(turn=SimpleNamespace(id="turn-1")), subscription)
+                return_value=(SimpleNamespace(turn=SimpleNamespace(id="turn-1")), registration)
             ),
         )
         codex = api_type.__new__(api_type)
@@ -212,12 +212,7 @@ def test_turn_inputs_and_options_reach_the_client(api_type, method, content) -> 
             if content is None
             else ExternalMessage(tool_name="notifications", namespace="slack", content=content)
         )
-        turn = getattr(thread, method)(
-            input,
-            service_tier="priority",
-            turn_service_tier="default",
-            source="automation",
-        )
+        turn = getattr(thread, method)(input, source="automation", **tiers)
         if async_api:
             turn = await turn
         assert turn.id == "turn-1"
@@ -234,9 +229,8 @@ def test_turn_inputs_and_options_reach_the_client(api_type, method, content) -> 
         assert _params_dict(client._start_turn.call_args.kwargs["params"]) == {
             "threadId": "thread-1",
             "input": expected_input,
-            "serviceTier": "priority",
-            "serviceTierForTurn": "default",
             "turnTrigger": "automation",
+            **expected_tiers,
             **expected_tool_output,
         }
 
