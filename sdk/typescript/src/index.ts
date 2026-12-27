@@ -37,6 +37,7 @@ export { Codex } from "./codex";
 export type { CodexOptions } from "./codexOptions";
 
 export type {
+  StartThreadOptions,
   ThreadOptions,
   ApprovalMode,
   SandboxMode,
@@ -44,3 +45,5 @@ export type {
   WebSearchMode,
 } from "./threadOptions";
 export type { CyberAccessProgram, TurnNotification, TurnOptions } from "./turnOptions";
+
+export type { ToolConfirmationOptions, ToolConfirmationRequest } from "./toolConfirmation";

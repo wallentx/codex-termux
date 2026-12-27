@@ -1,9 +1,9 @@
-import type { ResponseItem } from "../../../codex-rs/app-server-protocol/schema/typescript/ResponseItem";
 import type { ServerNotification } from "../../../codex-rs/app-server-protocol/schema/typescript/ServerNotification";
 import type { ServerRequest } from "../../../codex-rs/app-server-protocol/schema/typescript/ServerRequest";
 import type { SandboxPolicy } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/SandboxPolicy";
 import type { CellHistory } from "./appServerCells";
 import type { CodexCli } from "./cli";
+import type { ToolConfirmation } from "./toolConfirmation";
 
 export type Message =
   | ServerRequest
@@ -12,7 +12,10 @@ export type Message =
   | { id: string; result: unknown };
 
 export type ThreadResponse = {
-  thread: { id: string };
+  thread: { id: string; ephemeral?: boolean; environments?: unknown[] | null };
+  isolatedDynamicTools?: boolean;
+  instructionSources?: string[];
+  model?: string;
   dynamicToolRegistrations?: {
     name: string;
     namespace?: string | null;
@@ -92,8 +95,14 @@ export class AppServerConnection {
   constructor(
     readonly child: Child,
     readonly settings: string,
+    readonly confirmation?: ToolConfirmation,
   ) {
     this.closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    if (confirmation) {
+      confirmation.child = child;
+      // Keep the port reserved until the private child exits, even on cancellation.
+      void this.closed.then(() => confirmation.close());
+    }
     this.lines = child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       if (!this.thread) this.stderr = (this.stderr + chunk).slice(-4096);
@@ -171,39 +180,42 @@ export class AppServerConnection {
     announced: boolean,
     beforeReply: readonly Message[],
     interrupt: (id: string) => void,
-    observeRaw: (item: ResponseItem) => void,
+    trackTools: (message: ServerNotification, turnId: string) => void,
+    needsTurnStatus: boolean,
   ): Promise<boolean> {
     return new Promise((resolve) => {
-      const timer = setTimeout(() => done(false), 2000).unref();
+      let state: "unsent" | "pending" | "accepted" | "rejected" = "unsent";
+      const timer = setTimeout(() => done(state === "accepted"), 2000).unref();
       const done = (ok: boolean) => {
         clearTimeout(timer);
         this.receiver = undefined;
         resolve(ok);
       };
       // The reply identifies our turn, but it can precede or follow activation.
-      const turns = new Map<string, "turn/started" | "turn/completed">();
+      const early: ServerNotification[] = [];
+      let completed = false;
       const observe = (message: Message) => {
-        if (!("method" in message)) return;
-        if (
-          message.method === "rawResponseItem/completed" &&
-          message.params.threadId === this.thread?.thread.id &&
-          message.params.turnId === turnId
-        ) {
-          observeRaw(message.params.item);
-        } else if (
-          (message.method === "turn/started" || message.method === "turn/completed") &&
-          message.params.threadId === this.thread?.thread.id
-        ) {
-          turns.set(message.params.turn.id, message.method);
+        if (completed || "id" in message) return;
+        const { params } = message;
+        if (!params || !("threadId" in params) || params.threadId !== this.thread?.thread.id)
+          return;
+        if (!turnId) {
+          early.push(message);
+          return;
         }
+        if (message.method === "turn/started" || message.method === "turn/completed") {
+          if (message.params.turn.id !== turnId) return;
+          if (message.method === "turn/started") announced = true;
+          else completed = true;
+        } else if (!("turnId" in params) || params.turnId !== turnId) return;
+        trackTools(message, turnId);
       };
       for (const message of beforeReply) observe(message);
-      let sent = false;
       const check = () => {
-        if (!turnId || sent) return;
-        if (turns.get(turnId) === "turn/completed") return done(true);
-        if (announced || turns.get(turnId) === "turn/started") {
-          sent = true;
+        if (!turnId || state === "pending") return;
+        if (completed) return done(true);
+        if (announced && state === "unsent") {
+          state = "pending";
           interrupt(turnId);
         }
       };
@@ -217,14 +229,19 @@ export class AppServerConnection {
             if (!("result" in message)) return done(false);
             const { turn } = message.result as { turn: { id: string; status: string } };
             if (typeof turn.id !== "string" || !turn.id) return done(false);
-            if (["completed", "failed", "interrupted"].includes(turn.status)) return done(true);
             turnId = turn.id;
+            for (const item of early) observe(item);
+            if (["completed", "failed", "interrupted"].includes(turn.status)) return done(true);
           } else {
             // Drain the targeted reply even if the turn finished just before the interrupt.
-            if (!sent || !turnId || message.id !== "turn/interrupt") return done(false);
-            return done(
-              "result" in message || ("error" in message && turns.get(turnId) === "turn/completed"),
-            );
+            if (state !== "pending" || !turnId || message.id !== "turn/interrupt")
+              return done(false);
+            if ("result" in message) state = "accepted";
+            else if ("error" in message) state = "rejected";
+            else return done(false);
+            // The reply can precede turn/completed. Only its terminal status authorizes
+            // resumed callbacks. A successful reply alone still confirms idle at timeout.
+            if (!needsTurnStatus) return done(state === "accepted" || completed);
           }
           check();
         },

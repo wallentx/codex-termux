@@ -1,13 +1,14 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { promisify } from "node:util";
 
 import { appServerAuthArgs, isApiKeyVariable } from "./appServerAuth";
 import type { IdleServers } from "./appServerConnection";
 import type { CodexConfigObject, CodexConfigValue, CodexOptions } from "./codexOptions";
 import { envKey } from "./env";
-import type { TurnTools } from "./functionTools";
+import { ToolCallQueue, type TurnTools } from "./functionTools";
 
 const INTERNAL_ORIGINATOR_ENV = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE";
 const TYPESCRIPT_SDK_ORIGINATOR = "codex_sdk_ts";
@@ -38,10 +39,24 @@ export class CodexCli {
   private readonly executablePath: string;
   private readonly pathDirs: string[];
   readonly options: CodexOptions;
+  readonly toolCallQueue?: ToolCallQueue;
 
   constructor(options: CodexOptions) {
-    const { baseUrl, apiKey, config, configOverrides, env } = options;
-    this.options = { baseUrl, apiKey, config, configOverrides, env };
+    const { baseUrl, apiKey, config, configOverrides, env, toolConcurrency } = options;
+    this.options = {
+      baseUrl,
+      apiKey,
+      config: structuredClone(config),
+      configOverrides: configOverrides?.slice(),
+      env: env && { ...env },
+    };
+    if (toolConcurrency !== undefined) {
+      if (toolConcurrency !== "read-write") {
+        throw new TypeError('Expected toolConcurrency to be "read-write"');
+      }
+      // A callback can outlive its turn, including after cancellation.
+      this.toolCallQueue = new ToolCallQueue();
+    }
     const executable = options.codexPathOverride;
     if (executable) {
       this.executablePath =
@@ -122,7 +137,7 @@ export class CodexCli {
     return { executable, overrides, cwd: serverCwd, env };
   }
 
-  startAppServer(
+  private appServerCommand(
     { executable, overrides, cwd, env }: ReturnType<CodexCli["prepareAppServer"]>,
     apiKey?: string,
     keySource: "login" | "environment" = "login",
@@ -138,17 +153,56 @@ export class CodexCli {
       }
       if (keySource === "environment") env.CODEX_API_KEY = apiKey;
     }
-    return spawn(
-      executable,
-      [
-        "app-server",
-        "--listen",
-        "stdio://",
-        ...overrides.flatMap((override) => ["--config", override]),
-        ...appServerAuthArgs(apiKey),
-      ],
-      { cwd, env, windowsHide: true },
-    );
+    const args = [
+      ...overrides.flatMap((override) => ["--config", override]),
+      ...appServerAuthArgs(apiKey),
+    ];
+    return { executable, args, options: { cwd, env, windowsHide: true } };
+  }
+
+  startAppServer(
+    launch: ReturnType<CodexCli["prepareAppServer"]>,
+    apiKey?: string,
+    keySource?: "login" | "environment",
+    checkEnv?: (env: Record<string, string>) => void,
+  ) {
+    const { executable, args, options } = this.appServerCommand(launch, apiKey, keySource);
+    checkEnv?.(options.env);
+    return spawn(executable, ["app-server", "--listen", "stdio://", ...args], options);
+  }
+
+  mcpServerLookup(
+    launch: ReturnType<CodexCli["prepareAppServer"]>,
+    apiKey: string,
+    directory: string,
+    signal?: AbortSignal,
+  ) {
+    return async (name: string, plugins: CodexConfigObject, enablePlugins: boolean) => {
+      if (signal?.aborted) return;
+      const { executable, args, options } = this.appServerCommand(launch, apiKey);
+      // mcp get ignores --cd. Carry over the target project's activation flags
+      // without resolving executables or loading Node preloads in that directory.
+      if (directory !== launch.cwd) {
+        // Ignore caller project layers only for this lookup. A same-name server
+        // there would hide the plugin and its managed policy.
+        const projects = { [launch.cwd]: { trust_level: "untrusted" } };
+        args.push(
+          "--config",
+          "project_root_markers=[]",
+          "--config",
+          `projects=${toTomlValue(projects, "projects")}`,
+        );
+        if (enablePlugins) args.push("--config", "features.plugins=true");
+        args.push("--config", `plugins=${toTomlValue(plugins, "plugins")}`);
+      }
+      // Unlike mcp list, get does not probe any HTTP servers for authentication.
+      const { stdout } = await promisify(execFile)(
+        executable,
+        [...args, "mcp", "get", "--json", "--", name],
+        { ...options, signal, timeout: 1500, killSignal: "SIGKILL" },
+      );
+      return JSON.parse(stdout);
+    };
   }
 }
 

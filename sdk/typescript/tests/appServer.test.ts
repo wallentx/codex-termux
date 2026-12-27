@@ -4,10 +4,19 @@ import { PassThrough } from "node:stream";
 import { expect, it, jest } from "@jest/globals";
 
 import { CodexCli } from "../src/cli";
+import type { CodexOptions } from "../src/codexOptions";
+import type { FunctionTool } from "../src/functionTools";
 import { TurnFailedError } from "../src/index";
 import { Thread } from "../src/thread";
+import { codexExecPath } from "./testCodex";
 
-function fakeServer(resumeId: string | null = null, startup?: object, newId = "thread") {
+function fakeServer(
+  resumeId: string | null = null,
+  startup?: object,
+  newId = "thread",
+  startResult?: object,
+  options: CodexOptions = {},
+) {
   let deferTurnReply = false;
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
@@ -15,7 +24,7 @@ function fakeServer(resumeId: string | null = null, startup?: object, newId = "t
     stderr: new PassThrough(),
     kill: jest.fn(),
   });
-  const cli = new CodexCli({ codexPathOverride: "unused", env: {} });
+  const cli = new CodexCli({ codexPathOverride: codexExecPath, env: {}, ...options });
   const start = jest
     .spyOn(cli, "startAppServer")
     .mockReturnValue(child as unknown as ReturnType<CodexCli["startAppServer"]>);
@@ -37,7 +46,7 @@ function fakeServer(resumeId: string | null = null, startup?: object, newId = "t
     const { id } = request;
     if (id === "thread/read")
       receive({ id, result: { thread: { modelProvider: "openai", cwd: "/" } } });
-    if (id === "config/read") receive({ id, result: { config } });
+    if (id === "config/read") receive({ id, result: { config, layers: [] } });
     if (id === "thread/list" && history.length) {
       const index = Number(request.params.cursor ?? 0);
       const {
@@ -74,13 +83,14 @@ function fakeServer(resumeId: string | null = null, startup?: object, newId = "t
     }
     if (id === "turn/start" && !deferTurnReply) receive({ id, result: { turn } });
     if (id === "initialize") {
-      receive({ id, result: {} });
+      receive({ id, result: { codexHome: process.env.CODEX_HOME } });
       if (startup) receive(startup);
     }
     if (id === "thread/start" || id === "thread/resume") {
       if (id === "thread/resume" && resume.deferred) return;
       const thread = { id: request.params.threadId ?? newId };
-      receive({ id, result: id === "thread/resume" ? { thread, ...resume } : { thread } });
+      const result = id === "thread/resume" ? { thread, ...resume } : (startResult ?? { thread });
+      receive({ id, result });
     }
   });
   child.stdin.on("finish", () => setImmediate(() => child.emit("close", 0)));
@@ -115,6 +125,24 @@ function command(method: "item/started" | "item/completed", threadId = "thread",
   };
   return { method, params: { threadId, turnId: turn.id, item } };
 }
+
+it.each(["openai", "other"])(
+  "applies a catalog override only to its provider when resuming OpenAI (%s)",
+  async (provider) => {
+    const { child, config, receive, resume, thread } = fakeServer("thread");
+    config.model_providers = { [provider]: { model_catalog_url: "https://chatgpt.com/models" } };
+    resume.model = "remote-only-model";
+    try {
+      const { events } = await thread.runStreamed("Continue");
+      for await (const event of events) {
+        if (event.type === "thread.started") receive(completed);
+      }
+      expect(child.stdin.writableEnded).toBe(provider !== "openai");
+    } finally {
+      await thread.close();
+    }
+  },
+);
 
 async function leaveCommandRunning(server: ReturnType<typeof fakeServer>, signal?: AbortSignal) {
   const run = server.thread.run("Start", { signal });
@@ -182,31 +210,78 @@ it("keeps earlier commands when a parallel tool request arrives during an interr
   await server.thread.close();
 });
 
-it.each(["current", "other"])(
-  "keeps buffered Code Mode state only for the interrupted turn (%s)",
-  async (source) => {
-    const { thread, child, receive, start } = fakeServer();
-    const controller = new AbortController();
-    const { events } = await thread.runStreamed("Store a value", { signal: controller.signal });
-    await events.next();
-    receive(started);
-    for (let i = 0; i < 35; i++) receive({ method: "warning", params: { message: String(i) } });
-    expect(child.stdout.isPaused()).toBe(true);
-    const turnId = source === "current" ? turn.id : "other";
+function pauseStream(receive: (message: unknown) => void) {
+  for (let i = 0; i < 35; i++) receive({ method: "warning", params: { message: String(i) } });
+}
+
+it.each([
+  "Code Mode",
+  "command",
+  "short command",
+  "MCP",
+  "spawn",
+  "V2 spawn",
+  "other turn",
+  "other thread",
+])("keeps buffered tool state only for the interrupted turn (%s)", async (source) => {
+  const { thread, child, receive, start } = fakeServer();
+  const controller = new AbortController();
+  const { events } = await thread.runStreamed("Store a value", { signal: controller.signal });
+  await events.next();
+  receive(started);
+  pauseStream(receive);
+  expect(child.stdout.isPaused()).toBe(true);
+  const params = {
+    threadId: source === "other thread" ? "other" : "thread",
+    turnId: source === "other turn" ? "other" : turn.id,
+  };
+  if (source === "command" || source === "short command") {
+    receive(command("item/started"));
+    if (source === "short command") receive(command("item/completed"));
+    receive(commandResult);
+  } else if (source === "MCP") {
+    const item = { type: "mcpToolCall", id: "page", status: "completed" };
+    receive({ method: "item/completed", params: { ...params, item } });
+  } else if (source === "spawn") {
+    const item = { type: "collabAgentToolCall", tool: "spawnAgent", status: "completed" };
+    receive({ method: "item/completed", params: { ...params, item } });
+  } else if (source === "V2 spawn") {
+    const item = { type: "subAgentActivity", kind: "started", agentThreadId: "child" };
+    receive({ method: "item/started", params: { ...params, item } });
+  } else {
     const item = { type: "custom_tool_call", name: "exec", call_id: "cell" };
-    receive({ method: "rawResponseItem/completed", params: { threadId: "thread", turnId, item } });
+    receive({ method: "rawResponseItem/completed", params: { ...params, item } });
+  }
+  controller.abort();
+  receive({ id: "turn/interrupt", result: {} });
+  await expect(events.next()).rejects.toMatchObject({ name: "AbortError" });
+  const closed = source.startsWith("other") || source === "short command";
+  expect(child.stdin.writableEnded).toBe(closed);
+  if (!closed) {
+    const next = thread.run("Read the stored value");
+    await new Promise(setImmediate);
+    expect(start).toHaveBeenCalledTimes(1);
+    receive(completed);
+    await next;
+    await thread.close();
+  }
+});
+
+it.each([turn.id, "other"])(
+  "checks buffered commands against a late start reply (%s)",
+  async (id) => {
+    const { thread, child, receive, delayTurnReply } = fakeServer();
+    delayTurnReply();
+    const controller = new AbortController();
+    const { events } = await thread.runStreamed("Start", { signal: controller.signal });
+    await events.next();
+    receive(command("item/started"));
     controller.abort();
-    receive({ id: "turn/interrupt", result: {} });
+    receive(completed);
+    receive({ id: "turn/start", result: { turn: { ...turn, id } } });
     await expect(events.next()).rejects.toMatchObject({ name: "AbortError" });
-    expect(child.stdin.writableEnded).toBe(source !== "current");
-    if (source === "current") {
-      const next = thread.run("Read the stored value");
-      await new Promise(setImmediate);
-      expect(start).toHaveBeenCalledTimes(1);
-      receive(completed);
-      await next;
-      await thread.close();
-    }
+    expect(child.stdin.writableEnded).toBe(id !== turn.id);
+    await thread.close();
   },
 );
 
@@ -238,6 +313,71 @@ it("keeps a command when the turn finishes just ahead of the interrupt", async (
   expect(server.child.stdin.writableEnded).toBe(false);
   await server.thread.close();
 });
+
+it.each([
+  { reply: "success", status: "completed" },
+  { reply: "success", status: "interrupted" },
+  { reply: "success", status: "failed" },
+  { reply: "success", status: null },
+  { reply: "error", status: "completed" },
+  { reply: "error", status: null },
+])(
+  "checks resumed callbacks when interrupt $reply precedes turn status $status",
+  async ({ reply, status }) => {
+    const { thread, child, receive, delayTurnReply } = fakeServer("thread");
+    const execute = jest.fn(() => "found");
+    const tools = [
+      { name: "lookup", description: "Lookup", inputSchema: { type: "object" }, execute },
+    ];
+    const controller = new AbortController();
+    const { events } = await thread.runStreamed("Yield a cell", {
+      tools,
+      signal: controller.signal,
+    });
+    await events.next();
+    receive(started);
+    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
+    try {
+      controller.abort();
+      // App Server replies to pending interrupts before announcing the turn's outcome.
+      if (reply === "success") receive({ id: "turn/interrupt", result: {} });
+      else receive({ id: "turn/interrupt", error: { message: "no active turn" } });
+      await new Promise(setImmediate);
+      receive({ method: "turn/completed", params: { threadId: "other", turn } });
+      if (status)
+        receive({
+          method: "turn/completed",
+          params: { threadId: "thread", turn: { ...turn, status } },
+        });
+      else jest.advanceTimersByTime(2000);
+      await expect(events.next()).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      jest.useRealTimers();
+    }
+
+    const closed = reply === "error" && !status;
+    expect(child.stdin.writableEnded).toBe(closed);
+    if (closed) return;
+
+    delayTurnReply();
+    const next = thread.run("Wait", { tools });
+    await new Promise(setImmediate);
+    const nextTurn = { ...turn, id: "next" };
+    receive({ id: "turn/start", result: { turn: nextTurn } });
+    // Resumed cells identify the original turn on both the start and the request.
+    const callId = "exec-00000000-0000-4000-8000-000000000001";
+    const params = { threadId: "thread", turnId: turn.id };
+    const fields = { tool: "lookup", arguments: {}, namespace: null };
+    const item = { type: "dynamicToolCall", id: callId, status: "inProgress", ...fields };
+    receive({ method: "item/started", params: { ...params, item } });
+    receive({ id: 1, method: "item/tool/call", params: { ...params, ...fields, callId } });
+    await new Promise(setImmediate);
+    receive({ method: "turn/completed", params: { threadId: "thread", turn: nextTurn } });
+    await next;
+    await thread.close();
+    expect(execute).toHaveBeenCalledTimes(status === "completed" ? 1 : 0);
+  },
+);
 
 it.each(["abort", "break"])(
   "keeps prior commands on %s before the turn/start reply",
@@ -365,6 +505,88 @@ it.each(["early abort", "abort", "failure"])("keeps a command on first-turn %s",
   await poll;
   expect(server.start).toHaveBeenCalledTimes(1);
   await server.thread.close();
+});
+
+const isolatedThread = { id: "thread", ephemeral: true, environments: [] };
+const confirmation = { thread: isolatedThread, isolatedDynamicTools: true, instructionSources: [] };
+
+function isolatedServer(result: object) {
+  const server = fakeServer(null, undefined, "thread", result);
+  const thread = new Thread(server.cli, {
+    skipGitRepoCheck: true,
+    isolatedDynamicTools: { baseInstructions: "Read.", developerInstructions: "Be brief." },
+  });
+  return { ...server, thread };
+}
+
+it.each([
+  { ...confirmation, isolatedDynamicTools: undefined },
+  { ...confirmation, isolatedDynamicTools: false },
+  { ...confirmation, isolatedDynamicTools: "true" },
+  { ...confirmation, thread: { ...isolatedThread, ephemeral: false } },
+  { ...confirmation, thread: { ...isolatedThread, environments: null } },
+  { ...confirmation, thread: { ...isolatedThread, environments: [{ id: "local" }] } },
+  { ...confirmation, instructionSources: undefined },
+  { ...confirmation, instructionSources: ["AGENTS.md"] },
+])("withholds the isolated prompt on an unconfirmed start (%j)", async (result) => {
+  const { thread, requests } = isolatedServer(result);
+  const tools = [new Lookup("read")];
+  const { events } = await thread.runStreamed("Private prompt", { tools });
+  await expect(events.next()).rejects.toThrow("did not confirm isolatedDynamicTools");
+  expect(thread.id).toBeNull();
+  await expect(thread.run("Retry", { tools })).rejects.toThrow("Start a new thread");
+  expect(requests.map(({ method }) => method)).toEqual([
+    "initialize",
+    "initialized",
+    "thread/start",
+  ]);
+});
+
+it("withholds queued text and the isolated prompt when the server denies a tool", async () => {
+  const { thread, requests } = isolatedServer({ ...confirmation, dynamicToolRegistrations: [] });
+  thread.queueContext("Private context");
+  await expect(thread.run("Lookup", { tools: [new Lookup("read")] })).rejects.toThrow(
+    'App Server did not grant tool "lookup"',
+  );
+  expect(requests.map((r) => r.method)).not.toContain("turn/start");
+  expect(JSON.stringify(requests)).not.toContain("Private context");
+});
+
+it("claims an isolated job before checking the signal for queued text", async () => {
+  const { thread, requests } = isolatedServer(confirmation);
+  thread.queueContext("Private context");
+  const tools = [new Lookup("read")];
+  await expect(
+    thread.run("Lookup", {
+      tools,
+      get signal(): AbortSignal {
+        throw new Error("Signal unavailable");
+      },
+    }),
+  ).rejects.toThrow("Signal unavailable");
+  await expect(thread.run("Retry", { tools })).rejects.toThrow("Start a new thread");
+  expect(requests).toHaveLength(0);
+});
+
+it("does not keep the server or tools after a rejected isolated prompt", async () => {
+  const { thread, cli, child, delayTurnReply, receive, start } = isolatedServer(confirmation);
+  delayTurnReply();
+  const { events } = await thread.runStreamed("Too long", { tools: [new Lookup("original")] });
+  expect((await events.next()).value).toMatchObject({ type: "thread.started" });
+  receive({ id: "turn/start", error: { message: "too long" } });
+  // The server must close even while the reader is paused on thread.started.
+  expect(child.stdin.writableEnded).toBe(true);
+  await expect(events.next()).rejects.toThrow("too long");
+
+  // Another handle must ask a new server to resume, even on the same client.
+  const fresh = fakeServer();
+  start.mockImplementationOnce(fresh.start.getMockImplementation()!);
+  const resumed = new Thread(cli, { skipGitRepoCheck: true }, thread.id);
+  const next = await resumed.runStreamed("Resume", { tools: [new Lookup("different")] });
+  await next.events.next();
+  expect(fresh.requests.map((r) => r.method)).toContain("thread/resume");
+  fresh.receive(completed);
+  await next.events.return(undefined);
 });
 
 it("retries a rejected first prompt before the thread has a saved rollout", async () => {
@@ -705,6 +927,21 @@ it.each([true, false])("waits for exit at turn.completed (retained=%s)", async (
   await events.return(undefined);
 });
 
+it("releases the writer at turn.completed after close during a command", async () => {
+  const { thread, child, receive } = fakeServer();
+  const { events } = await thread.runStreamed("Start");
+  await events.next();
+  receive(command("item/started"));
+  expect((await events.next()).value).toMatchObject({ type: "item.started" });
+  await thread.close();
+
+  const closed = once(child, "close");
+  receive(completed);
+  expect((await events.next()).value).toMatchObject({ type: "turn.completed" });
+  expect(child.stdin.writableEnded).toBe(true);
+  await closed;
+});
+
 it.each(["same handle", "new handle"])(
   "waits for the previous writer on immediate follow-up with the %s",
   async (handle) => {
@@ -914,6 +1151,112 @@ it.each([undefined, "1.2.3-alpha.4"])("initializes with SDK build version %s", a
     if (previous) Object.defineProperty(globalThis, key, previous);
     else Reflect.deleteProperty(globalThis, key);
   }
+});
+
+it("rejects confirmation on an isolated job before launch and consumes its one attempt", async () => {
+  const { thread, start } = isolatedServer(confirmation);
+  const tools = [new Lookup("read")];
+  const confirm = jest.fn(() => true);
+  thread.queueContext("Private context");
+  const { events } = await thread.runStreamed("Lookup", { tools, toolConfirmation: { confirm } });
+  await expect(events.next()).rejects.toThrow("isolatedDynamicTools");
+  await expect(thread.run("Retry", { tools })).rejects.toThrow("Start a new thread");
+  expect(start).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+});
+
+it("consumes the isolated attempt when reading confirmation options fails", async () => {
+  const { thread, start } = isolatedServer(confirmation);
+  const { events } = await thread.runStreamed("Lookup", {
+    get toolConfirmation(): never {
+      throw new Error("Confirmation unavailable");
+    },
+  });
+  await expect(events.next()).rejects.toThrow("Confirmation unavailable");
+  await expect(thread.run("Retry", { tools: [new Lookup("read")] })).rejects.toThrow(
+    "Start a new thread",
+  );
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("rejects host functions that could look like built-ins in a confirmation prompt", async () => {
+  const { thread, start } = fakeServer();
+  await expect(
+    thread.run("test", {
+      tools: [
+        {
+          name: "Bash",
+          description: "Host action",
+          inputSchema: { type: "object", properties: { command: { type: "string" } } },
+          execute: () => "done",
+        },
+      ],
+      toolConfirmation: { confirm: () => true },
+    }),
+  ).rejects.toThrow("host functions");
+  expect(start).not.toHaveBeenCalled();
+});
+
+it.each(["paired", "unsupported", "delayed", "changed"] as const)(
+  "withholds confirmation access when remote control is %s",
+  async (mode) => {
+    const { child, thread, requests, receive } = fakeServer();
+    const disabled = { status: "disabled", environmentId: null };
+    const paired = { ...disabled, environmentId: "remote" };
+    child.stdin.on("data", (data: Buffer) => {
+      const { id } = JSON.parse(data.toString());
+      if (id === "remoteControl/status/read")
+        receive({ id, result: mode === "paired" ? paired : disabled });
+      if (id === "remoteControl/disable") {
+        if (mode === "unsupported") receive({ id, error: { message: "unsupported" } });
+        else if (mode === "delayed") receive({ id, result: paired });
+        else {
+          receive({ id, result: disabled });
+          receive({ method: "remoteControl/status/changed", params: paired });
+        }
+      }
+    });
+    await expect(thread.run("test", { toolConfirmation: { confirm: () => true } })).rejects.toThrow(
+      /remote control|unsupported/,
+    );
+    const disable = requests.filter((r) => r.method === "remoteControl/disable");
+    expect(disable.map((r) => r.params)).toEqual(mode === "paired" ? [] : [{ ephemeral: true }]);
+    expect(requests.some((r) => r.method === "thread/start")).toBe(false);
+  },
+);
+
+it.each([{ network: { enabled: true } }, {}])(
+  "withholds registration if managed proxy policy is enabled or unknown (%j)",
+  async (requirements) => {
+    const { child, thread, requests, receive, config } = fakeServer();
+    config.agents = { enabled: false };
+    child.stdin.on("data", (data: Buffer) => {
+      const { id } = JSON.parse(data.toString());
+      if (id === "remoteControl/status/read" || id === "remoteControl/disable")
+        receive({ id, result: { status: "disabled", environmentId: null } });
+      if (id === "configRequirements/read") receive({ id, result: { requirements } });
+      if (id === "experimentalFeature/list")
+        receive({ id, error: { message: "unexpected feature query" } });
+    });
+    await expect(thread.run("test", { toolConfirmation: { confirm: () => true } })).rejects.toThrow(
+      "without a managed proxy",
+    );
+    expect(requests.some((r) => r.method === "thread/start")).toBe(false);
+  },
+);
+
+it("refuses remote control even before the initialize response", async () => {
+  const { thread, requests, receive, child } = fakeServer();
+  child.stdin.prependOnceListener("data", () => {
+    receive({
+      method: "remoteControl/status/changed",
+      params: { status: "connecting", environmentId: null },
+    });
+  });
+  await expect(thread.run("test", { toolConfirmation: { confirm: () => true } })).rejects.toThrow(
+    "remote control",
+  );
+  expect(requests.map((request) => request.method)).toEqual(["initialize"]);
 });
 
 it("delivers startup warnings after thread.started and before the first turn", async () => {
@@ -1335,6 +1678,21 @@ it("delivers turn.failed before rejecting the next read even if the server exits
   expect((await events.next()).value).toEqual({ type: "turn.failed", error });
   await expect(events.next()).rejects.toThrow(error.message);
   expect((await events.next()).done).toBe(true);
+});
+
+it("preserves the receiver of a notification method", async () => {
+  const { thread, receive } = fakeServer();
+  const options = {
+    count: 0,
+    onNotification() {
+      this.count++;
+    },
+  };
+  const run = thread.run("Hello", options);
+  await new Promise(setImmediate);
+  receive(completed);
+  await run;
+  expect(options.count).toBe(1);
 });
 
 it.each(["unauthorized", "usageLimitExceeded", { httpConnectionFailed: { httpStatusCode: 401 } }])(
@@ -1827,17 +2185,22 @@ it("keeps exact numeric IDs distinct from strings in host arguments and MCP resu
 
 const waitCases = [
   "wait",
+  "buffered",
   "omitted",
   "ambiguous",
   "terminated",
   "functions.exec",
   "functions.wait",
   "early",
+  "early parallel",
+  "early parallel cancelled",
   "early terminated",
   "early cancelled",
   "early failure",
   "no wait",
   "resumed",
+  "resumed buffered",
+  "resumed interrupted",
   "resumed omitted",
   "resumed disabled at origin",
 ] as const;
@@ -1866,14 +2229,25 @@ it.each(waitCases)(
     }
     for (const cell of ["1", "2"]) {
       const id = "turn-" + cell;
-      const run = thread.run("Start", {
+      const options = {
         tools:
           mode === "resumed disabled at origin" && cell === "1"
             ? []
             : [{ ...tool, execute: original }],
-      });
+      };
+      const buffered =
+        cell === "1" && (mode.endsWith("buffered") || mode === "resumed interrupted");
+      const events = buffered ? (await thread.runStreamed("Start", options)).events : undefined;
+      const run = events ? events.next() : thread.run("Start", options);
       await new Promise(setImmediate);
       receive({ id: "turn/start", result: { turn: { ...turn, id } } });
+      if (events) {
+        receive({
+          method: "turn/started",
+          params: { threadId, turn: { ...started.params.turn, id } },
+        });
+        pauseStream(receive);
+      }
       const cells = mode === "ambiguous" && cell === "1" ? ["1", "3"] : [cell];
       for (const call_id of cells) {
         raw(id, {
@@ -1888,8 +2262,19 @@ it.each(waitCases)(
           output: "Script running with cell ID " + call_id + "\nWall time 0.1 seconds\nOutput:\n",
         });
       }
-      complete(id);
+      if (events && mode === "resumed interrupted") {
+        receive({
+          method: "turn/completed",
+          params: { threadId, turn: { ...turn, id, status: "interrupted" } },
+        });
+      } else complete(id);
       await run;
+      if (events) {
+        const stopped = events.return(undefined);
+        await new Promise(setImmediate);
+        receive({ id: "turn/interrupt", error: { message: "no active turn" } });
+        await stopped;
+      }
     }
 
     const next = thread.run("Wait", {
@@ -1924,6 +2309,37 @@ it.each(waitCases)(
       });
     const finish = (call_id: string, output: string) =>
       raw("next", { type: "function_call_output", call_id, output });
+    if (mode === "early parallel" || mode === "early parallel cancelled") {
+      const cancel = call(7);
+      call(8, "turn-2", 8, "turn-2");
+      wait("2");
+      // A malformed wait for the other cell must leave its request pending.
+      raw("next", {
+        type: "function_call",
+        name: "wait",
+        call_id: "bad",
+        arguments: '{"cell_id":"1","yield_time_ms":-1}',
+      });
+      await new Promise(setImmediate);
+      expect(current).toHaveBeenCalledTimes(1);
+      finish("bad", "failed to parse function arguments");
+      expect(current).toHaveBeenCalledWith({ id: 8 }, expect.anything());
+      if (mode === "early parallel cancelled") cancel();
+      wait("1");
+      await new Promise(setImmediate);
+      complete("next");
+      await next;
+      await thread.close();
+      expect(original).not.toHaveBeenCalled();
+      expect(current).toHaveBeenCalledTimes(mode === "early parallel" ? 2 : 1);
+      expect(requests.slice(-2)).toMatchObject([
+        { id: 8, result: { success: true } },
+        mode === "early parallel"
+          ? { id: 7, result: { success: true } }
+          : { id: 7, error: { code: -32602 } },
+      ]);
+      return;
+    }
     if (mode.startsWith("early") || mode === "no wait") {
       const cancel = call(7);
       if (mode === "early cancelled") cancel();
@@ -2009,7 +2425,11 @@ it.each(waitCases)(
     await next;
     await thread.close();
     expect(original).not.toHaveBeenCalled();
-    const accepted = mode === "wait" || mode === "resumed" || mode.startsWith("functions.");
+    const accepted =
+      mode === "wait" ||
+      mode === "resumed" ||
+      mode.startsWith("functions.") ||
+      mode.endsWith("buffered");
     expect(current).toHaveBeenCalledTimes(accepted ? 1 : 0);
     if (accepted) {
       expect(current).toHaveBeenCalledWith({ id: 4 }, expect.anything());
@@ -2065,6 +2485,114 @@ it("routes concurrent tool replies by request ID and ignores late calls", async 
   expect((await events.next()).value.type).toBe("turn.completed");
   await events.next();
   expect(execute).toHaveBeenCalledTimes(2);
+});
+
+function queuedToolServer() {
+  const server = fakeServer(null, undefined, "thread", undefined, {
+    toolConcurrency: "read-write",
+  });
+  const started: string[] = [];
+  const pending = new Map<string, { signal: AbortSignal; finish: (value: string) => void }>();
+  const write: FunctionTool = {
+    name: "write",
+    description: "Update the value",
+    inputSchema: { type: "object" },
+    execute(_, { callId, signal }) {
+      started.push(callId);
+      if (callId === "failure") throw new Error("private");
+      return new Promise<string>((finish) => pending.set(callId, { signal, finish }));
+    },
+  };
+  const read = { ...write, name: "read", description: "Read the value", readOnly: true };
+  return { ...server, started, pending, read, write };
+}
+
+function toolCall(tool: string, callId: string) {
+  return {
+    id: callId,
+    method: "item/tool/call",
+    params: { threadId: "thread", turnId: turn.id, tool, callId, arguments: {} },
+  };
+}
+
+it("admits consecutive readers together but never skips a queued writer", async () => {
+  const { thread, receive, requests, started, pending, read, write } = queuedToolServer();
+  const { events } = await thread.runStreamed("Update", { tools: [read, write] });
+  await events.next();
+  receive(toolCall("read", "one"));
+  receive(toolCall("read", "two"));
+  receive(toolCall("write", "failure"));
+  receive(toolCall("write", "update"));
+  receive(toolCall("read", "last"));
+  await new Promise(setImmediate);
+  expect(started).toEqual(["one", "two"]);
+  pending.get("two")!.finish("2");
+  await new Promise(setImmediate);
+  expect(started).toEqual(["one", "two"]);
+  pending.get("one")!.finish("1");
+  await new Promise(setImmediate);
+  expect(started).toEqual(["one", "two", "failure", "update"]);
+  pending.get("update")!.finish("updated");
+  await new Promise(setImmediate);
+  expect(started.at(-1)).toBe("last");
+  pending.get("last")!.finish("3");
+  await new Promise(setImmediate);
+  expect(requests.filter((r) => !r.method)).toMatchObject([
+    { id: "two", result: { contentItems: [{ text: "2" }] } },
+    { id: "one", result: { contentItems: [{ text: "1" }] } },
+    { id: "failure", result: { success: false, contentItems: [{ text: "Tool failed" }] } },
+    { id: "update", result: { contentItems: [{ text: "updated" }] } },
+    { id: "last", result: { contentItems: [{ text: "3" }] } },
+  ]);
+  await events.return(undefined);
+});
+
+it("drops a cancelled waiter but holds a running callback's slot across threads", async () => {
+  const { cli, thread, receive, start, started, pending, read, write } = queuedToolServer();
+  const { events } = await thread.runStreamed("Read", { tools: [read, write] });
+  await events.next();
+  receive(toolCall("read", "running"));
+  receive(toolCall("write", "cancelled"));
+  receive(toolCall("read", "other"));
+  await new Promise(setImmediate);
+  expect(started).toEqual(["running"]);
+  receive({
+    method: "item/completed",
+    params: {
+      threadId: "thread",
+      turnId: turn.id,
+      item: { type: "dynamicToolCall", id: "cancelled", tool: "write", status: "failed" },
+    },
+  });
+  await new Promise(setImmediate);
+  expect(started).toEqual(["running", "other"]);
+  pending.get("other")!.finish("done");
+  receive(toolCall("write", "abandoned"));
+  receive(toolCall("read", "abandoned-read"));
+  await new Promise(setImmediate);
+  await events.return(undefined);
+  expect(pending.get("running")!.signal.aborted).toBe(true);
+
+  const next = fakeServer();
+  start.mockImplementationOnce(next.start.getMockImplementation()!);
+  const resumed = new Thread(cli, { skipGitRepoCheck: true }, thread.id);
+  // The thread remembers schemas, but only the current callback can opt into sharing.
+  const second = await resumed.runStreamed("Write", {
+    tools: [{ ...read, readOnly: false }, write],
+  });
+  await second.events.next();
+  next.receive(toolCall("read", "first"));
+  next.receive(toolCall("write", "second"));
+  await new Promise(setImmediate);
+  expect(started).toEqual(["running", "other"]);
+  pending.get("running")!.finish("late");
+  await new Promise(setImmediate);
+  expect(started).toEqual(["running", "other", "first"]);
+  pending.get("first")!.finish("ok");
+  await new Promise(setImmediate);
+  expect(started.at(-1)).toBe("second");
+  pending.get("second")!.finish("ok");
+  await second.events.return(undefined);
 });
 
 it("never invokes a tool cancelled before the turn/start reply", async () => {
