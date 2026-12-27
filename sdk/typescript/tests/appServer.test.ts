@@ -1275,6 +1275,27 @@ it("delivers startup warnings after thread.started and before the first turn", a
   expect((await events.next()).done).toBe(true);
 });
 
+it("exposes the page URL and results on streamed web searches", async () => {
+  const { thread, receive } = fakeServer();
+  const { events } = await thread.runStreamed("Open the page");
+  await events.next();
+  const url = "https://example.com/docs";
+  const results = [{ title: "Docs" }];
+  const action = { type: "openPage", url };
+  const item = { type: "webSearch", id: "search", query: url, action, results };
+  receive({ method: "item/completed", params: { threadId: "thread", turnId: turn.id, item } });
+  receive(completed);
+
+  const pages = [];
+  for await (const event of events) {
+    if (event.type !== "item.completed" || event.item.type !== "web_search") continue;
+    if (event.item.action?.type === "open_page") {
+      pages.push({ url: event.item.action.url, results: event.item.results });
+    }
+  }
+  expect(pages).toEqual([{ url, results }]);
+});
+
 it("pauses a slow reader's stream and drains every item in order", async () => {
   const { thread, child, receive } = fakeServer();
   const { events } = await thread.runStreamed("Hello");
@@ -2143,6 +2164,52 @@ it("collects automatic goal continuations under the original prompt", async () =
     finalResponse: "t2",
     items: [{ text: "t1" }, { text: "t2" }],
   });
+});
+
+it("supports undefined checks on command and MCP items without changing raw notifications", async () => {
+  const { thread, receive } = fakeServer();
+  const notifications: unknown[] = [];
+  const run = thread.run("Check the order", {
+    onNotification({ method, params }) {
+      if (method === "item/completed") notifications.push(params.item);
+    },
+  });
+  await new Promise(setImmediate);
+  const call = { type: "mcpToolCall", server: "orders", tool: "list", arguments: {} };
+  const items = [
+    { type: "commandExecution", id: "a", command: "ls", status: "failed", exitCode: null },
+    { type: "commandExecution", id: "b", command: "ls", status: "completed", exitCode: 0 },
+    {
+      ...call,
+      id: "c",
+      status: "failed",
+      result: { content: [{ type: "text", text: "No access" }], structuredContent: null },
+      error: null,
+    },
+    { ...call, id: "d", status: "failed", result: null, error: { message: "Retry" } },
+  ];
+  for (const item of items) {
+    receive({ method: "item/completed", params: { threadId: "thread", turnId: turn.id, item } });
+  }
+  receive(completed);
+  const result = await run;
+  await thread.close();
+  expect(notifications).toEqual(items);
+
+  // Existing strict TypeScript consumers narrow the optional fields with !== undefined.
+  const values = [];
+  for (const item of result.items) {
+    if (item.type === "command_execution" && item.exit_code !== undefined) {
+      values.push(item.exit_code.toFixed(0));
+    } else if (item.type === "mcp_tool_call") {
+      if (item.result !== undefined) values.push(item.result.content.length);
+      if (item.error !== undefined) values.push(item.error.message);
+    }
+  }
+  expect(values).toEqual(["0", 1, "Retry"]);
+  expect(result.items[0]).not.toHaveProperty("exit_code");
+  expect(result.items[2]).not.toHaveProperty("error");
+  expect(result.items[3]).not.toHaveProperty("result");
 });
 
 it("keeps exact numeric IDs distinct from strings in host arguments and MCP results", async () => {

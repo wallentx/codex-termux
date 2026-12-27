@@ -1,5 +1,8 @@
 // based on item types from codex-rs/exec/src/exec_events.rs
 
+import type { JsonValue } from "../../../codex-rs/app-server-protocol/schema/typescript/serde_json/JsonValue";
+import type { WebSearchAction } from "../../../codex-rs/app-server-protocol/schema/typescript/WebSearchAction";
+
 /** The status of a command execution. */
 export type CommandExecutionStatus = "in_progress" | "completed" | "failed";
 
@@ -11,8 +14,8 @@ export type CommandExecutionItem = {
   command: string;
   /** Aggregated stdout and stderr captured while the command was running. */
   aggregated_output: string;
-  /** Exit code of the command, or null if no exit code is available. */
-  exit_code?: number | null;
+  /** Exit code of the command, omitted when unavailable. */
+  exit_code?: number;
   /** Current status of the command execution. */
   status: CommandExecutionStatus;
 };
@@ -102,16 +105,16 @@ export type McpToolCallItem = {
   arguments: unknown;
   /** Latest task status message on `item.updated` events. */
   progress?: string;
-  /** Result payload for a successful call, otherwise null. */
+  /** Result payload when the MCP server returns one, including tool errors. */
   result?: {
     content: McpContentBlock[];
     _meta?: unknown;
     structured_content: unknown;
-  } | null;
-  /** Error message for a failed call, otherwise null. */
+  };
+  /** Error details when the server reports a failure. */
   error?: {
     message: string;
-  } | null;
+  };
   /** Current status of the tool invocation. */
   status: McpToolCallStatus;
 };
@@ -193,6 +196,10 @@ export type WebSearchItem = {
    */
   call_id?: string;
   query: string;
+  /** The operation Codex performed. Older CLIs may omit it. */
+  action?: WebSearchAction;
+  /** Raw JSON results when the search returns them. */
+  results?: JsonValue[];
 };
 
 /** Describes a non-fatal error surfaced as an item. */
@@ -233,6 +240,8 @@ export type ThreadItem =
   | {
       id: string;
       type: "sub_agent_activity";
+      /** The agent identified by the parent notification, when available. */
+      agent_thread_id?: string;
       /** Spawns use collab_tool_call. A child can complete without a new tool call. */
       kind: "interacted" | "interrupted" | "completed";
     }

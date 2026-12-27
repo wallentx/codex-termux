@@ -358,7 +358,7 @@ function mapItem(raw: ServerItem, makeId: () => string): ExecItem | undefined {
         type: "command_execution",
         command: raw.command,
         aggregated_output: raw.aggregatedOutput ?? "",
-        exit_code: raw.exitCode ?? null,
+        ...(raw.exitCode != null && { exit_code: raw.exitCode }),
         status: raw.status === "inProgress" ? "in_progress" : raw.status,
       };
     case "fileChange":
@@ -386,14 +386,14 @@ function mapItem(raw: ServerItem, makeId: () => string): ExecItem | undefined {
         server,
         tool,
         arguments: raw.arguments,
-        result: result
-          ? {
-              content: result.content as NonNullable<McpToolCallItem["result"]>["content"],
-              structured_content: result.structuredContent,
-              ...(result._meta != null && { _meta: result._meta }),
-            }
-          : null,
-        error: error ? { message: error.message } : null,
+        ...(result && {
+          result: {
+            content: result.content as NonNullable<McpToolCallItem["result"]>["content"],
+            structured_content: result.structuredContent,
+            ...(result._meta != null && { _meta: result._meta }),
+          },
+        }),
+        ...(error && { error: { message: error.message } }),
         status: raw.status === "inProgress" ? "in_progress" : raw.status,
       };
     }
@@ -425,7 +425,11 @@ function mapItem(raw: ServerItem, makeId: () => string): ExecItem | undefined {
     }
     case "webSearch": {
       const { action } = raw;
-      const fields = {
+      return {
+        id: makeId(),
+        type: "web_search",
+        call_id: raw.id,
+        query: raw.query,
         action: action
           ? {
               type:
@@ -441,7 +445,6 @@ function mapItem(raw: ServerItem, makeId: () => string): ExecItem | undefined {
           : { type: "other" },
         ...(raw.results && { results: raw.results }),
       };
-      return { id: makeId(), type: "web_search", call_id: raw.id, query: raw.query, ...fields };
     }
     case "dynamicToolCall":
       return { id: makeId(), type: "tool_call", tool: toolName(raw.namespace, raw.tool) };
@@ -460,7 +463,13 @@ function mapItem(raw: ServerItem, makeId: () => string): ExecItem | undefined {
     case "hookPrompt":
       return { id: makeId(), type: "hook_prompt" };
     case "subAgentActivity":
-      if (raw.kind !== "started")
-        return { id: makeId(), type: "sub_agent_activity", kind: raw.kind };
+      if (raw.kind !== "started") {
+        return {
+          id: makeId(),
+          type: "sub_agent_activity",
+          kind: raw.kind,
+          ...(raw.agentThreadId && { agent_thread_id: raw.agentThreadId }),
+        };
+      }
   }
 }

@@ -63,6 +63,16 @@ it.each([null, true, "schema", []])(
   },
 );
 
+it.each([undefined, null, true, "schema", []])(
+  "rejects an output schema that serializes to %j",
+  async (value) => {
+    const outputSchema = { toJSON: () => value };
+    await expect(appServerOptions("hello", {}, { outputSchema })).rejects.toThrow(
+      "outputSchema must be a plain JSON object",
+    );
+  },
+);
+
 it.each([undefined, "read-only", "workspace-write"] as const)(
   "keeps relative image labels private and accepts images alone (%s)",
   async (sandboxMode) => {
@@ -77,6 +87,13 @@ it.each([undefined, "read-only", "workspace-write"] as const)(
   },
 );
 
+it("treats NEXT LINE as whitespace and keeps a second leading BOM", async () => {
+  const options = { skipGitRepoCheck: true };
+  await expect(appServerOptions("\u0085", options, {})).rejects.toThrow("No prompt");
+  const { turnParams } = await appServerOptions("\uFEFF\uFEFF", options, {});
+  expect(turnParams().input).toEqual([{ type: "text", text: "\uFEFF", text_elements: [] }]);
+});
+
 it("allows blank captions only with a local image", async () => {
   const options = { skipGitRepoCheck: true };
   const image = { type: "local_image", path: "photo.png" } as const;
@@ -85,6 +102,7 @@ it("allows blank captions only with a local image", async () => {
   for (const input of [
     [empty, image],
     [image, space],
+    [image, { type: "text" as const, text: " \u0085\n" }],
   ]) {
     const { turnParams } = await appServerOptions(input, options, {});
     expect(turnParams().input).toEqual([{ type: "localImage", path: "photo.png" }]);

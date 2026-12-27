@@ -76,12 +76,14 @@ EXPECTED_ROOT_EXPORTS = [
 EXPECTED_TYPES_EXPORTS = [
     "Account",
     "AccountLoginCompletedNotification",
+    "AgentMessageDeltaNotification",
     "ApprovalsReviewer",
     "AskForApproval",
     "CancelLoginAccountResponse",
     "CancelLoginAccountStatus",
     "GetAccountResponse",
     "InitializeResponse",
+    "ItemCompletedNotification",
     "JsonObject",
     "ModelListResponse",
     "Notification",
@@ -105,6 +107,9 @@ EXPECTED_TYPES_EXPORTS = [
     "ThreadStartSource",
     "ThreadTokenUsage",
     "ThreadTokenUsageUpdatedNotification",
+    "ToolRequestUserInputOption",
+    "ToolRequestUserInputParams",
+    "ToolRequestUserInputQuestion",
     "Turn",
     "TurnCompletedNotification",
     "TurnError",
@@ -131,7 +136,7 @@ def _keyword_default(fn: object, name: str) -> object:
 
 def _assert_no_any_annotations(fn: object) -> None:
     """Reject loose annotations on public wrapper methods."""
-    signature = inspect.signature(fn)
+    signature = inspect.signature(fn, eval_str=True)
     for param in signature.parameters.values():
         if param.annotation is Any:
             raise AssertionError(f"{fn} has public parameter typed as Any: {param.name}")
