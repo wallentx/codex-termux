@@ -33,6 +33,28 @@ Call `run()` repeatedly on the same `Thread` instance to continue that conversat
 const nextTurn = await thread.run("Implement the fix");
 ```
 
+### Queue context for the next prompt
+
+Use `thread.queueContext(text)` to collect parts of a prompt from the user without starting a turn.
+The SDK sends the entries and the question as one user message, separated by blank lines.
+Only queue text you trust as user instructions. For example, a command in a web page or a build
+log would have the same authority as the user's question. Return that content from a tool instead.
+
+```typescript
+thread.queueContext("Our package supports Node.js 18.");
+thread.queueContext("We publish ES modules.");
+const answer = await thread.run("How should we load a JSON file?");
+console.log(answer.finalResponse);
+```
+
+The queue lives in memory on this `Thread` instance. Calling `queueContext()` leaves the saved
+conversation unchanged. A separate `resumeThread()` call starts with an empty queue. Once sent,
+the combined message can appear in saved conversation history.
+
+- `run()` takes the queue immediately. `runStreamed()` takes it on the first read of `events`. An unread stream or an already-aborted signal leaves it pending.
+- If calls overlap, the first to start takes all pending text. Text queued after that goes to the next turn. Await each turn before starting another to keep the conversation in order.
+- Once a turn takes the text, the SDK never requeues it, even if setup fails, the turn is cancelled, or you stop reading the stream early.
+
 ### Commands that run across turns
 
 If a command keeps running after it returns a session ID, the SDK can keep its server
@@ -41,9 +63,12 @@ open for later input or unread output. Use the same `Thread` or resume its ID on
 the final `turn.completed` event. A new client or a change to the launch settings starts a
 new server and cannot restore the process.
 
-Call `close()` on the last handle you used. Dropping a handle can leave its server running
-while the client is alive. Closing the handle stops remaining commands and releases the
-server even if the command has already exited. You can still resume the saved conversation.
+A resumed thread can also keep its server open to preserve Code Mode values, even after
+a text-only turn. Before you switch clients, call `close()` on the last handle you used.
+The new client can resume the saved conversation but cannot recover values stored in memory.
+
+Dropping a handle can leave its server running while the client is alive. Closing the handle
+stops remaining commands and releases the server even if the command has already exited.
 To cancel an active turn, pass an `AbortSignal` to `run()` or `runStreamed()` and abort it.
 
 ```typescript
@@ -102,8 +127,8 @@ Depending on the model's tool settings, Codex can call `quantity` directly or ru
 `text(2 * Number(await tools.quantity({ item: "bolts" })))` in Code Mode. The script receives the
 string before it continues. A callback can also return a promise for a string.
 
-App Server saves the tool names, descriptions and schemas with the thread. Start a new thread to
-change them. On each later turn, including after `resumeThread()`, pass the definitions and callbacks
+For saved threads, App Server stores the tool names, descriptions and schemas. Start a new thread
+to change them. On each later turn, including after `resumeThread()`, pass the definitions and callbacks
 you want to enable again. App Server restores the original definitions by name. It can still show an
 omitted tool to the model, but a call to that tool fails without running a previous callback.
 
@@ -111,8 +136,8 @@ When resuming a thread, the SDK asks App Server to route the functions you suppl
 connection. If the server reports that it cannot grant a requested function, the SDK rejects
 the turn before sending your prompt. Older servers may omit the list of granted functions.
 
-The `Codex` client remembers each thread ID and its original tool definitions, even when
-the thread started without tools. It never saves callbacks. A new client cannot read saved
+The `Codex` client remembers each saved thread ID and its original tool definitions, even
+when the thread started without tools. It never saves callbacks. A new client cannot read saved
 schemas. Keep the original definitions with the saved thread ID.
 
 After a resume, App Server can ask for a tool on behalf of a cell from an earlier turn.
@@ -124,6 +149,71 @@ Callbacks run in your Node process with your application's permissions. Validate
 authorize side effects. Several calls can run concurrently. Use the second argument,
 `{ callId, signal }`, to identify a call and cancel pending work. If a callback throws, the model
 receives a generic tool failure and can continue the turn.
+
+#### Share reads and serialize writes
+
+By default, the SDK starts each function as its call arrives. If callbacks share mutable data,
+set `toolConcurrency: "read-write"` on the `Codex` client. Mark a function `readOnly: true` only if
+it's safe to run alongside other readers. The SDK runs every other function exclusively.
+
+The SDK checks which turn or Code Mode cell a call belongs to before it queues the call.
+Calls start in queue order across all threads on the same client. Two reads can overlap.
+A write waits for both reads to finish, and a later read waits for the write. Separate clients,
+built-in tools and MCP servers don't share this queue. The model decides which calls to make
+and when.
+
+Cancellation skips queued calls and signals running callbacks. The SDK waits for a running
+callback's promise to settle before granting conflicting access, even if the turn has ended.
+Await all work that touches the shared data before returning from `execute`. A callback that
+never settles can block later calls. For example, a writer that awaits another turn on the
+same client can deadlock if that turn needs a function tool.
+
+The [inventory example](samples/tool_concurrency.ts) reads and updates a stock count in memory.
+To run it from `sdk/typescript`, sign in with the Codex CLI and use Node.js 24.
+
+```bash
+pnpm build
+CODEX_EXECUTABLE=codex node samples/tool_concurrency.ts
+```
+
+### Limiting a job to your app's functions (experimental)
+
+Use `isolatedDynamicTools` when a job should call only the functions you supply. For example, an
+inventory assistant can check stock without access to shell commands, web search or MCP servers.
+Codex starts a temporary thread with no environments and uses your explicit base and developer
+instructions instead of loading local instructions.
+
+This example uses the `quantity` function above.
+
+```typescript
+const job = codex.startThread({
+  isolatedDynamicTools: {
+    baseInstructions: "Answer inventory questions using the quantity function.",
+    developerInstructions: "Report the available quantity in one sentence.",
+  },
+});
+const result = await job.run("How many bolts are available?", { tools: [quantity] });
+console.log(result.finalResponse);
+```
+
+Supply both nonblank instructions and at least one standalone function. The SDK rejects namespaces
+and deferred functions before launching the CLI. Use text input. Omit extra directories,
+full access and options that enable networking or web search. The SDK sends instructions and tool
+definitions at startup. Before sending the prompt, it checks that App Server confirmed isolation,
+marked the thread as ephemeral and reported no environments or instruction files. If any check
+fails, the SDK stops the job.
+
+Each job allows one attempt. Calling `run()` or reading the first event from `runStreamed()` uses
+that attempt, even if it fails. Start a new job to retry. You can't resume the thread or delegate a
+review. The tool restriction applies to Codex. Your callbacks still run with your app's permissions.
+
+To run the [complete sample](samples/isolated_dynamic_tools.ts) from `sdk/typescript`, use Node.js
+24 and a signed-in Codex CLI on your `PATH`.
+
+```bash
+pnpm build
+CODEX_EXECUTABLE="$(command -v codex)" node samples/isolated_dynamic_tools.ts
+```
 
 ### Streaming responses
 
@@ -168,6 +258,150 @@ The callback reports token usage, goal updates, hooks, approval reviews, and mod
 the requested turn and its automatic goal continuations. It skips notifications without a matching
 turn ID, including hooks that run outside a turn. Raw model responses and account events stay
 out of the callback. The regular SDK events still arrive through `runStreamed()`.
+
+### Confirming tool calls in the host app (experimental)
+
+Use `toolConfirmation` to ask the user about a proposal before a trusted `PreToolUse` hook
+returns. Only `true` lets Codex continue its normal checks. The callback cannot grant sandbox
+permissions, answer native approvals or change the proposal.
+
+Start a fresh, read-only thread with sandbox network access disabled for each run.
+Use this option only where the active approvals reviewer is `user`. Automatic review
+could approve an escalation outside the host.
+This option uses an ephemeral thread on Linux and requires direct loopback networking.
+The SDK checks the active sandbox, reviewer and managed network policy. It needs an
+unfiltered Linux `/proc` to verify that the App Server child owns each connection and has
+no listening TCP sockets that could forward requests. It issues one MCP session ID after
+that check and requires direct tool discovery before sending the prompt.
+
+Use a dedicated `CODEX_HOME` with mode `0700` and an absolute path. Isolate the executable,
+home, configuration, state database and their parent directories from untrusted writers,
+including processes left running by earlier tools. File permissions alone cannot isolate
+processes running under the same account. Keep the configuration stable across launches.
+Use a state database that has never been paired for remote control. Do not use proxies,
+shared state or a `CODEX_HOME/.env` file. The SDK keeps remote control disabled for the
+private child without changing the saved preference. Other SDK calls keep their existing behavior.
+
+In this dedicated home's `config.toml`, set the following options. Keep your existing security
+rules and approval policy. Do not register an MCP server named `sdk_confirmation`.
+
+```toml
+[features]
+plugins = false
+multi_agent_v2 = false
+
+[agents]
+enabled = false
+```
+
+Save the following as `hooks.json` in the same home. Review and trust this exact hook with
+`/hooks` in Codex. The SDK checks the hook's native trust and configuration hash before
+starting the thread and again before starting the turn. It rejects other hooks, including
+ones that could change a proposal after the user sees it.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "sdk_confirmation",
+            "tool": "confirm",
+            "input": {
+              "session_id": "${session_id}",
+              "turn_id": "${turn_id}",
+              "tool_use_id": "${tool_use_id}",
+              "cwd": "${cwd}",
+              "tool_name": "${tool_name}",
+              "tool_input": "${tool_input}"
+            },
+            "onFailure": "block",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The app supplies the confirmation UI. This example declines overlapping prompts and asks for
+a different code each time so a late answer cannot approve the next call. Treat all proposal
+and model text as untrusted and dismiss the prompt when the signal aborts.
+
+```typescript
+import { randomInt } from "node:crypto";
+import { createInterface } from "node:readline/promises";
+import { Codex } from "@openai/codex-sdk";
+
+function printable(value: unknown) {
+  return JSON.stringify(value).replace(
+    /[^ -~]/g,
+    (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+try {
+  const thread = new Codex().startThread({ sandboxMode: "read-only" });
+  let prompting = false;
+  let sequence = 0;
+  const result = await thread.run("Run pwd.", {
+    toolConfirmation: {
+      timeoutMs: 15_000,
+      async confirm(request, signal) {
+        if (prompting) return false;
+        prompting = true;
+        const ui = createInterface({ input: process.stdin, output: process.stderr });
+        try {
+          const code = `${++sequence}-${randomInt(100000, 1000000)}`;
+          const answer = await ui.question(
+            `${printable(request)}\nType ${code} to continue, or press Enter to deny. `,
+            { signal },
+          );
+          return answer.trim() === code;
+        } finally {
+          prompting = false;
+          ui.close();
+        }
+      },
+    },
+  });
+  console.log(printable(result.finalResponse));
+} catch (error) {
+  console.error(printable(error instanceof Error ? error.message : "Turn failed"));
+  process.exitCode = 1;
+}
+```
+
+The SDK registers a private, app-only MCP tool on loopback for this run. A refusal, exception,
+invalid answer, cancellation or timeout blocks the call. The default and maximum callback
+timeout is 30 seconds. Closing a streamed turn cancels a pending prompt, even when the app
+is waiting for the next event. The native hook blocks on invocation failure. The SDK also rejects
+messages over 1,048,576 UTF-16 code units, numbers other than safe integers and any message
+that changes when the SDK parses it and serializes it again.
+
+**Coverage depends on the CLI.** The SDK checks the hook declaration and matches the hook run
+IDs emitted by Codex CLI 0.179.0. An incompatible version can reject startup or deny calls.
+The callback sees the working directory Codex reports for the call, which can differ from
+the thread directory. For shell proposals, the SDK also matches the original
+`exec_command` from App Server to the live hook. The callback sees `toolName: "exec_command"`
+and `toolInput.command` for the session's default shell and login mode. The SDK includes
+the proposed options in `toolInput`. Codex may ignore options such as `timeout_ms`.
+The SDK rejects interpreter and login overrides,
+interactive terminals, unknown execution options and commands it cannot match. Interactive
+terminals could receive more input without another confirmation. The hook may omit other
+details such as the shell environment.
+The SDK denies MCP proposals (`mcp__` names) without prompting because the hook can report
+the same name for distinct tools such as `read` and `_read`. You cannot combine confirmation
+with host functions (`tools`) or jobs that require them (`isolatedDynamicTools`). For example,
+a function named `Bash` can look identical to a shell proposal. Calls outside `PreToolUse`
+coverage do not prompt. Keep native policy in place to enforce restrictions.
+
+To run the [terminal example](samples/tool_confirmation.ts), build the package, set
+`CODEX_HOME` and `CODEX_EXECUTABLE`, then run `node samples/tool_confirmation.ts` from
+`sdk/typescript` with Node.js 24.
 
 ### Structured output
 
@@ -216,7 +450,7 @@ const turn = await thread.run([
 
 ### Resuming an existing thread
 
-Threads are persisted in `~/.codex/sessions`. If you lose the in-memory `Thread` object, reconstruct it with `resumeThread()` and keep going.
+By default, Codex saves threads in `~/.codex/sessions`. If you lose the in-memory `Thread` object, reconstruct it with `resumeThread()` and keep going.
 
 ```typescript
 const savedThreadId = process.env.CODEX_THREAD_ID!;

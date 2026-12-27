@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { appServerSpy } from "./appServerSpy";
 import { describe, expect, it } from "@jest/globals";
+import type { Thread } from "../src/thread";
 
 import {
   assistantMessage,
@@ -128,6 +129,47 @@ describe("Codex", () => {
     }
   });
 
+  it("sends queued text once as part of the next user prompt", async () => {
+    const { url, requests, close } = await startResponsesTestProxy({
+      responseBodies: [
+        sse(responseStarted(), assistantMessage("First answer"), responseCompleted()),
+        sse(responseStarted(), assistantMessage("Second answer"), responseCompleted()),
+      ],
+    });
+    const { client, cleanup } = createMockClient(url);
+
+    const thread = client.startThread();
+    try {
+      thread.queueContext("We support Node 18.");
+      const { events } = await thread.runStreamed("Any alternatives?");
+      thread.queueContext("We use ESM.");
+      await thread.run("How do I load this file?");
+      for await (const _event of events) {
+        // Read the deferred stream after the buffered turn.
+      }
+
+      expect(requests.map(({ json }) => json.input.at(-1))).toEqual([
+        expect.objectContaining({
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: "We support Node 18.\n\nWe use ESM.\n\nHow do I load this file?",
+            },
+          ],
+        }),
+        expect.objectContaining({
+          role: "user",
+          content: [{ type: "input_text", text: "Any alternatives?" }],
+        }),
+      ]);
+    } finally {
+      await thread.close();
+      cleanup();
+      await close();
+    }
+  });
+
   it("distinguishes missing usage from a reported zero on the first turn", async () => {
     const zero = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
     const { url, close } = await startResponsesTestProxy({
@@ -178,12 +220,12 @@ describe("Codex", () => {
     });
     const { client, cleanup } = createMockClient(url);
 
+    // Keep project-local configuration warnings out of the expected event stream.
+    const thread = client.startThread({
+      workingDirectory: process.env.CODEX_HOME!,
+      skipGitRepoCheck: true,
+    });
     try {
-      // Keep project-local configuration warnings out of the expected event stream.
-      const thread = client.startThread({
-        workingDirectory: process.env.CODEX_HOME!,
-        skipGitRepoCheck: true,
-      });
       await thread.run("first input");
       const second = await thread.run("second input");
       // Like codex exec, resume reports cumulative usage but only returns new items.
@@ -213,6 +255,7 @@ describe("Codex", () => {
       )?.text;
       expect(assistantText).toBe("First response");
     } finally {
+      await thread.close();
       cleanup();
       await close();
     }
@@ -236,8 +279,8 @@ describe("Codex", () => {
     });
     const { client, cleanup } = createMockClient(url);
 
+    const thread = client.startThread({ modelReasoningEffort: "high" });
     try {
-      const thread = client.startThread({ modelReasoningEffort: "high" });
       await thread.run("first input");
       await thread.run("second input");
 
@@ -258,6 +301,7 @@ describe("Codex", () => {
       )?.text;
       expect(assistantText).toBe("First response");
     } finally {
+      await thread.close();
       cleanup();
       await close();
     }
@@ -270,14 +314,18 @@ describe("Codex", () => {
       ),
     });
     const { client, cleanup } = createMockClient(url);
+    const threads: Thread[] = [];
     try {
       const title = "--last sample";
       const original = client.startThread();
+      threads.push(original);
       await original.run(title);
       const partial = client.resumeThread("--last");
+      threads.push(partial);
       await partial.run("another prompt");
       expect(partial.id).not.toBe(original.id);
       const resumed = client.resumeThread(title);
+      threads.push(resumed);
       await resumed.run("continue");
       expect(resumed.id).toBe(original.id);
       expect(requests[2]!.json.input).toContainEqual(
@@ -290,9 +338,11 @@ describe("Codex", () => {
         workingDirectory: process.env.CODEX_HOME!,
         skipGitRepoCheck: true,
       });
+      threads.push(elsewhere);
       await elsewhere.run("new conversation");
       expect(elsewhere.id).not.toBe(original.id);
     } finally {
+      await Promise.all(threads.map((thread) => thread.close()));
       cleanup();
       await close();
     }
@@ -336,11 +386,14 @@ describe("Codex", () => {
     });
     const { client, cleanup } = createMockClient(url);
 
+    const threads: Thread[] = [];
     try {
       const originalThread = client.startThread();
+      threads.push(originalThread);
       await originalThread.run("first input");
 
       const resumedThread = client.resumeThread(originalThread.id!);
+      threads.push(resumedThread);
       const result = await resumedThread.run("second input");
 
       expect(resumedThread.id).toBe(originalThread.id);
@@ -360,6 +413,7 @@ describe("Codex", () => {
       )?.text;
       expect(assistantText).toBe("First response");
     } finally {
+      await Promise.all(threads.map((thread) => thread.close()));
       cleanup();
       await close();
     }
@@ -433,8 +487,12 @@ describe("Codex", () => {
       for await (const _ of streamed.events) {
         // Consume the streamed turn before resuming the thread.
       }
+      // Close any Code Mode session so each selection crosses a resume.
+      await thread.close();
       await thread.run("select standard", { cyberAccessProgram: "standard" });
+      await thread.close();
       await thread.run("use automatic selection");
+      await thread.close();
 
       const turns = params("turn/start");
       expect(turns.map((turn) => turn.cyberAccessProgram)).toEqual([

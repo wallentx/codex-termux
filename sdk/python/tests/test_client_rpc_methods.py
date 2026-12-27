@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import get_type_hints
 
@@ -8,7 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from openai_codex._runtime_requirements import CheckoutCapabilities
-from openai_codex.client import CodexClient, _params_dict
+from openai_codex.client import CodexClient, CodexConfig, _params_dict
 from openai_codex.errors import CodexError, InvalidParamsError
 from openai_codex.generated.notification_registry import notification_turn_id
 from openai_codex.generated.v2_all import (
@@ -32,6 +36,8 @@ from openai_codex.generated.v2_all import (
     ThreadForkParams,
     ThreadListParams,
     ThreadQueueChangedNotification,
+    ThreadRealtimeItemCompletedNotification,
+    ThreadRealtimeItemStartedNotification,
     ThreadResumeResponse,
     ThreadStartParams,
     ThreadTokenUsageUpdatedNotification,
@@ -42,7 +48,7 @@ from openai_codex.generated.v2_all import (
 from openai_codex.models import InitializeResponse, JsonObject, Notification, UnknownNotification
 from openai_codex.types import ThreadSource
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).absolute().parents[1]
 
 
 def test_model_provider_responses_preserve_wire_fields_for_each_auth_mode() -> None:
@@ -515,6 +521,30 @@ def test_notifications_are_typed_with_canonical_v2_methods() -> None:
     assert event.payload.turn_id == "turn-1"
 
 
+@pytest.mark.parametrize(
+    ("method", "payload_type"),
+    [
+        ("thread/realtime/item/started", ThreadRealtimeItemStartedNotification),
+        ("thread/realtime/item/completed", ThreadRealtimeItemCompletedNotification),
+    ],
+)
+def test_realtime_promotion_notifications_keep_typed_payloads(method, payload_type) -> None:
+    params = {
+        "threadId": "thread-1",
+        "item": {
+            "type": "bemItemPromoted",
+            "id": "promotion-1",
+            "realtimeSessionId": "session-1",
+            "turnId": "turn-1",
+            "itemId": "item-1",
+            "presentation": {"type": "wholeItem"},
+        },
+    }
+    event = CodexClient()._coerce_notification(method, params)
+    assert isinstance(event.payload, payload_type)
+    assert event.payload.model_dump(mode="json", by_alias=True, exclude_unset=True) == params
+
+
 def test_unknown_notifications_fall_back_to_unknown_payloads() -> None:
     client = CodexClient()
     event = client._coerce_notification(
@@ -669,6 +699,36 @@ def test_goal_notification_router_routes_by_thread_id() -> None:
         "item/agentMessage/delta",
         "continued",
     )
+
+
+def test_client_reads_utf8_responses_after_invalid_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Simulate a Korean Windows default while keeping the real subprocess pipes.
+    monkeypatch.setattr(subprocess, "Popen", partial(subprocess.Popen, encoding="cp949"))
+    server = r"""
+import json
+import sys
+request = json.loads(sys.stdin.buffer.readline())
+# If the SDK stops draining stderr, the pipe fills before we can reply.
+sys.stderr.buffer.write(b"\xff\n" + b"diagnostic\n" * 100_000)
+reply = {"id": request["id"], "result": {"userAgent": request["params"]["clientInfo"]["name"]}}
+sys.stdout.buffer.write(json.dumps(reply, ensure_ascii=False).encode("utf-8") + b"\n")
+sys.stdin.buffer.readline()  # Wait for the initialized notification.
+"""
+    config = CodexConfig(
+        client_name="테스트", launch_args_override=(sys.executable, "-u", "-c", server)
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor, CodexClient(config) as client:
+        assert executor.submit(client.initialize).result(timeout=10).userAgent == "테스트"
+
+
+def test_client_rejects_invalid_utf8_on_stdout() -> None:
+    server = r"""
+import sys
+sys.stdout.buffer.write(b'{"method":"warning","params":{"message":"\xff"}}\n')
+"""
+    config = CodexConfig(launch_args_override=(sys.executable, "-c", server))
+    with CodexClient(config) as client, pytest.raises(UnicodeDecodeError):
+        client.next_notification()
 
 
 @pytest.mark.parametrize("code", [None, [], "invalid"])

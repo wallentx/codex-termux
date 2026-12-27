@@ -211,6 +211,7 @@ small result object with:
 - `duration_ms: int | None`
 - `final_response: str | None`
 - `items: list[ThreadItem]`
+- `diff: str | None`
 - `usage: ThreadTokenUsage | None`
 
 `final_response` is `None` when the turn finishes without a final-answer or
@@ -284,6 +285,27 @@ them. Published SDK releases install a matching runtime automatically; when
 using `CodexConfig.codex_bin`, choose a compatible executable. Unversioned local
 builds are checked lazily against their experimental schema before these options
 are sent. A custom `launch_args_override` must report a supported version.
+
+### File changes reported during a turn
+
+Both sync and async `run()` return the last aggregate unified diff reported for
+the turn. Each `turn/diff/updated` notification replaces the previous snapshot.
+`result.diff` is `None` if `run()` collected no update and `""` if the last
+update was empty.
+
+```python
+from openai_codex import Codex, Sandbox
+
+with Codex() as codex:
+    thread = codex.thread_start(sandbox=Sandbox.workspace_write)
+    result = thread.run("Use apply_patch to fix typos in README.md.")
+    if result.diff is not None:
+        print(result.diff, end="")
+```
+
+The SDK doesn't scan the workspace. Edits made by shell commands or other
+tools may be missing. To follow each snapshot as it arrives, use `stream()`
+and read `event.payload.diff` on `turn/diff/updated` notifications.
 
 ## Sandbox
 
@@ -450,9 +472,16 @@ from openai_codex import (
     MethodNotFoundError,
     InvalidParamsError,
     ServerBusyError,
+    TurnFailedError,
     is_retryable_error,
 )
 ```
+
+When a turn fails, sync and async `run()` calls raise `TurnFailedError`.
+Catch `TurnFailedError` before its base classes, `CodexError` and `RuntimeError`,
+to handle turn failures separately. The exception's `error` attribute holds
+the server's `TurnError` or `None` if the server omitted it. When present,
+`error.codex_error_info` identifies the failure and can include an HTTP status code.
 
 - `retry_on_overload(...)` retries transient overload errors with exponential backoff + jitter.
 - `is_retryable_error(exc)` checks if an exception is transient/overload-like.

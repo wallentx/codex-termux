@@ -1,7 +1,11 @@
+import { execFileSync } from "node:child_process";
 import { randomInt } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 
 import { expect, it } from "@jest/globals";
 
+import type { CodexConfigObject } from "../src/codexOptions";
 import { appServerSpy, observeThreadSettings } from "./appServerSpy";
 import {
   assistantMessage,
@@ -10,7 +14,7 @@ import {
   sse,
   startResponsesTestProxy,
 } from "./responsesProxy";
-import { createTestClient } from "./testCodex";
+import { codexExecPath, createTestClient } from "./testCodex";
 
 const lookup = {
   name: "lookup",
@@ -37,6 +41,283 @@ const direct = sse(
   responseCompleted("r1"),
 );
 const done = sse(responseStarted("done"), assistantMessage("Done"), responseCompleted("done"));
+
+const instructions = {
+  baseInstructions: "Look up the requested value.",
+  developerInstructions: "Return just the number.",
+};
+
+it("runs only the app tool with explicit instructions in a fresh temporary thread", async () => {
+  await writeFile(path.join(process.env.CODEX_HOME!, "AGENTS.md"), "Ambient home instructions");
+  const proxy = await startResponsesTestProxy({ responseBodies: [direct, done] });
+  const { client, cleanup } = createTestClient({
+    baseUrl: proxy.url,
+    config: {
+      features: { code_mode: true },
+      developer_instructions: "Ambient developer instructions",
+    },
+  });
+  const spy = appServerSpy();
+  try {
+    const options = { model: "fixture", isolatedDynamicTools: { ...instructions } };
+    const thread = client.startThread(options);
+    options.isolatedDynamicTools.baseInstructions = "Changed";
+    const signal = AbortSignal.timeout(30000);
+    const tools = [{ ...lookup, execute: () => "42" }];
+    const pending = thread.run("Look up first", { tools, signal });
+    await expect(thread.run("Concurrent run", { tools })).rejects.toThrow("Start a new thread");
+    expect((await pending).finalResponse).toBe("Done");
+    expect(spy.params("thread/start")).toEqual([
+      expect.objectContaining({
+        ...instructions,
+        ephemeral: true,
+        environments: [],
+        isolatedDynamicTools: true,
+      }),
+    ]);
+    expect(proxy.requests).toHaveLength(2);
+    for (const { json, body } of proxy.requests) {
+      expect(json).toMatchObject({ tools: [{ type: "function", name: "lookup" }] });
+      expect(body).not.toMatch(/Ambient|<environment_context>/);
+    }
+    const developer = proxy.requests[0]!.json.input.filter(
+      (item) => item.role === "developer",
+    ).flatMap((item) => item.content?.map((part) => part.text));
+    expect(developer).toEqual([instructions.baseInstructions, instructions.developerInstructions]);
+    expect(proxy.requests[1]!.json.input).toContainEqual(
+      expect.objectContaining({ type: "function_call_output", call_id: "direct", output: "42" }),
+    );
+    const { events } = await thread.runStreamed("Follow up", { tools });
+    await expect(events.next()).rejects.toThrow("Start a new thread");
+    expect(spy.children).toHaveLength(1);
+    await expect(client.resumeThread(thread.id!).run("Resume", { signal })).rejects.toThrow(
+      /thread\/(?:read|resume)/,
+    );
+    expect(spy.params("turn/start")).toHaveLength(1);
+  } finally {
+    spy.restore();
+    cleanup();
+    await proxy.close();
+  }
+}, 40000);
+
+it("rejects missing instructions, resume and conflicting inputs before launching the CLI", async () => {
+  const { client, cleanup } = createTestClient();
+  const spy = appServerSpy();
+  try {
+    const options = { model: "fixture", isolatedDynamicTools: instructions };
+    const tools = [{ ...lookup, execute: () => "ok" }];
+    // A missing ID from JavaScript must not fall back to starting an isolated job.
+    for (const id of ["unmatched title", undefined, null]) {
+      expect(() => client.resumeThread(id!, options)).toThrow("resumeThread");
+    }
+    for (const name of ["baseInstructions", "developerInstructions"]) {
+      for (const value of [undefined, "  ", 42]) {
+        expect(() =>
+          client.startThread({ isolatedDynamicTools: { ...instructions, [name]: value } }),
+        ).toThrow(name);
+      }
+    }
+    await expect(client.startThread(options).run("Hello")).rejects.toThrow("at least one app tool");
+    await expect(
+      client.startThread(options).run([{ type: "local_image", path: "file.png" }], { tools }),
+    ).rejects.toThrow("text input");
+    const job = client.startThread(options);
+    const unavailableTools = {
+      get tools(): never {
+        throw new Error("Tool catalog unavailable");
+      },
+    };
+    await expect(job.run("Hello", unavailableTools)).rejects.toThrow("Tool catalog unavailable");
+    await expect(job.run("Retry", unavailableTools)).rejects.toThrow("Start a new thread");
+    const namespace = { name: "warehouse", description: "Check inventory." };
+    for (const extra of [
+      { namespace },
+      { namespace, deferLoading: true },
+      { deferLoading: true },
+    ]) {
+      const stock = { ...lookup, name: "stock", ...extra, execute: () => "ok" };
+      await expect(
+        client.startThread(options).run("Hello", { tools: [...tools, stock] }),
+      ).rejects.toThrow("isolatedDynamicTools does not support namespaces or deferred functions");
+    }
+    for (const conflict of [
+      { additionalDirectories: ["extra"] },
+      { networkAccessEnabled: true },
+      { webSearchEnabled: true },
+      { webSearchMode: "cached" as const },
+      { sandboxMode: "danger-full-access" as const },
+    ]) {
+      const thread = client.startThread({ ...options, ...conflict });
+      await expect(thread.run("Hello", { tools })).rejects.toThrow("isolatedDynamicTools");
+    }
+    expect(spy.children).toHaveLength(0);
+  } finally {
+    spy.restore();
+    cleanup();
+  }
+});
+
+function testModels() {
+  return ["code_mode", "code_mode_only", "direct"].map((mode) => ({
+    slug: mode === "direct" ? "code_mode-direct" : mode,
+    display_name: mode,
+    base_instructions: "Answer the user.",
+    supported_reasoning_levels: [],
+    shell_type: "shell_command",
+    visibility: "list",
+    supported_in_api: true,
+    priority: 1,
+    support_verbosity: false,
+    truncation_policy: { mode: "tokens", limit: 10000 },
+    experimental_supported_tools: [],
+    tool_mode: mode,
+  }));
+}
+
+async function modelCatalog() {
+  const catalog = path.join(process.env.CODEX_HOME!, "catalog.json");
+  await writeFile(catalog, JSON.stringify({ models: testModels() }));
+  return catalog;
+}
+
+const appServerOnly = process.platform === "win32" ? [] : ["bundled without debug"];
+
+async function launcher(mode: string) {
+  if (!appServerOnly.includes(mode)) return {};
+  const wrapper = path.join(process.env.CODEX_HOME!, "wrapper");
+  await writeFile(wrapper, '#!/bin/sh\n[ "$1" = app-server ] && exec "$TEST_CODEX" "$@"\n', {
+    mode: 0o755,
+  });
+  return { codexPathOverride: wrapper, env: { TEST_CODEX: codexExecPath } };
+}
+
+it.each([
+  "feature",
+  "code_mode",
+  "code_mode_only",
+  "vendor/code_mode-v2",
+  "remote",
+  "bundled",
+  "remote without cache",
+  ...appServerOnly,
+])(
+  "keeps a value stored after a text-only turn with Code Mode selected by %s",
+  async (mode) => {
+    const cell = (id: string, input: string) =>
+      sse(
+        responseStarted(id),
+        {
+          type: "response.output_item.done",
+          item: { type: "custom_tool_call", call_id: id, name: "exec", input },
+        },
+        responseCompleted(id),
+      );
+    const store = cell("save", 'store("key", "violet")');
+    const read = cell("read", 'text("got=" + load("key"))');
+    const remote = mode.startsWith("remote");
+    let model = remote ? "remote" : mode;
+    if (mode.startsWith("bundled")) {
+      const catalog = execFileSync(codexExecPath, ["debug", "models", "--bundled"], {
+        encoding: "utf8",
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      const selected = JSON.parse(catalog).models.find(
+        ({ tool_mode }: { tool_mode?: string }) =>
+          tool_mode === "code_mode_only" || tool_mode === "code_mode",
+      );
+      if (!selected) throw new Error("Expected a CLI with a bundled Code Mode model");
+      model = selected.slug;
+      // A stale remote entry must not override the bundled model.
+      await writeFile(
+        path.join(process.env.CODEX_HOME!, "models_cache.json"),
+        JSON.stringify({ fetched_at: new Date(), models: [{ slug: model, tool_mode: "direct" }] }),
+      );
+    }
+    if (mode === "remote without cache") {
+      // Block cache writes even when running as root.
+      await mkdir(path.join(process.env.CODEX_HOME!, "models_cache.json"));
+    }
+    const proxy = await startResponsesTestProxy({
+      responseBodies: [done, store, done, read, done],
+      models: remote ? [{ ...testModels()[0], slug: model }] : undefined,
+    });
+    const config: CodexConfigObject = {};
+    if (remote) config["model_providers.mock.model_catalog_url"] = proxy.url + "/models";
+    else if (mode === "feature") config.features = { code_mode_only: true };
+    else if (!mode.startsWith("bundled")) config.model_catalog_json = await modelCatalog();
+    const { client, cleanup } = createTestClient({
+      baseUrl: proxy.url,
+      config,
+      ...(await launcher(mode)),
+    });
+    const thread = client.startThread({ model });
+    try {
+      await thread.run("Hello");
+      await thread.run("Save the value");
+      await thread.run("Read it back");
+      expect(proxy.requests.at(-1)!.json.input).toContainEqual(
+        expect.objectContaining({
+          call_id: "read",
+          output: expect.arrayContaining([{ type: "input_text", text: "got=violet" }]),
+        }),
+      );
+    } finally {
+      await thread.close();
+      cleanup();
+      await proxy.close();
+    }
+  },
+  15000,
+);
+
+it.each(["direct override", "expired cache", "remote", "warm cache", ...appServerOnly])(
+  "closes a resumed server using direct tools (%s)",
+  async (source) => {
+    const model = "code_mode-direct-v2";
+    if (source === "expired cache") {
+      await writeFile(
+        path.join(process.env.CODEX_HOME!, "models_cache.json"),
+        JSON.stringify({ fetched_at: new Date(0), models: [{ ...testModels()[1], slug: model }] }),
+      );
+    }
+    const options = {
+      responseBodies: [done, done],
+      models:
+        source === "remote" || source === "warm cache"
+          ? [{ ...testModels()[2], slug: model, base_instructions: "Use direct tools." }]
+          : undefined,
+    };
+    const proxy = await startResponsesTestProxy(options);
+    const config: CodexConfigObject = {};
+    if (options.models) config["model_providers.mock.model_catalog_url"] = proxy.url + "/models";
+    else if (source !== "expired cache") {
+      config.model_catalog_json = await modelCatalog();
+      config.features = { code_mode_only: true };
+    }
+    const { client, cleanup } = createTestClient({
+      baseUrl: proxy.url,
+      ...(await launcher(source)),
+      config,
+    });
+    const spy = appServerSpy();
+    const thread = client.startThread({ model });
+    try {
+      await thread.run("Hello");
+      // A 404 on the background refresh leaves the server's own warm entry in use.
+      if (source === "warm cache") options.models = undefined;
+      await thread.run("Continue");
+      if (source === "warm cache") expect(proxy.requests[1]!.body).toContain("Use direct tools.");
+      expect(spy.children).toHaveLength(2);
+      expect(spy.children[1]!.stdin!.writableEnded).toBe(true);
+    } finally {
+      await thread.close();
+      spy.restore();
+      cleanup();
+      await proxy.close();
+    }
+  },
+);
 
 it("returns a host function's result directly and keeps Code Mode state across turns", async () => {
   const nested = sse(
@@ -120,6 +401,99 @@ it("returns a host function's result directly and keeps Code Mode state across t
     await proxy.close();
   }
 }, 15000);
+
+it("waits for a cancelled direct write before sharing reads in Code Mode", async () => {
+  const nested = sse(
+    responseStarted("r2"),
+    {
+      type: "response.output_item.done",
+      item: {
+        type: "custom_tool_call",
+        call_id: "outer",
+        name: "exec",
+        input: `const pair = await Promise.all([
+          tools.lookup({key: "left"}), tools.lookup({key: "right"})
+        ]); text(pair.join("/"));`,
+      },
+    },
+    responseCompleted("r2"),
+  );
+  const proxy = await startResponsesTestProxy({ responseBodies: [direct, nested, done] });
+  const { client, cleanup } = createTestClient({
+    baseUrl: proxy.url,
+    config: { features: { code_mode: true } },
+    toolConcurrency: "read-write",
+  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  let finishWrite: () => void;
+  const write = new Promise<void>((resolve) => (finishWrite = resolve));
+  let value = "before";
+  const writer = client.startThread({ model: "fixture" });
+  const reader = client.startThread({ model: "fixture" });
+  try {
+    const interrupted = writer.run("Update the value", {
+      signal: controller.signal,
+      tools: [
+        {
+          ...lookup,
+          async execute() {
+            controller.abort();
+            await write;
+            value = "after";
+            throw new Error("private host details");
+          },
+        },
+      ],
+    });
+    await expect(interrupted).rejects.toMatchObject({ name: "AbortError" });
+
+    let releaseReads: () => void;
+    const bothReading = new Promise<void>((resolve) => (releaseReads = resolve));
+    const reads: string[] = [];
+    const { events } = await reader.runStreamed("Read both", {
+      signal: AbortSignal.timeout(10000),
+      tools: [
+        {
+          ...lookup,
+          readOnly: true,
+          async execute(args) {
+            const result = value + "-" + (args as { key: string }).key;
+            reads.push(result);
+            if (reads.length === 2) releaseReads();
+            await bothReading;
+            return result;
+          },
+        },
+      ],
+    });
+    let requested = 0;
+    for await (const event of events) {
+      if (
+        event.type === "item.started" &&
+        event.item.type === "tool_call" &&
+        event.item.tool === "lookup"
+      ) {
+        if (++requested === 2) finishWrite!();
+      }
+    }
+    expect(reads.sort()).toEqual(["after-left", "after-right"]);
+    expect(proxy.requests.at(-1)!.json.input).toContainEqual(
+      expect.objectContaining({
+        type: "custom_tool_call_output",
+        call_id: "outer",
+        output: expect.arrayContaining([{ type: "input_text", text: "after-left/after-right" }]),
+      }),
+    );
+  } finally {
+    finishWrite!();
+    clearTimeout(timer);
+    await writer.close();
+    await reader.close();
+    cleanup();
+    await proxy.close();
+  }
+}, 25000);
 
 it("counts the full App Server request when checking schema depth", async () => {
   const proxy = await startResponsesTestProxy({ responseBodies: [done] });

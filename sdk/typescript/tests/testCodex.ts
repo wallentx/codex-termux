@@ -1,7 +1,7 @@
 import path from "node:path";
 
 import { Codex } from "../src/codex";
-import type { CodexConfigObject } from "../src/codexOptions";
+import type { CodexConfigObject, CodexOptions } from "../src/codexOptions";
 import type { ThreadItem } from "../src/items";
 
 // Linux runners may rely on the bundled bubblewrap. Its startup warning
@@ -19,12 +19,14 @@ export const codexExecPath =
   path.join(process.cwd(), "..", "..", "codex-rs", "target", "debug", "codex");
 
 type CreateTestClientOptions = {
+  codexPathOverride?: string;
   apiKey?: string;
   baseUrl?: string;
   config?: CodexConfigObject;
   configOverrides?: string[];
   env?: Record<string, string>;
   inheritEnv?: boolean;
+  toolConcurrency?: CodexOptions["toolConcurrency"];
 };
 
 export type TestClient = {
@@ -55,11 +57,12 @@ export function createTestClient(options: CreateTestClientOptions = {}): TestCli
   return {
     cleanup: () => {},
     client: new Codex({
-      codexPathOverride: codexExecPath,
+      codexPathOverride: options.codexPathOverride ?? codexExecPath,
       baseUrl: options.baseUrl,
       apiKey: options.apiKey,
       config: mergeTestConfig(options.baseUrl, options.config),
       configOverrides: options.configOverrides,
+      toolConcurrency: options.toolConcurrency,
       env,
     }),
   };
