@@ -1,11 +1,11 @@
 import { runAppServerTurn } from "./appServer";
 import { AppServerSession } from "./appServerConnection";
-import { missingUsage } from "./appServerEvents";
+import { missingUsage, summaryAnswer, willRetry } from "./appServerEvents";
 import { ThreadEvent, Usage } from "./events";
 import { abortError, type CodexCli } from "./cli";
 import { TurnTools } from "./functionTools";
 import { AgentMessageItem, ThreadItem } from "./items";
-import { StartThreadOptions, ThreadOptions } from "./threadOptions";
+import { StartThreadOptions, ThreadInstructions, ThreadOptions } from "./threadOptions";
 import { StructuredRunOptions, TurnOptions } from "./turnOptions";
 
 const emptyCatalog: TurnTools["definitions"] = [];
@@ -13,7 +13,7 @@ const emptyCatalog: TurnTools["definitions"] = [];
 /** Completed turn. */
 export type Turn = {
   items: ThreadItem[];
-  /** The last final answer, falling back to the last message without a phase or an empty string. */
+  /** The server's selected answer, or the last final answer, unphased message or empty string. */
   finalResponse: string;
   usage: Usage | null;
 };
@@ -59,9 +59,17 @@ function snapshotOptions(
   toolConfirmation: TurnOptions["toolConfirmation"],
   prompts: Pick<TurnOptions, "onUserInput" | "onMcpElicitation"> | undefined,
 ): TurnOptions {
-  const { onNotification, cyberAccessProgram, outputSchema, preserveInputOrder, tools } = options;
+  const {
+    onNotification,
+    onTurnStarted,
+    cyberAccessProgram,
+    outputSchema,
+    preserveInputOrder,
+    tools,
+  } = options;
   return {
     onNotification: onNotification?.bind(options),
+    onTurnStarted: onTurnStarted?.bind(options),
     cyberAccessProgram,
     outputSchema,
     preserveInputOrder,
@@ -87,6 +95,7 @@ export class Thread {
   private readonly _cli: CodexCli;
   private readonly _session: AppServerSession;
   private readonly _threadOptions: ThreadOptions;
+  private readonly _instructions?: ThreadInstructions;
   private readonly _isolation?: StartThreadOptions["isolatedDynamicTools"];
   private _isolationUsed = false;
   private [queuedContext]: UserInput[] = [];
@@ -111,6 +120,14 @@ export class Thread {
       }
       // Capture both strings now, even if the caller later reuses the options object.
       this._isolation = { baseInstructions, developerInstructions };
+    } else if (id === null) {
+      this._instructions = {
+        developerInstructions: validateInstructions(
+          "developerInstructions",
+          threadOptions.developerInstructions,
+        ),
+        baseInstructions: validateInstructions("baseInstructions", threadOptions.baseInstructions),
+      };
     }
   }
 
@@ -243,6 +260,7 @@ export class Thread {
       tools,
       this._isolation,
       stream?.closed,
+      this._instructions,
     );
     for await (const event of events) {
       if (event.type === "thread.started") {
@@ -278,24 +296,37 @@ export class Thread {
     let fallback: string | undefined;
     let blank: AgentMessageItem | undefined;
     let usage: Usage | null = null;
+    let retrying = false;
     for await (const event of generator) {
-      if (event.type === "turn.started") {
+      if (event.type === "error" && willRetry in event) retrying = true;
+      const answer =
+        event.type === "item.completed" &&
+        event.item.type === "agent_message" &&
+        (event.item.phase === "final_answer" || event.item.phase === undefined)
+          ? event.item
+          : undefined;
+      // A retry may only produce progress or compact the turn. Wait for a replacement answer.
+      if (event.type === "turn.started" || (retrying && answer)) {
+        retrying = false;
         finalAnswer = undefined;
         fallback = undefined;
         blank = undefined;
-      } else if (event.type === "item.completed") {
-        if (event.item.type === "agent_message") {
-          const { phase, text } = event.item;
-          if (phase === "final_answer" || phase === undefined) {
-            // When all candidates are blank, use the same phase precedence.
-            if (!/[\S\uFEFF]/u.test(text)) {
-              if (phase === "final_answer" || !blank?.phase) blank = event.item;
-            } else if (phase === "final_answer") finalAnswer = text;
-            else fallback = text;
-          }
+      }
+      if (event.type === "item.completed") {
+        if (answer) {
+          const { phase, text } = answer;
+          // When all candidates are blank, use the same phase precedence.
+          if (!/[\S\uFEFF]/u.test(text)) {
+            if (phase === "final_answer" || !blank?.phase) blank = answer;
+          } else if (phase === "final_answer") finalAnswer = text;
+          else fallback = text;
         }
         items.push(event.item);
-      } else if (event.type === "turn.completed" && !(missingUsage in event.usage)) {
+      } else if (event.type === "turn.completed") {
+        if (fallback && summaryAnswer in event && event[summaryAnswer] === fallback) {
+          finalAnswer = fallback;
+        }
+        if (missingUsage in event.usage) continue;
         if (usage === null) {
           usage = event.usage;
         } else {
@@ -337,4 +368,19 @@ async function parseStructuredOutput<T>(
       return { ok: false, error, repairError };
     }
   }
+}
+
+function validateInstructions(name: keyof ThreadInstructions, value?: string): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  // Include Unicode NEXT LINE in addition to JavaScript whitespace.
+  if (typeof value !== "string" || /^[\s\u0085]*$/u.test(value)) {
+    throw new Error(`${name} must be a non-empty string`);
+  }
+  // In Unicode mode a valid pair matches one code point outside the surrogate range.
+  if (/[\uD800-\uDFFF]/u.test(value)) {
+    throw new Error(`${name} must be well-formed Unicode`);
+  }
+  return value;
 }

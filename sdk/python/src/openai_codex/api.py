@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from typing import (
     AsyncGenerator,
     AsyncIterator,
-    Callable,
     Generator,
     Generic,
     Iterator,
@@ -64,8 +63,9 @@ from ._subagents import (
     SubagentMessage as SubagentMessage,
     _SubagentTracker,
 )
+from ._tool_lock import _ToolInput
 from ._user_input import AsyncUserInputHandler, UserInput, UserInputHandler
-from .async_client import AsyncCodexClient
+from .async_client import AsyncCodexClient, _finish_lifecycle_worker
 from .client import CodexClient, CodexConfig, _turn_completion
 from .errors import JsonRpcError, TransportClosedError
 from .generated.v2_all import (
@@ -76,6 +76,7 @@ from .generated.v2_all import (
     LoginAccountParams,
     McpServerStatusDetail,
     ModelListResponse,
+    NotLoadedThreadStatus,
     Personality,
     ReasoningEffort,
     ReasoningSummary,
@@ -107,12 +108,12 @@ _ClientT = TypeVar("_ClientT")
 class _ThreadBindings(Generic[_ClientT]):
     # Plain clients use the same generated methods with no bindings. A view
     # keeps the original client alive and shares its initialization and locks.
-    _thread_tools: Sequence[Callable[..., object]] | None = None
+    _thread_tools: Sequence[_ToolInput] | None = None
 
     def __init__(
         self,
         owner: _ClientT,
-        tools: Sequence[Callable[..., object]],
+        tools: Sequence[_ToolInput],
     ) -> None:
         self._parent = owner
         self._thread_tools = tuple(tools)
@@ -273,7 +274,7 @@ class Codex(_ThreadFactory):
         on_user_input: UserInputHandler | None = None,
         user_input_timeout_s: float = 120.0,
     ) -> None:
-        self._client = CodexClient(config=config)
+        self._client = CodexClient(config=config, _buffer_global_notifications=False)
         if on_user_input is not None:
             router = self._client._router
             router.user_input = UserInput(router, on_user_input, user_input_timeout_s)
@@ -333,11 +334,12 @@ class Codex(_ThreadFactory):
     def with_tools(
         self,
         *,
-        tools: Sequence[Callable[..., object]],
+        tools: Sequence[_ToolInput],
     ) -> _ThreadFactory:
         """Bind tools to threads you start, resume or fork through the returned view.
 
         The view shares this client's connection. Other threads keep their own tools.
+        Use ToolLock.read() and ToolLock.write() to coordinate access to shared data.
         """
         return _ThreadFactory(self, tools)
 
@@ -380,9 +382,11 @@ class Codex(_ThreadFactory):
         return self._client.thread_archive(thread_id)
 
     def thread_unarchive(self, thread_id: str) -> Thread:
-        """Restore an archived conversation thread."""
+        """Restore a thread and resume it on the first turn if needed."""
         unarchived = self._client.thread_unarchive(thread_id)
-        return Thread(self._client, unarchived.thread.id)
+        thread = Thread(self._client, unarchived.thread.id)
+        thread._resume_on_turn = isinstance(unarchived.thread.status.root, NotLoadedThreadStatus)
+        return thread
 
     def thread_delete(self, thread_id: str, *, confirm: Literal[True]) -> ThreadDeleteResponse:
         """Permanently delete a saved thread and its spawned descendants for all clients sharing the store."""
@@ -583,12 +587,16 @@ class AsyncCodex(_AsyncThreadFactory):
         user_input_timeout_s: float = 120.0,
     ) -> None:
         self._client = AsyncCodexClient(
-            config=config, on_user_input=on_user_input, user_input_timeout_s=user_input_timeout_s
+            config=config,
+            on_user_input=on_user_input,
+            user_input_timeout_s=user_input_timeout_s,
+            _buffer_global_notifications=False,
         )
         self._init: InitializeResponse | None = None
         self.thread_tags = ThreadTags()
         self._initialized = False
         self._init_lock = asyncio.Lock()
+        self._closing: asyncio.Event | None = None
 
     async def __aenter__(self) -> "AsyncCodex":
         await self._ensure_initialized()
@@ -606,11 +614,16 @@ class AsyncCodex(_AsyncThreadFactory):
         if stale and self._client._used_custom_transport:
             raise TransportClosedError("This handle belongs to a closed App Server connection")
 
-    async def _initialize(self) -> None:
-        if self._initialized:
+    async def _initialize(self, subscription: _TurnSubscription | None = None) -> None:
+        if self._initialized or (subscription is not None and subscription._router.closed):
             return
         generation = self._generation
+        if self._closing is not None:
+            await self._closing.wait()
         async with self._init_lock:
+            # A subscription closed during startup can still have a buffered result.
+            if subscription is not None and subscription._router.closed:
+                return
             if generation != self._generation:
                 raise TransportClosedError("Client closed while waiting for initialization")
             if self._initialized:
@@ -628,10 +641,42 @@ class AsyncCodex(_AsyncThreadFactory):
         return self._init
 
     async def close(self) -> None:
+        # Keep the live session and its metadata if the executor rejects the work.
+        session = self._client._session
+        closing = self._client._begin_close()
         self._generation += 1
         self._init = None
         self._initialized = False
-        await self._client.close()
+        if self._closing is not None:
+            # A direct turn handle may have opened a subscription during the first close.
+            await self._closing.wait()
+            if closing is not None:
+                await asyncio.shield(closing)
+            return
+        if closing is None:
+            return
+        if session is not None and session.config.transport_factory is not None:
+            # A detached custom connection can finish closing independently.
+            await asyncio.shield(closing)
+            return
+
+        self._closing = asyncio.Event()
+        try:
+            if self._init_lock.locked():
+                closing = asyncio.create_task(self._wait_for_local_cleanup(closing))
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            await _finish_lifecycle_worker(closing)
+            raise
+        finally:
+            self._closing.set()
+            self._closing = None
+
+    async def _wait_for_local_cleanup(self, closing: asyncio.Future[None]) -> None:
+        # The worker is already disconnecting any blocked initialize RPC.
+        # Startup releases the lock after reaping any child that arrived late.
+        async with self._init_lock:
+            await closing
 
     async def login_api_key(self, api_key: str) -> None:
         """Authenticate Codex with an API key."""
@@ -672,11 +717,12 @@ class AsyncCodex(_AsyncThreadFactory):
     def with_tools(
         self,
         *,
-        tools: Sequence[Callable[..., object]],
+        tools: Sequence[_ToolInput],
     ) -> _AsyncThreadFactory:
         """Bind tools to threads you start, resume or fork through the returned view.
 
         The view shares this client's connection. Other threads keep their own tools.
+        Use ToolLock.read() and ToolLock.write() to coordinate access to shared data.
         """
         return _AsyncThreadFactory(self, tools)
 
@@ -721,10 +767,12 @@ class AsyncCodex(_AsyncThreadFactory):
         return await self._client.thread_archive(thread_id)
 
     async def thread_unarchive(self, thread_id: str) -> AsyncThread:
-        """Restore an archived conversation thread."""
+        """Restore a thread and resume it on the first turn if needed."""
         await self._ensure_initialized()
         unarchived = await self._client.thread_unarchive(thread_id)
-        return AsyncThread(self, unarchived.thread.id)
+        thread = AsyncThread(self, unarchived.thread.id)
+        thread._resume_on_turn = isinstance(unarchived.thread.status.root, NotLoadedThreadStatus)
+        return thread
 
     async def thread_delete(
         self, thread_id: str, *, confirm: Literal[True]
@@ -783,6 +831,7 @@ class Thread:
 
     _client: CodexClient
     id: str
+    _resume_on_turn: bool = field(default=False, init=False, repr=False, compare=False)
 
     # BEGIN GENERATED: Thread.flat_methods
     @overload
@@ -910,9 +959,20 @@ class Thread:
         )
         if service_tier is None:
             params.model_fields_set.discard("service_tier")
+        resume_params = None
+        if self._resume_on_turn:
+            # A saved goal can continue as soon as the thread resumes.
+            resume_params = ThreadResumeParams(
+                thread_id=self.id,
+                approval_policy=approval_policy,
+                approvals_reviewer=approvals_reviewer,
+                cwd=cwd,
+                sandbox=_sandbox_mode(sandbox),
+            )
         turn, subscription = self._client._start_turn(
-            self.id, wire_input, params=params, for_handle=True
+            self.id, wire_input, params=params, for_handle=True, resume_params=resume_params
         )
+        self._resume_on_turn = False
         return TurnHandle(self._client, self.id, turn.turn.id, _subscription=subscription)
 
     # END GENERATED: Thread.flat_methods
@@ -942,6 +1002,7 @@ class AsyncThread:
 
     _codex: AsyncCodex
     id: str
+    _resume_on_turn: bool = field(default=False, init=False, repr=False, compare=False)
     _generation: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1074,9 +1135,20 @@ class AsyncThread:
         )
         if service_tier is None:
             params.model_fields_set.discard("service_tier")
+        resume_params = None
+        if self._resume_on_turn:
+            # A saved goal can continue as soon as the thread resumes.
+            resume_params = ThreadResumeParams(
+                thread_id=self.id,
+                approval_policy=approval_policy,
+                approvals_reviewer=approvals_reviewer,
+                cwd=cwd,
+                sandbox=_sandbox_mode(sandbox),
+            )
         turn, subscription = await self._codex._client._start_turn(
-            self.id, wire_input, params=params, for_handle=True
+            self.id, wire_input, params=params, for_handle=True, resume_params=resume_params
         )
+        self._resume_on_turn = False
         return AsyncTurnHandle(self._codex, self.id, turn.turn.id, _subscription=subscription)
 
     # END GENERATED: AsyncThread.flat_methods
@@ -1150,6 +1222,14 @@ class TurnHandle:
             self.id,
             _to_wire_input(_normalize_run_input(input)),
         )
+
+    def set_model(self, model: str) -> bool:
+        """Request a model for later steps of this turn only (experimental).
+
+        Return True if accepted, even if no further step runs, or False if this
+        turn is no longer active. Requires the step_model_switching feature.
+        """
+        return self._client.turn_set_model(self.thread_id, self.id, model)
 
     def interrupt(self) -> TurnInterruptResponse:
         """Request interruption of this active turn."""
@@ -1228,6 +1308,15 @@ class AsyncTurnHandle:
             _to_wire_input(_normalize_run_input(input)),
         )
 
+    async def set_model(self, model: str) -> bool:
+        """Request a model for later steps of this turn only (experimental).
+
+        Return True if accepted, even if no further step runs, or False if this
+        turn is no longer active. Requires the step_model_switching feature.
+        """
+        await self._codex._ensure_initialized(self._generation)
+        return await self._codex._client.turn_set_model(self.thread_id, self.id, model)
+
     async def interrupt(self) -> TurnInterruptResponse:
         """Request interruption of this active turn."""
         await self._codex._ensure_initialized(self._generation)
@@ -1237,7 +1326,7 @@ class AsyncTurnHandle:
         """Yield only notifications routed to this async turn handle."""
         try:
             if self._generation == self._codex._generation and not self._codex._initialized:
-                await self._codex._ensure_initialized(self._generation)
+                await self._codex._initialize(self._subscription)
             while True:
                 event = await self._subscription.next_async()
                 yield event

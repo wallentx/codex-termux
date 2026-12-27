@@ -1,8 +1,10 @@
 import asyncio
+import gc
 import json
 import sys
 import threading
 import traceback
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -14,7 +16,7 @@ import pytest
 import openai_codex as sdk
 import openai_codex.async_client as async_client
 from openai_codex.client import CodexClient
-from openai_codex.generated.v2_all import ThreadArchiveResponse
+from openai_codex.generated.v2_all import ThreadArchiveResponse, ThreadReadResponse
 
 
 class MemoryTransport:
@@ -53,6 +55,35 @@ class MemoryTransport:
 
     def next_message(self) -> dict:
         return self.outgoing.get(timeout=5)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_high_level_custom_transport_releases_global_notifications(asynchronous) -> None:
+    wires = [MemoryTransport() for _ in range(2 if asynchronous else 1)]
+    config = sdk.CodexConfig(transport_factory=Mock(side_effect=wires))
+
+    def check_release(client: CodexClient) -> None:
+        event = client._coerce_notification(
+            "thread/status/changed", {"threadId": "thread", "status": {"type": "idle"}}
+        )
+        status = weakref.ref(event.payload)
+        client._router.route_notification(event)
+        del event
+        gc.collect()
+        assert status() is None
+
+    async def reopen() -> None:
+        codex = sdk.AsyncCodex(config)
+        for _ in wires:
+            async with codex:
+                check_release(codex._client._sync)
+
+    if asynchronous:
+        asyncio.run(reopen())
+    else:
+        with sdk.Codex(config) as codex:
+            check_release(codex._client)
+    assert all(wire.close_count == 1 for wire in wires)
 
 
 def test_custom_transport_routes_interleaved_requests_and_early_turn_events() -> None:
@@ -139,18 +170,19 @@ def test_transport_rejects_local_launch_settings_before_connecting(options) -> N
 )
 def test_disconnect_fails_waiters_and_rejects_new_work(frame) -> None:
     wire = MemoryTransport()
-    with ThreadPoolExecutor(max_workers=4) as pool, sdk.Codex(wire.config()) as codex:
-        original = pool.submit(codex.thread_archive, "thread")
+    with ThreadPoolExecutor(max_workers=4) as pool, CodexClient(wire.config()) as client:
+        client.initialize()
+        original = pool.submit(client.thread_archive, "thread")
         assert wire.next_message()["method"] == "thread/archive"
-        events = [pool.submit(codex._client.next_notification) for _ in range(2)]
-        turn = codex._client._subscribe_turn_notifications("turn")
+        events = [pool.submit(client.next_notification) for _ in range(2)]
+        turn = client._subscribe_turn_notifications("turn")
         wire.incoming.put(frame)
         for wait in [original, *events, pool.submit(turn.next)]:
             with pytest.raises(sdk.CodexError) as error:
                 wait.result(timeout=5)
             assert "secret" not in "".join(traceback.format_exception(error.value))
         with pytest.raises(sdk.TransportClosedError):
-            codex.models()
+            client.model_list()
         assert events[0].exception() is not events[1].exception()
         assert wire.outgoing.empty()
         turn.close()
@@ -475,6 +507,7 @@ def test_old_thread_and_turn_cannot_send_input_to_another_server() -> None:
                 partial(thread.run, "private"),
                 handle.interrupt,
                 partial(handle.steer, "private"),
+                partial(handle.set_model, "other-model"),
                 handle.run,
             ):
                 with pytest.raises(sdk.TransportClosedError):
@@ -488,6 +521,63 @@ def test_old_thread_and_turn_cannot_send_input_to_another_server() -> None:
 
     asyncio.run(scenario())
     assert replacement.outgoing.empty()
+
+
+@pytest.mark.parametrize("reply", [None, "idle", "notLoaded"])
+def test_restore_cannot_resume_or_start_a_turn_on_a_replacement_server(monkeypatch, reply) -> None:
+    original, replacement = MemoryTransport(), MemoryTransport()
+    config = sdk.CodexConfig(transport_factory=Mock(side_effect=[original, replacement]))
+    reading, release = threading.Event(), threading.Event()
+    validate = ThreadReadResponse.model_validate
+
+    def pause_reply(result):
+        reading.set()
+        assert release.wait(timeout=5)
+        return validate(result)
+
+    monkeypatch.setattr(ThreadReadResponse, "model_validate", pause_reply)
+
+    async def scenario() -> None:
+        codex = sdk.AsyncCodex(config)
+        async with codex:
+            restoring = asyncio.create_task(codex.thread_unarchive("thread"))
+            request = await asyncio.to_thread(original.next_message)
+            assert request["method"] == "thread/unarchive"
+            thread = {
+                "cliVersion": "1.0.0",
+                "createdAt": 1,
+                "cwd": "/tmp",
+                "ephemeral": False,
+                "id": "thread",
+                "modelProvider": "mock",
+                "preview": "",
+                "sessionId": "session",
+                "source": "cli",
+                "status": {"type": "notLoaded"},
+                "turns": [],
+                "updatedAt": 1,
+            }
+            original.respond(id=request["id"], result={"thread": thread})
+            restored = await restoring
+            pending = asyncio.create_task(restored.turn("private"))
+            read = await asyncio.to_thread(original.next_message)
+            assert read["method"] == "thread/read"
+            if reply is not None:
+                thread["status"] = {"type": reply}
+                original.respond(id=read["id"], result={"thread": thread})
+                assert await asyncio.to_thread(reading.wait, 5)
+            original.incoming.put(None)
+            assert await asyncio.to_thread(original.closed.wait, 5)
+
+        async with codex:
+            release.set()
+            with pytest.raises(sdk.TransportClosedError):
+                await asyncio.wait_for(pending, 2)
+            with pytest.raises(sdk.TransportClosedError):
+                await asyncio.wait_for(restored.turn("still private"), 2)
+
+    asyncio.run(scenario())
+    assert original.outgoing.empty() and replacement.outgoing.empty()
 
 
 @pytest.mark.parametrize("close_early", [True, False])
