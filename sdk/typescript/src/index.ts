@@ -32,11 +32,21 @@ export { SubagentTracker, type SubagentUpdate } from "./subagentTracker";
 
 export { Thread } from "./thread";
 export type { RunResult, RunStreamedResult, Input, UserInput } from "./thread";
+export type { UserInputHandler, UserInputRequest } from "./userInput";
+
+export { estimateCost } from "./cost";
+export type {
+  CostEstimate,
+  CostEstimateOptions,
+  CostUsage,
+  ModelRates,
+  ThreadUsageSnapshot,
+} from "./cost";
 
 export type { FunctionTool } from "./functionTools";
 export { Codex } from "./codex";
 
-export type { CodexOptions } from "./codexOptions";
+export type { CodexLauncher, CodexOptions, CodexProcess } from "./codexOptions";
 
 export type {
   StartThreadOptions,
@@ -48,4 +58,16 @@ export type {
 } from "./threadOptions";
 export type { CyberAccessProgram, TurnNotification, TurnOptions } from "./turnOptions";
 
+export { PreToolUseHookReviewError, runPreToolUseHook } from "./preToolUse";
+export type {
+  PreToolUseEvent,
+  PreToolUseDecision,
+  PreToolUseHook,
+  PreToolUseHookOptions,
+} from "./preToolUse";
 export type { ToolConfirmationOptions, ToolConfirmationRequest } from "./toolConfirmation";
+
+export { getDisplayText } from "./display";
+export type { DisplayTextTransform } from "./display";
+export { watchLocalFile } from "./watchLocalFile";
+export type { LocalFileEvent, LocalFileWatchOptions } from "./watchLocalFile";
