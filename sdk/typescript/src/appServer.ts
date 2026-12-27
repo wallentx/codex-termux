@@ -1,36 +1,105 @@
-import { createInterface } from "node:readline";
+import { createHash } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import path from "node:path";
 import { Readable } from "node:stream";
-import { types } from "node:util";
+import { isDeepStrictEqual, types } from "node:util";
 
+import type { InitializeResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/InitializeResponse";
+import type { ResponseItem } from "../../../codex-rs/app-server-protocol/schema/typescript/ResponseItem";
 import type { ServerNotification } from "../../../codex-rs/app-server-protocol/schema/typescript/ServerNotification";
 import type { ServerRequest } from "../../../codex-rs/app-server-protocol/schema/typescript/ServerRequest";
 import type { ConfigReadResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/ConfigReadResponse";
-import type { SandboxPolicy } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/SandboxPolicy";
 import type { ThreadReadResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/ThreadReadResponse";
-import { appServerApiKey, authenticateAppServer } from "./appServerAuth";
+import {
+  appServerApiKey,
+  authenticateAppServer,
+  checkCredentialStore,
+  configuredProvider,
+  providerKeyConfig,
+  requireEphemeralStore,
+  needsEnvironmentLogin,
+  providerNeedsEnvironmentKey,
+} from "./appServerAuth";
+import { AppServerCells } from "./appServerCells";
+import {
+  AppServerConnection,
+  type AppServerSession,
+  type Message,
+  type ThreadResponse,
+} from "./appServerConnection";
 import { AppServerEvents } from "./appServerEvents";
 import { AppServerGoals } from "./appServerGoals";
 import { appServerOptions, resumeOverrides } from "./appServerOptions";
-import { resolveThreadId } from "./appServerResume";
+import { canonicalThreadId, resolveThreadId } from "./appServerResume";
 import { abortError, type CodexCli } from "./cli";
-import type { ThreadEvent } from "./events";
+import { type ThreadEvent, TurnFailedError } from "./events";
 import type { TurnTools } from "./functionTools";
 import type { Input } from "./thread";
 import type { ThreadOptions } from "./threadOptions";
-import type { TurnOptions } from "./turnOptions";
+import {
+  cloneTurnNotification,
+  isTurnNotification,
+  type ServerTurnNotification,
+  type TurnOptions,
+} from "./turnOptions";
 
-type Message =
-  | ServerRequest
-  | ServerNotification
-  | { id: string; error: { message: string } }
-  | { id: string; result: unknown };
+// Replaced by the npm release build. Source checkouts have no published version.
+declare const __CODEX_SDK_VERSION__: string;
 
-type ThreadResponse = {
-  thread: { id: string };
-  sandbox: SandboxPolicy;
-  runtimeWorkspaceRoots?: string[];
-  collaborationMode?: { mode: string } | null;
-};
+// Only path settings can change spelling. Compare instructions and other strings literally.
+const projectPathSettings = new Set([
+  "model_instructions_file",
+  "experimental_compact_prompt_file",
+  "js_repl_node_path",
+  "js_repl_node_module_dirs",
+  "log_dir",
+  "sqlite_home",
+  "sandbox_workspace_write.writable_roots",
+  "skills.config.path",
+]);
+
+function projectLayers({ layers }: ConfigReadResponse) {
+  return (layers ?? []).flatMap(({ name, config, disabledReason }) =>
+    name.type === "project" && !disabledReason ? [{ folder: name.dotCodexFolder, config }] : [],
+  );
+}
+
+async function sameProjectConfig(logical: ConfigReadResponse, physical: ConfigReadResponse) {
+  const projects = projectLayers(logical);
+  const targets = projectLayers(physical);
+  if (projects.length !== targets.length) return false;
+  for (const [index, { folder, config }] of projects.entries()) {
+    const target = targets[index]!;
+    // Project rules and hooks can differ even when the config files are empty.
+    if ((await realpath(folder)) !== (await realpath(target.folder))) return false;
+    if (isDeepStrictEqual(config, target.config)) continue;
+
+    // App Server resolves paths relative to .codex, including paths outside the cwd.
+    // Only substitute the verified project prefix. Its parent may differ through a link.
+    const root = path.dirname(folder);
+    const resolved = await realpath(root);
+    const normalize = (value: unknown, field = ""): unknown => {
+      if (Array.isArray(value)) return value.map((item) => normalize(item, field));
+      if (value && typeof value === "object") {
+        return Object.fromEntries(
+          Object.entries(value).map(([key, item]) => [
+            key,
+            normalize(item, field ? field + "." + key : key),
+          ]),
+        );
+      }
+      if (!projectPathSettings.has(field) && !/^agents\.[^.]+\.config_file$/.test(field))
+        return value;
+      if (typeof value !== "string" || path.normalize(value) !== value) return value;
+      if (value === root) return resolved;
+      return value.startsWith(root + path.sep)
+        ? path.join(resolved, value.slice(root.length))
+        : value;
+    };
+    if (!isDeepStrictEqual(normalize(config), normalize(target.config))) return false;
+  }
+  return true;
+}
 
 // serde_json drops a whole line without replying on invalid Unicode or excessive nesting.
 function serializeRequest(message: unknown) {
@@ -73,9 +142,10 @@ function startupHint(stderr: string): string | undefined {
   return undefined;
 }
 
-/** A turn owns one stdio connection. Dropping the iterator also closes the server. */
+/** A command and its unread output belong to the server that started it. */
 export async function* runAppServerTurn(
   cli: CodexCli,
+  session: AppServerSession,
   requestedThread: string | null,
   thread: ThreadOptions,
   input: Input,
@@ -84,26 +154,90 @@ export async function* runAppServerTurn(
 ): AsyncGenerator<ThreadEvent> {
   const { signal } = turn;
   if (signal?.aborted) throw abortError(signal);
-  const { cwd, config, startParams, resumeParams, turnParams } = await appServerOptions(
-    input,
-    thread,
-    turn,
-  );
-  const apiKey = appServerApiKey(cli.options);
+  const generation = session.generation;
+  const options = await appServerOptions(input, thread, turn, cli.options.env);
+  const launch = cli.prepareAppServer(options.cwd, options.config, options.serverCwd);
+  const explicitKey = cli.options.apiKey;
+  const apiKey = appServerApiKey({ apiKey: explicitKey, env: launch.env });
   if (signal?.aborted) throw abortError(signal);
-  const child = cli.startAppServer(cwd, config, apiKey);
-  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  let initialized = false;
+  // Compare the actual launch inputs without retaining a second copy of the credentials.
+  const settings = createHash("sha256")
+    .update(
+      JSON.stringify([
+        launch,
+        explicitKey,
+        options.cwd, // threadSource is used only at creation, never on resume.
+        options.resumeParams,
+        [...new Set(options.directories)],
+      ]),
+    )
+    .digest("hex");
+  const context = { cli, session, generation, requestedThread, thread, turn, tools, options };
+  const idle = session.find(
+    requestedThread && (canonicalThreadId(requestedThread) ?? requestedThread),
+  );
+  if (idle) {
+    if (idle.settings === settings) {
+      yield* runConnection(context, idle, {});
+      return;
+    }
+    // A replacement server cannot resume until the old writer releases its lock.
+    await idle.close();
+    if (signal?.aborted) throw abortError(signal);
+  }
+
+  const initialKey = explicitKey ? apiKey : undefined;
+  const server = new AppServerConnection(cli.startAppServer(launch, initialKey), settings);
+  const next = yield* runConnection(context, server, {
+    apiKey: initialKey,
+    checkEnvironment: apiKey ? launch.env : undefined,
+  });
+  if (!next) return;
+  if (signal?.aborted) throw abortError(signal);
+  if (next instanceof AppServerConnection) {
+    // While the lookup server closed another handle could have taken this writer.
+    if (session.find(next.thread!.thread.id) !== next) throw new Error("Thread is no longer idle");
+    yield* runConnection(context, next, {});
+    return;
+  }
+  const child = cli.startAppServer(launch, apiKey, "environment");
+  yield* runConnection(context, new AppServerConnection(child, settings), {
+    apiKey,
+    restart: next,
+  });
+}
+
+type TurnContext = {
+  session: AppServerSession;
+  generation: number;
+  cli: CodexCli;
+  requestedThread: string | null;
+  thread: ThreadOptions;
+  turn: TurnOptions;
+  tools: TurnTools;
+  options: Awaited<ReturnType<typeof appServerOptions>>;
+};
+
+type Restart = { resumeId: string | null; directory: string; deferLogin: boolean };
+
+async function* runConnection(
+  { cli, session, generation, requestedThread, thread, turn, tools, options }: TurnContext,
+  connection: AppServerConnection,
+  {
+    apiKey,
+    checkEnvironment,
+    restart,
+  }: { apiKey?: string; checkEnvironment?: NodeJS.ProcessEnv; restart?: Restart },
+): AsyncGenerator<ThreadEvent, Restart | AppServerConnection | undefined> {
+  const { signal } = turn;
+  const { cwd, startParams, resumeParams, turnParams, onNotification } = options;
+  let retry: Restart | AppServerConnection | undefined;
+  const { child, lines, closed } = connection;
+  const reusing = !!connection.thread;
+  let initialized = reusing;
   let started = false;
   let finished = false;
   let terminalError: Error | undefined;
-  // Buffer a small tail only during startup. Drain and discard later diagnostics.
-  let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-    if (!initialized) stderr = (stderr + chunk).slice(-4096);
-  });
-
   // Keep RPC replies independent of iteration, but pause input if the consumer falls behind.
   const events = new Readable({
     objectMode: true,
@@ -111,18 +245,36 @@ export async function* runAppServerTurn(
       if (!finished) lines.resume();
     },
   });
-  function enqueue(event: ThreadEvent) {
-    if (!events.push(event)) lines.pause();
+  function enqueue(event: ThreadEvent | ServerTurnNotification) {
+    if (!events.push(event) && !goals?.waiting) lines.pause();
   }
   const startupWarnings: ThreadEvent[] = [];
+  let brokenRules: string | undefined;
+  const rulesError = "Error loading rules. Fix the custom command rules before running a turn.";
   const adapter = new AppServerEvents();
-  const callbacks = new Map<string, AbortController>();
+  const cells = new AppServerCells(
+    connection.cells,
+    tools.definitions.map((tool) => tool.name),
+  );
+  const callbacks = new Map<string, { turnId: string; controller: AbortController }>();
   type ToolCall = Extract<ServerRequest, { method: "item/tool/call" }>;
+  const beforeWait: ToolCall[] = [];
   const beforeTurnReply: (ServerNotification | ToolCall)[] = [];
   let threadId: string | null = null;
+  let writableRoots: string[] | undefined;
   let turnId: string | undefined;
+  let turnAnnounced = false;
   let goals: AppServerGoals | undefined;
-  let forceClose: NodeJS.Timeout | undefined;
+  // Keep each call until its tool result arrives, even if the process exits first.
+  const commands = new Map<string, string | null>();
+  let retain = reusing;
+  let resumedCodeMode = false;
+  // An idle writer stays with its previous handle until the new prompt passes validation.
+  let released = reusing;
+  let restoreIdle: (() => boolean) | undefined;
+  let registrationTimeout: NodeJS.Timeout | undefined;
+  let finalEvent: ThreadEvent | ServerTurnNotification | undefined;
+  let interruption: Promise<void> | undefined;
   // Startup requests are sequential. The server can interleave its own requests at any time.
   let pending:
     | { id: string; resolve: (value: unknown) => void; reject: (err: Error) => void }
@@ -152,27 +304,71 @@ export async function* runAppServerTurn(
   }
 
   function cancel() {
-    finish(signal?.aborted ? abortError(signal) : undefined, true);
+    const error = signal?.aborted ? abortError(signal) : undefined;
+    if (!finished && restoreIdle && error) {
+      // A pending resume can still replace the grants. Drain its reply before
+      // handing the writer back, with the same grace period as an interrupt.
+      registrationTimeout = setTimeout(() => finish(error, true), 2000).unref();
+      return;
+    }
+    finish(error, true);
+  }
+
+  function rejectTool(id: ToolCall["id"]) {
+    send({ id, error: { code: -32602, message: "Tool request outside the active turn" } });
   }
 
   function cancelCallbacks() {
-    for (const callback of callbacks.values()) callback.abort();
+    for (const { id } of beforeWait.splice(0)) rejectTool(id);
+    for (const callback of callbacks.values()) callback.controller.abort();
     callbacks.clear();
+  }
+
+  function release() {
+    if (released) return true;
+    if (
+      !retain ||
+      !connection.open ||
+      generation !== session.generation ||
+      session.threadId !== threadId
+    )
+      return false;
+    session.keep(connection);
+    released = true;
+    return true;
+  }
+
+  function trackCodeMode(item: ResponseItem) {
+    if (item.type === "custom_tool_call" && item.name === "exec") retain = true;
   }
 
   function finish(error?: Error, interrupt = false) {
     if (finished) return;
+    clearTimeout(registrationTimeout);
     signal?.removeEventListener("abort", cancel);
     if (interrupt && started && !goals?.waiting && child.stdin.writable) {
-      // This process owns only this turn. The ID can still be pending at cancellation.
-      send({
-        id: "turn/interrupt",
-        method: "turn/interrupt",
-        params: { threadId, turnId: turnId ?? "" },
-      });
+      // An interrupt can be sent after this consumer has stopped reading.
+      const interruptTurn = (id: string) => {
+        const line = encode({
+          id: "turn/interrupt",
+          method: "turn/interrupt",
+          params: { threadId, turnId: id },
+        });
+        if (line) child.stdin.write(line);
+      };
+      // The server can save a session ID before the SDK sees the tool result.
+      if (commands.size) retain = true;
+      // A slow reader can leave the first Code Mode call queued behind other events.
+      if (retain || lines.isPaused()) {
+        interruption = connection
+          .waitForInterrupt(turnId, turnAnnounced, beforeTurnReply, interruptTurn, trackCodeMode)
+          .then(async (idle) => {
+            if (!idle || !release()) await connection.close();
+          });
+      } else interruptTurn(turnId ?? "");
     }
-    finished = true;
     cancelCallbacks();
+    finished = true;
     goals?.close();
     pending?.reject(error ?? new Error("App Server closed"));
     // Destroying a Readable drops unread items. Only the caller can discard
@@ -182,62 +378,213 @@ export async function* runAppServerTurn(
       terminalError = error;
       events.push(null);
     }
-    lines.close();
-    child.stdin.end();
-    forceClose = setTimeout(() => child.kill("SIGKILL"), 2000).unref();
+    if (!interruption && (!retain || (started && (error || interrupt))))
+      session.shutdown(connection);
   }
 
   function fail(error: unknown) {
+    if (registrationTimeout && signal) return finish(abortError(signal), true);
     finish(error instanceof Error ? error : new Error("App Server failed"));
   }
 
+  function rejectRegistration(error: Error) {
+    if (restoreIdle) {
+      released = restoreIdle();
+      retain = released;
+      restoreIdle = undefined;
+    }
+    fail(error);
+  }
+
+  function readConfig(cwd: string, includeLayers = true) {
+    return request("config/read", {
+      cwd,
+      includeLayers,
+      excludeOrigins: true,
+    }) as Promise<ConfigReadResponse>;
+  }
+
+  // A title or alternate UUID spelling can resolve to a known thread.
+  // Check the saved definitions before claiming any tools on that thread.
+  function checkResolvedTools(id: string) {
+    if (!tools.registered && tools.definitions.length) {
+      const known = cli.toolDefinitions.get(id);
+      if (known) tools.checkDefinitions(known);
+    }
+  }
+
+  function resumeThreadParams(threadId: string) {
+    return {
+      threadId,
+      excludeTurns: true,
+      // Even an empty list lets us tell whether a retained server requires later claims.
+      dynamicToolRegistrations: tools.definitions.map(({ name }) => ({ name })),
+    };
+  }
+
   async function start() {
-    await request("initialize", {
-      clientInfo: { name: "codex_sdk_ts", version: "0.0.0" },
+    const { codexHome } = (await request("initialize", {
+      clientInfo: {
+        name: "codex_sdk_ts",
+        version: typeof __CODEX_SDK_VERSION__ === "string" ? __CODEX_SDK_VERSION__ : "0.0.0",
+      },
       capabilities: { experimentalApi: true },
-    });
+    })) as InitializeResponse;
     initialized = true;
-    stderr = "";
+    connection.stderr = "";
     send({ method: "initialized" });
-    const resumeId = await resolveThreadId(requestedThread, cwd, request);
+    const resumeId = restart
+      ? restart.resumeId
+      : await resolveThreadId(requestedThread, cwd, request);
     threadId = resumeId;
-    let overrides = {};
-    if (
-      apiKey ||
-      (resumeId &&
-        (cli.options.config ||
-          cli.options.configOverrides?.length ||
-          thread.networkAccessEnabled !== undefined))
-    ) {
-      const settings = (await request("config/read", {
-        includeLayers: resumeId !== null,
-        excludeOrigins: true,
-      })) as ConfigReadResponse;
-      if (apiKey) await authenticateAppServer(apiKey, request, settings);
-      if (resumeId) {
-        const resumeDirectory = async () => {
-          if (thread.workingDirectory) return cwd;
-          const saved = (await request("thread/read", {
-            threadId: resumeId,
-            includeTurns: false,
-          })) as ThreadReadResponse;
-          return saved.thread.cwd;
-        };
-        overrides = await resumeOverrides(settings, resumeDirectory, thread.sandboxMode);
+    if (resumeId) checkResolvedTools(resumeId);
+    // The last stream can still be paused at turn.completed while its server exits.
+    if (resumeId) await cli.closingWriters.get(resumeId);
+    // A title must be resolved on the server before we can find its idle writer.
+    const held = resumeId && resumeId !== requestedThread && session.find(resumeId);
+    if (held) {
+      if (held.settings === connection.settings) {
+        retry = held;
+        finish();
+        return;
       }
+      await held.close();
+    }
+    // The thread starts in the physical cwd. Resolve caller-supplied roots
+    // against the logical path even on the first turn through a symlink.
+    const logicalCwd = resumeParams.cwd;
+    const linkedDirectory = logicalCwd != null && logicalCwd !== cwd;
+    const checkTrust = !resumeId && !!startParams.cwd && thread.sandboxMode !== "read-only";
+    const includeLayers = resumeId !== null || linkedDirectory || checkTrust;
+    let overrides: typeof resumeParams = {};
+    const followUpModel = session.hasStarted && !options.modelReasoningEffort && resumeParams.model;
+    let savedModel: string | null | undefined;
+    // Check the restored project's credential store before login. A second
+    // resume just to discover that path would also start MCP servers twice.
+    const deferredKey = restart?.deferLogin ? apiKey : undefined;
+    if (apiKey || checkEnvironment || includeLayers) {
+      let directory = restart?.directory ?? resumeParams.cwd ?? cwd;
+      let savedProvider: string | undefined;
+      if (resumeId) {
+        const saved = (await request("thread/read", {
+          threadId: resumeId,
+          includeTurns: false,
+        })) as ThreadReadResponse;
+        savedProvider = saved.thread.modelProvider;
+        savedModel = saved.thread.model;
+        if (!thread.workingDirectory && !restart) directory = saved.thread.cwd;
+      }
+
+      const settings = await readConfig(directory, includeLayers || !!apiKey);
+      let physical = settings;
+      if (!resumeId && linkedDirectory) {
+        // Refuse to run under another project's policy when resolving a symlink.
+        physical = await readConfig(cwd);
+        if (!(await sameProjectConfig(settings, physical))) {
+          throw new Error(
+            "The working directory and its symlink target load different Codex project settings. Set workingDirectory to the intended project directly.",
+          );
+        }
+      }
+      if (includeLayers) {
+        const resolved = resumeOverrides(settings, thread.sandboxMode);
+        if (resumeId) {
+          overrides = resolved.params;
+          // Resumes omit raw exec calls, so the first cell can run without a notification.
+          const features = settings.config.features;
+          if (features && typeof features === "object" && "code_mode" in features) {
+            const mode = features.code_mode;
+            resumedCodeMode =
+              mode === true ||
+              (!!mode && typeof mode === "object" && "enabled" in mode && mode.enabled === true);
+          }
+          // Repeating the provider, model or effort can reset other saved settings.
+          if (overrides.modelProvider === savedProvider) delete overrides.modelProvider;
+          if (overrides.model === savedModel) delete overrides.model;
+          if (overrides.config?.model_reasoning_effort && savedModel)
+            overrides.model ??= savedModel;
+          writableRoots = resolved.writableRoots;
+        } else if (resolved.writableRoots) {
+          // Correct a symlink-relative root before the server grants the physical sibling.
+          startParams.config = { "sandbox_workspace_write.writable_roots": resolved.writableRoots };
+        }
+      }
+      if (checkTrust) await options.preserveTrust(physical);
+      if (checkEnvironment) {
+        // App Server rejects provider changes on resume. Avoid sending the key
+        // to a login or launching a provider process for a rejected request.
+        if (savedProvider && overrides.modelProvider && savedProvider !== overrides.modelProvider) {
+          throw new Error(
+            "Cannot change this thread's model provider on resume. Remove the model_provider override or start a new thread.",
+          );
+        }
+        const provider = configuredProvider(settings, savedProvider);
+        // App Server uses a provider's own bearer credentials before account
+        // auth. Keep the workspace login and its policies in that case.
+        const needsKey = apiKey
+          ? await providerNeedsEnvironmentKey(
+              provider,
+              apiKey,
+              checkEnvironment,
+              settings,
+              options.serverCwd,
+            )
+          : provider?.requires_openai_auth !== false &&
+            typeof provider?.env_key !== "string" &&
+            typeof provider?.experimental_bearer_token !== "string" &&
+            (await needsEnvironmentLogin(request, codexHome, cwd, directory));
+        if (needsKey) {
+          if (apiKey) requireEphemeralStore(settings);
+          // The replacement server masks the caller's store with its own
+          // ephemeral flag. Decide now, using this launch's original key source.
+          const deferLogin =
+            !apiKey &&
+            resumeId !== null &&
+            !logicalCwd &&
+            checkCredentialStore(settings, "sessionFlags") === undefined;
+          retry = { resumeId, directory, deferLogin };
+          finish();
+          return;
+        }
+        const providers = apiKey && providerKeyConfig(settings, savedProvider, apiKey);
+        if (providers) {
+          const params = resumeId ? overrides : startParams;
+          (params.config ??= {}).model_providers = providers;
+        }
+      }
+      if (apiKey && !deferredKey) await authenticateAppServer(apiKey, request, settings);
     }
     if (resumeId !== null) {
-      send({
-        id: "thread/resume",
-        method: "thread/resume",
-        params: { ...overrides, ...resumeParams, excludeTurns: true, threadId: resumeId },
-      });
+      connection.cells.resumedTurns = new Map();
+      const params = { ...overrides, ...resumeParams, ...resumeThreadParams(resumeId) };
+      // Repeating the thread's model on a follow-up resets its saved effort to the current default.
+      if (followUpModel && followUpModel === savedModel && !params.config?.model_reasoning_effort)
+        delete params.model;
+      if (!resumeParams.cwd && (writableRoots?.length || deferredKey)) {
+        // thread/read canonicalizes symlinks. Only thread/resume returns the logical cwd.
+        // Let the server resolve the launch flags there before replacing saved roots.
+        delete params.config?.["sandbox_workspace_write.writable_roots"];
+        const result = (await request("thread/resume", params)) as ThreadResponse;
+        if (!result.cwd) throw new Error("App Server did not return the saved working directory.");
+        const restored = await readConfig(result.cwd);
+        if (deferredKey) {
+          checkCredentialStore(restored, "project");
+          await authenticateAppServer(deferredKey, request, restored);
+        }
+        if (!result.activePermissionProfile && writableRoots?.length) {
+          writableRoots = resumeOverrides(restored, thread.sandboxMode).writableRoots;
+        }
+        startTurn(result);
+      } else {
+        send({ id: "thread/resume", method: "thread/resume", params });
+      }
     } else {
       send({
         id: "thread/start",
         method: "thread/start",
         params: {
           ...startParams,
+          disableImplicitProjectTrust: startParams.cwd ? true : undefined,
           experimentalRawEvents: true,
           dynamicTools: tools.definitions.length ? tools.definitions : undefined,
         },
@@ -245,34 +592,140 @@ export async function* runAppServerTurn(
     }
   }
 
-  // Handle the reply synchronously. The next line in the same stdout chunk
+  // The launcher loads its own project first. On resume only the reply identifies
+  // the saved directory, and thread/start can deduplicate a shared rule warning.
+  async function checkRuleSource(folder: string, directory: string) {
+    if (!directory || directory === options.serverCwd) throw new Error(rulesError);
+    const caller = await readConfig(options.serverCwd);
+    if (
+      !caller.layers?.some(
+        ({ name, disabledReason }) =>
+          !disabledReason && name.type === "project" && name.dotCodexFolder === folder,
+      )
+    )
+      throw new Error(rulesError);
+
+    const active = await readConfig(directory);
+    if (!active.layers?.length) throw new Error(rulesError);
+    const origin = await realpath(folder);
+    for (const { name, disabledReason } of active.layers) {
+      if (disabledReason) continue;
+      if (name.type === "project" || name.type === "user") {
+        const root = name.type === "project" ? name.dotCodexFolder : path.dirname(name.file);
+        if ((await realpath(root)) === origin) throw new Error(rulesError);
+      } else if ("file" in name && path.dirname(name.file) === folder) {
+        throw new Error(rulesError);
+      }
+    }
+  }
+
+  // Keep normal startup synchronous. The next line in the same stdout chunk
   // can already contain a notification belonging to the new thread.
   function startTurn(result: ThreadResponse) {
+    if (brokenRules) {
+      void checkRuleSource(brokenRules, result.cwd)
+        .then(() => sendTurn(result))
+        .catch(fail);
+    } else {
+      sendTurn(result);
+    }
+  }
+
+  function rememberThread(
+    result: ThreadResponse,
+    runtimeWorkspaceRoots = result.runtimeWorkspaceRoots,
+  ) {
+    connection.thread = {
+      thread: { id: result.thread.id },
+      dynamicToolRegistrations: result.dynamicToolRegistrations,
+      cwd: result.cwd,
+      activePermissionProfile: result.activePermissionProfile,
+      sandbox: result.sandbox,
+      runtimeWorkspaceRoots,
+      collaborationMode: result.collaborationMode,
+    };
+  }
+
+  function sendTurn(result: ThreadResponse) {
     threadId = result.thread.id;
     if (!threadId) throw new Error("Missing App Server thread ID");
-    // A rejected first prompt leaves no saved thread to resume on retry.
+    const cached = result === connection.thread;
+    if (cached) checkResolvedTools(threadId);
+    // thread/start grants the initial catalog. Older servers omit grants on resume.
+    const grants = result.dynamicToolRegistrations;
+    const missing =
+      grants &&
+      tools.definitions.find(
+        ({ name }) =>
+          !grants.some(
+            (grant) => grant.name === name && grant.namespace == null && !grant.unavailableOnThread,
+          ),
+      );
+    if (missing && !cached)
+      return rejectRegistration(
+        new Error(`App Server did not grant tool "${missing.name}" on this thread.`),
+      );
+    // Named profiles ignore legacy writable_roots, including on a fresh resume.
+    const replacementRoots =
+      writableRoots && !result.activePermissionProfile ? [result.cwd, ...writableRoots] : undefined;
+    const params = turnParams(result.runtimeWorkspaceRoots, result.sandbox, replacementRoots);
     const line = encode({
       id: "turn/start",
       method: "turn/start",
-      params: { ...turnParams(result.runtimeWorkspaceRoots, result.sandbox), threadId },
+      params: { ...params, threadId },
     });
     if (!line || finished) return;
+    if (signal?.aborted) return fail(abortError(signal));
+    if (missing) {
+      // Validate both requests before borrowing the writer that holds commands and cells.
+      const registration = encode({
+        id: "thread/resume",
+        method: "thread/resume",
+        params: resumeThreadParams(threadId),
+      });
+      if (!registration || finished) return;
+      if (signal?.aborted) return fail(abortError(signal));
+      restoreIdle = session.captureIdleOwner(threadId);
+      attach();
+      // Until the reply arrives we cannot safely reuse the previous grants.
+      retain = false;
+      child.stdin.write(registration);
+      return;
+    }
+    if (cached) attach();
+    else if (restoreIdle) {
+      retain = true;
+      restoreIdle = undefined;
+    }
+    rememberThread(result, params.runtimeWorkspaceRoots);
     goals = new AppServerGoals(
-      finish,
-      !turn.outputSchema && result.collaborationMode?.mode !== "plan",
+      (error) => {
+        if (error) enqueue(adapter.warning(error.message));
+        finish(error);
+      },
+      !params.outputSchema && result.collaborationMode?.mode !== "plan",
+      onNotification ? enqueue : undefined,
     );
     started = true;
+    retain ||= resumedCodeMode || (!!connection.cells.resumedTurns && tools.definitions.length > 0);
     enqueue({ type: "thread.started", thread_id: threadId });
     for (const warning of startupWarnings) enqueue(warning);
     startupWarnings.length = 0;
     child.stdin.write(line);
   }
 
-  function dispatchTool({ id, params }: ToolCall) {
-    if (!started || goals?.waiting || params.threadId !== threadId || params.turnId !== turnId) {
-      send({ id, error: { code: -32602, message: "Tool request outside the active turn" } });
+  function dispatchTool(call: ToolCall) {
+    const { id, params } = call;
+    const allowed =
+      started &&
+      !goals?.waiting &&
+      params.threadId === threadId &&
+      (params.turnId === turnId || cells.accept(params));
+    if (allowed === "pending") {
+      beforeWait.push(call);
       return;
     }
+    if (!allowed) return rejectTool(id);
     // Code Mode can be waiting for multiple calls. Reply to each by RPC ID,
     // even when the callbacks finish in a different order.
     if (callbacks.has(params.callId)) {
@@ -280,7 +733,7 @@ export async function* runAppServerTurn(
       return;
     }
     const callback = new AbortController();
-    callbacks.set(params.callId, callback);
+    callbacks.set(params.callId, { turnId: params.turnId, controller: callback });
     // Finish replaying early notifications before entering host code. A later
     // notification in that same batch may already have cancelled this call.
     void Promise.resolve()
@@ -292,7 +745,17 @@ export async function* runAppServerTurn(
   }
 
   function handle(message: Message) {
-    if ("error" in message) throw new Error(`${message.id}: ${message.error.message}`);
+    if ("error" in message) {
+      const error = new Error(`${message.id}: ${message.error.message}`);
+      if (message.id === "thread/resume" && restoreIdle) return rejectRegistration(error);
+      if (message.id === "turn/start" && !turnId) {
+        // A new thread has no saved rollout until the server accepts a prompt.
+        if (requestedThread === null) retain = true;
+        started = false;
+        return finish(error);
+      }
+      throw error;
+    }
     if ("result" in message) {
       if (pending && message.id === pending.id) {
         pending.resolve(message.result);
@@ -302,13 +765,21 @@ export async function* runAppServerTurn(
         message.id === (threadId !== null ? "thread/resume" : "thread/start")
       ) {
         if (message.id === "thread/start") tools.registered = tools.definitions;
-        startTurn(message.result as ThreadResponse);
+        const result = message.result as ThreadResponse;
+        if (restoreIdle) {
+          // This server already reported grants. A refresh must identify the same
+          // thread and replace its settings even if this prompt will not run.
+          if (result.thread.id !== threadId || !Array.isArray(result.dynamicToolRegistrations))
+            throw new Error("Invalid App Server tool registration reply");
+          rememberThread(result);
+          if (signal?.aborted) return rejectRegistration(abortError(signal));
+        }
+        startTurn(result);
       } else if (message.id === "turn/start" && !turnId) {
         turnId = (message.result as { turn: { id: string } }).turn.id;
         if (!turnId) throw new Error("Missing App Server turn ID");
         for (const early of beforeTurnReply) {
-          if (finished) break;
-          handle(early);
+          if (!finished) handle(early);
         }
         beforeTurnReply.length = 0;
       }
@@ -346,13 +817,41 @@ export async function* runAppServerTurn(
     const { params } = message;
     if (params && "threadId" in params && params.threadId && params.threadId !== threadId) return;
     if (!started) {
+      // Only drop startup warnings about the caller's own project. A shared
+      // parent can also supply the thread's rules, so keep its warning.
+      if (
+        startParams.cwd &&
+        message.method === "configWarning" &&
+        message.params.summary.startsWith(
+          "Project-local config, hooks, and exec policies are disabled",
+        )
+      ) {
+        const folders = [...message.params.summary.matchAll(/^ +\d+\. (.+[\\/])\.codex\r?$/gm)];
+        if (
+          folders.length &&
+          folders.every(
+            ([, root]) =>
+              (options.serverCwd + path.sep).startsWith(root!) &&
+              !(cwd + path.sep).startsWith(root!),
+          )
+        )
+          return;
+      }
       // Match exec's refusal to run without the user's command rules. App Server
       // reports this as a startup warning and provides no structured error code.
       if (
         message.method === "configWarning" &&
         message.params.summary === "Error parsing rules; custom rules not applied."
       ) {
-        throw new Error("Error loading rules. Fix the custom command rules before running a turn.");
+        const file = message.params.path;
+        if (brokenRules || !(startParams.cwd || requestedThread) || !file || !path.isAbsolute(file))
+          throw new Error(rulesError);
+        const rules = path.dirname(file);
+        const folder = path.dirname(rules);
+        if (path.basename(rules) !== "rules" || path.basename(folder) !== ".codex")
+          throw new Error(rulesError);
+        brokenRules = folder;
+        return;
       }
       if (
         message.method === "configWarning" ||
@@ -369,64 +868,181 @@ export async function* runAppServerTurn(
       beforeTurnReply.push(message);
       return;
     }
-    if (!goals?.accept(message, turnId)) return;
-    if (message.method === "turn/started") turnId = message.params.turn.id;
+    if (
+      (message.method === "item/started" || message.method === "item/completed") &&
+      message.params.turnId !== turnId &&
+      message.params.threadId === threadId
+    ) {
+      cells.track(message.params.item, message.params.turnId, message.method === "item/started");
+    }
     if (message.method === "item/completed" && message.params.item.type === "dynamicToolCall") {
       // Code Mode can terminate a single cell while other calls are still running.
       const callId = message.params.item.id;
-      callbacks.get(callId)?.abort();
-      callbacks.delete(callId);
+      const callback = callbacks.get(callId);
+      if (callback?.turnId === message.params.turnId) {
+        callback.controller.abort();
+        callbacks.delete(callId);
+      }
     }
-    for (const event of adapter.handle(message)) {
-      enqueue(event);
-      // Like exec's nonzero exit, reject only after the reader receives turn.failed.
-      if (event.type === "turn.failed") return finish(new Error(event.error.message));
+    if (!goals?.accept(message, turnId)) return;
+    if (message.method === "turn/started") {
+      turnId = message.params.turn.id;
+      turnAnnounced = true;
+    }
+    if (
+      message.method === "item/started" &&
+      message.params.item.type === "commandExecution" &&
+      message.params.item.processId != null
+    ) {
+      commands.set(message.params.item.id, null);
+    } else if (
+      message.method === "item/completed" &&
+      message.params.item.type === "commandExecution" &&
+      commands.has(message.params.item.id)
+    ) {
+      // Resume omits raw results. A command that finished before the CLI's
+      // unified_exec::MIN_YIELD_TIME_MS cannot have yielded a session.
+      const { id, processId, durationMs } = message.params.item;
+      if (requestedThread && durationMs != null && durationMs < 250) {
+        commands.delete(id);
+      } else {
+        commands.set(id, processId);
+      }
+    } else if (message.method === "rawResponseItem/completed") {
+      // Code Mode keeps cell IDs and stored values in the server, even without a shell command.
+      const item = message.params.item;
+      if (cells.observe(item, turnId)) {
+        for (const call of beforeWait.splice(0)) dispatchTool(call);
+      }
+      trackCodeMode(item);
+      if (item.type === "custom_tool_call_output" && commands.size) {
+        retain = true;
+      } else if (
+        item.type === "function_call_output" &&
+        item.call_id !== undefined &&
+        commands.has(item.call_id)
+      ) {
+        // A delayed batch can report a session after its command has exited.
+        // Match only the tool header, never text printed by the command.
+        const { call_id, output } = item;
+        const processId = commands.get(call_id);
+        const header = typeof output === "string" ? output.split("\nOutput:", 1)[0] : undefined;
+        if (
+          processId === null ||
+          header?.split("\n").includes(`Process running with session ID ${processId}`)
+        ) {
+          retain = true;
+        }
+        commands.delete(call_id);
+      }
+    } else if (
+      (message.method === "item/started" || message.method === "item/completed") &&
+      (message.params.item.type === "mcpToolCall" ||
+        (message.params.item.type === "subAgentActivity" &&
+          message.params.item.kind === "started") ||
+        (message.params.item.type === "collabAgentToolCall" &&
+          message.params.item.tool === "spawnAgent" &&
+          message.params.item.status === "completed"))
+    ) {
+      // Subagents and MCP state live in this process. A failed or interrupted
+      // call may already have changed the state needed by a retry.
+      retain = true;
     }
     if (message.method === "turn/completed") {
+      if (commands.size) retain = true;
+      if (message.params.turn.status === "completed" && !goals.waiting && onNotification)
+        finalEvent = message;
+    }
+    if (onNotification && isTurnNotification(message)) {
+      const { params } = message;
+      const id = "turn" in params ? params.turn.id : params.turnId;
+      if (params.threadId === threadId && id === turnId) enqueue(message);
+    }
+    for (const event of adapter.handle(message)) {
+      if (event.type === "turn.completed" && !goals.waiting && !finalEvent) finalEvent = event;
+      enqueue(event);
+      // Like exec's nonzero exit, reject only after the reader receives turn.failed.
+      if (event.type === "turn.failed") {
+        // The server ended this turn. A provider error leaves earlier commands available.
+        if (retain) {
+          started = false;
+          finalEvent = event;
+        }
+        return finish(new TurnFailedError(event.error));
+      }
+    }
+    if (message.method === "turn/completed") {
+      if (message.params.turn.status === "completed") cells.complete(turnId);
       cancelCallbacks();
       if (message.params.turn.status === "interrupted") throw new Error("Turn interrupted");
       // Keep reading the next turn ID while the goal continuation timer is running.
       if (goals?.waiting) lines.resume();
-      else finish();
+      else {
+        finish();
+        // Hand off the writer even if the reader paused before the last event.
+        // Goal chains can have earlier completions still buffered for the caller.
+        const { id, rootTurnId } = message.params.turn;
+        if (!rootTurnId || rootTurnId === id) release();
+      }
     }
   }
 
-  signal?.addEventListener("abort", cancel, { once: true });
-  child.once("error", fail);
-  child.stdin.on("error", fail);
-  lines.once("error", fail);
-  lines.once("close", () => fail(new Error("App Server closed stdout before turn completion")));
-  child.once("close", (code, signal) => {
-    fail(new Error(`App Server exited before turn completion (${signal ?? code})`));
-  });
-  lines.on("line", (line) => {
-    if (finished || signal?.aborted) return;
-    try {
-      handle(JSON.parse(line));
-    } catch (error) {
-      // Parser diagnostics may include private fragments of server output.
-      fail(
-        error instanceof SyntaxError || error instanceof TypeError
-          ? new Error("Invalid App Server message")
-          : error,
-      );
-    }
-  });
+  function attach() {
+    released = false;
+    signal?.addEventListener("abort", cancel, { once: true });
+    connection.attach((message) => {
+      if (!finished && (!signal?.aborted || restoreIdle)) handle(message);
+    }, fail);
+  }
+
   try {
-    void start().catch(fail);
-    for await (const event of events) yield event;
+    if (connection.thread) startTurn(connection.thread);
+    else {
+      attach();
+      void start().catch(fail);
+    }
+    for await (const event of events) {
+      // Release before exposing the final completion. A reader may stop here or
+      // immediately run the next prompt without advancing this iterator again.
+      if (event === finalEvent) release();
+      // Share the stream's backpressure and isolate callback mutations from SDK items.
+      if ("method" in event) {
+        const pending = onNotification?.call(turn, cloneTurnNotification(event));
+        if (pending) await waitForNotification(pending, signal);
+      } else yield event;
+    }
     if (terminalError) throw terminalError;
+    if (!released) release();
   } catch (error) {
     if (!initialized && !signal?.aborted && error instanceof Error) {
       // stderr can finish after stdout. Wait for both before classifying the failure.
       await closed;
-      const hint = startupHint(stderr);
+      const hint = startupHint(connection.stderr);
       if (hint) throw new Error(`${error.message}. ${hint}`, { cause: error });
     }
     throw error;
   } finally {
     cancel();
-    await closed;
-    clearTimeout(forceClose);
+    if (interruption) await interruption;
+    // The server may have finished while the reader was still on turn.started.
+    if (!released && (!started || finalEvent)) release();
+    if (!released) await connection.close();
+  }
+  return retry;
+}
+
+// A handler can still be pending after the server has finished and removed its abort listener.
+async function waitForNotification(handler: Promise<void>, signal?: AbortSignal) {
+  if (!signal) return handler;
+  let onAbort: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(abortError(signal));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    await Promise.race([handler, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort!);
   }
 }

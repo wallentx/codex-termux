@@ -38,6 +38,59 @@ describe("Codex", () => {
     }
   });
 
+  it("checks the active project's rules separately from the launcher's", async () => {
+    const home = fs.realpathSync(process.env.CODEX_HOME!);
+    const caller = path.join(home, "caller");
+    const workingDirectory = path.join(home, "project");
+    for (const dir of [caller, workingDirectory]) {
+      fs.mkdirSync(path.join(dir, ".git"), { recursive: true });
+      fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+      fs.mkdirSync(path.join(dir, ".codex", "rules"), { recursive: true });
+      fs.appendFileSync(
+        path.join(home, "config.toml"),
+        `[projects.${JSON.stringify(dir)}]\ntrust_level = "trusted"\n`,
+      );
+    }
+    const rule = (dir: string) => path.join(dir, ".codex", "rules", "test.rules");
+    fs.writeFileSync(rule(caller), "prefix_rule(\n");
+    fs.writeFileSync(rule(workingDirectory), 'prefix_rule(pattern=["ls"], decision="allow")\n');
+    const { url, close, requests } = await startResponsesTestProxy({
+      responseBodies: ["start", "resume"].map((id) =>
+        sse(responseStarted(id), assistantMessage("Hi!"), responseCompleted(id)),
+      ),
+    });
+    const { client, cleanup } = createMockClient(url);
+    const previous = process.cwd();
+    const spy = appServerSpy();
+    try {
+      process.chdir(caller);
+      const thread = client.startThread({ workingDirectory });
+      await thread.run("start");
+      await client.resumeThread(thread.id!).run("resume");
+      // App Server deduplicates the launcher's warning when the project inherits it.
+      const nested = path.join(caller, "nested");
+      fs.mkdirSync(nested);
+      await expect(client.startThread({ workingDirectory: nested }).run("nested")).rejects.toThrow(
+        "Error loading rules",
+      );
+      fs.writeFileSync(rule(workingDirectory), "prefix_rule(\n");
+      await expect(client.startThread({ workingDirectory }).run("start")).rejects.toThrow(
+        "Error loading rules",
+      );
+      process.chdir(workingDirectory);
+      await expect(client.resumeThread(thread.id!).run("resume")).rejects.toThrow(
+        "Error loading rules",
+      );
+      expect(spy.params("turn/start")).toHaveLength(2);
+      expect(requests).toHaveLength(2);
+    } finally {
+      process.chdir(previous);
+      spy.restore();
+      cleanup();
+      await close();
+    }
+  }, 15000);
+
   it("returns thread events", async () => {
     const { url, close } = await startResponsesTestProxy({
       statusCode: 200,
@@ -69,6 +122,32 @@ describe("Codex", () => {
         reasoning_output_tokens: 0,
       });
       expect(thread.id).toEqual(expect.any(String));
+    } finally {
+      cleanup();
+      await close();
+    }
+  });
+
+  it("distinguishes missing usage from a reported zero on the first turn", async () => {
+    const zero = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+    const { url, close } = await startResponsesTestProxy({
+      responseBodies: [undefined, zero].map((usage) =>
+        sse(responseStarted("r"), assistantMessage("Hi!"), {
+          type: "response.completed",
+          response: { id: "r", usage },
+        }),
+      ),
+    });
+    const { client, cleanup } = createMockClient(url);
+    try {
+      expect((await client.startThread().run("Missing")).usage).toBeNull();
+      expect((await client.startThread().run("Zero")).usage).toEqual({
+        input_tokens: 0,
+        cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
+        output_tokens: 0,
+        reasoning_output_tokens: 0,
+      });
     } finally {
       cleanup();
       await close();
@@ -227,8 +306,10 @@ describe("Codex", () => {
     const spy = appServerSpy();
     try {
       const missing = client.resumeThread("01000000-0000-7000-8000-000000000000");
-      await expect(missing.run("continue")).rejects.toThrow("thread/resume");
+      // The credential check reads the saved provider before thread/resume.
+      await expect(missing.run("continue")).rejects.toThrow("thread/read");
       expect(spy.params("thread/start")).toHaveLength(0);
+      expect(spy.params("turn/start")).toHaveLength(0);
       expect(requests).toHaveLength(0);
     } finally {
       spy.restore();
@@ -688,11 +769,23 @@ describe("Codex", () => {
     });
 
     const { params, restore } = appServerSpy();
-    const { client, cleanup } = createMockClient(url);
+    const home = process.env.CODEX_HOME!;
+    const { client, cleanup } = createTestClient({
+      baseUrl: url,
+      config: { sandbox_workspace_write: { writable_roots: [] } },
+      env: { HOME: home, USERPROFILE: home },
+    });
 
     try {
       const thread = client.startThread({
-        additionalDirectories: ["../backend", "/tmp/shared"],
+        additionalDirectories: [
+          "../backend",
+          "/tmp/shared",
+          "~",
+          "~/shared",
+          "~//shared",
+          "~other",
+        ],
       });
       await thread.run("test additional dirs");
 
@@ -702,6 +795,9 @@ describe("Codex", () => {
             process.cwd(),
             path.resolve("../backend"),
             path.resolve("/tmp/shared"),
+            home,
+            path.join(home, "shared"),
+            path.resolve("~other"),
           ],
         },
       ]);
@@ -712,7 +808,7 @@ describe("Codex", () => {
     }
   });
 
-  it("sends the output schema directly with the turn", async () => {
+  it("sends the output schema as it was when the turn started", async () => {
     const { url, close, requests } = await startResponsesTestProxy({
       statusCode: 200,
       responseBodies: [
@@ -733,13 +829,16 @@ describe("Codex", () => {
       },
       required: ["answer"],
       additionalProperties: false,
-    } as const;
+    };
 
     const { client, cleanup } = createMockClient(url);
 
     try {
       const thread = client.startThread();
-      await thread.run("structured", { outputSchema: schema });
+      const outputSchema = structuredClone(schema);
+      const pending = thread.run("structured", { outputSchema });
+      outputSchema.properties.answer.type = "number";
+      await pending;
 
       expect(requests.length).toBeGreaterThanOrEqual(1);
       const payload = requests[0];
@@ -762,6 +861,12 @@ describe("Codex", () => {
   });
   it.each([
     { kind: "string", input: "😀 and " + "😀".slice(0, 1), expected: "😀 and \uFFFD" },
+    { kind: "double BOM", input: "\uFEFF\uFEFF", expected: "\uFEFF" },
+    {
+      kind: "BOM-prefixed",
+      input: "\uFEFF  hello\n\uFEFFthere  ",
+      expected: "  hello\n\uFEFFthere  ",
+    },
     {
       kind: "structured",
       input: [
@@ -770,7 +875,7 @@ describe("Codex", () => {
       ],
       expected: "\uFFFD\n\n😀",
     },
-  ])("replaces only unpaired surrogates in a $kind prompt", async ({ input, expected }) => {
+  ])("matches exec's UTF-8 decoding for a $kind prompt", async ({ input, expected }) => {
     const { url, close, requests } = await startResponsesTestProxy({
       responseBodies: [sse(responseStarted(), assistantMessage("ok"), responseCompleted())],
     });
@@ -814,6 +919,45 @@ describe("Codex", () => {
       await close();
     }
   });
+  const itWithSymlinks = process.platform === "win32" ? it.skip : it;
+  itWithSymlinks(
+    "keeps caller-relative image bytes and paths in another working directory",
+    async () => {
+      const home = fs.realpathSync(process.env.CODEX_HOME!);
+      const project = path.join(home, "project");
+      fs.mkdirSync(project);
+      fs.mkdirSync(path.join(home, "photos", "child"), { recursive: true });
+      fs.symlinkSync("photos/child", path.join(home, "link"));
+      const png =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      const image = path.join(home, "photos", "image.png");
+      fs.writeFileSync(image, Buffer.from(png, "base64"));
+      fs.writeFileSync(path.join(home, "image.png"), "decoy");
+      const { url, close, requests } = await startResponsesTestProxy({
+        responseBodies: [sse(responseStarted(), assistantMessage("ok"), responseCompleted())],
+      });
+      const { client, cleanup } = createMockClient(url);
+      try {
+        const thread = client.startThread({ workingDirectory: project, skipGitRepoCheck: true });
+        const relative = path.relative(process.cwd(), home) + "/link/../image.png";
+        await thread.run([
+          { type: "local_image", path: relative },
+          { type: "local_image", path: image },
+          { type: "text", text: "Describe" },
+        ]);
+        const content = requests[0]?.json.input.at(-1)?.content;
+        expect(content?.[1]?.type).toBe("input_image");
+        expect(content?.[1]).toEqual(content?.[4]);
+        expect(content?.[0]?.text).toContain(`path="${relative}"`);
+        expect(content?.[0]?.text).not.toContain('path="/');
+        expect(content?.[0]?.text).not.toContain(process.cwd());
+      } finally {
+        cleanup();
+        await close();
+      }
+    },
+  );
+
   it("forwards images to App Server", async () => {
     const { url, close } = await startResponsesTestProxy({
       statusCode: 200,
@@ -869,7 +1013,7 @@ describe("Codex", () => {
       ],
     });
 
-    const { cwd, restore } = appServerSpy();
+    const { cwd, params, restore } = appServerSpy();
     const workingDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-working-dir-"));
     const { client, cleanup } = createTestClient({
       baseUrl: url,
@@ -883,7 +1027,8 @@ describe("Codex", () => {
       });
       await thread.run("use custom working directory");
 
-      expect(cwd).toEqual([fs.realpathSync(workingDirectory)]);
+      expect(cwd).toEqual([process.cwd()]);
+      expect(params("thread/start")[0]?.cwd).toBe(fs.realpathSync(workingDirectory));
     } finally {
       cleanup();
       fs.rmSync(workingDirectory, { recursive: true, force: true });

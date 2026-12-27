@@ -65,37 +65,37 @@ def test_sync_and_async_initialization_round_trip_metadata(tmp_path) -> None:
             }
         async_summary = asyncio.run(async_scenario(harness))
 
+    for summary in (sync_summary, async_summary):
+        version = summary["server_version"]
+        assert isinstance(version, str) and version.split() == [version]
+
     assert {
         "sync": {
             "thread_id_present": bool(sync_summary["thread_id"]),
             "user_agent_present": bool(sync_summary["user_agent"]),
             "server_name_present": bool(sync_summary["server_name"]),
-            "server_version_present": bool(sync_summary["server_version"]),
         },
         "async": {
             "thread_id_present": bool(async_summary["thread_id"]),
             "user_agent_present": bool(async_summary["user_agent"]),
             "server_name_present": bool(async_summary["server_name"]),
-            "server_version_present": bool(async_summary["server_version"]),
         },
     } == {
         "sync": {
             "thread_id_present": True,
             "user_agent_present": True,
             "server_name_present": True,
-            "server_version_present": True,
         },
         "async": {
             "thread_id_present": True,
             "user_agent_present": True,
             "server_name_present": True,
-            "server_version_present": True,
         },
     }
 
 
-def test_thread_list_filters_archived_threads(tmp_path) -> None:
-    """Thread listing should reflect archive state through app-server."""
+def test_thread_list_filters_by_title_and_archive_state(tmp_path) -> None:
+    """Find a saved conversation by part of its title before archiving the other one."""
     with AppServerHarness(tmp_path) as harness:
         harness.responses.enqueue_assistant_message("active", response_id="list-active")
         harness.responses.enqueue_assistant_message(
@@ -108,17 +108,22 @@ def test_thread_list_filters_archived_threads(tmp_path) -> None:
             archived_thread = codex.thread_start()
             active_thread.run("keep this listed")
             archived_thread.run("archive this")
+            active_thread.set_name("Review first(items)")
+            archived_thread.set_name("Review last(items)")
+            matches = codex.thread_list(search_term="Review first", limit=10)
             codex.thread_archive(archived_thread.id)
             active_list = codex.thread_list(archived=False)
             archived_list = codex.thread_list(archived=True)
 
     expected_ids = {active_thread.id, archived_thread.id}
     assert {
+        "matches": [(thread.id, thread.name) for thread in matches.data],
         "active_ids": sorted(thread.id for thread in active_list.data if thread.id in expected_ids),
         "archived_ids": sorted(
             thread.id for thread in archived_list.data if thread.id in expected_ids
         ),
     } == {
+        "matches": [(active_thread.id, "Review first(items)")],
         "active_ids": [active_thread.id],
         "archived_ids": [archived_thread.id],
     }
