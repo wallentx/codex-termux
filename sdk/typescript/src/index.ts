@@ -31,7 +31,7 @@ export type {
 export { SubagentTracker, type SubagentUpdate } from "./subagentTracker";
 
 export { Thread } from "./thread";
-export type { RunResult, RunStreamedResult, Input, UserInput } from "./thread";
+export type { RunResult, RunStreamedResult, StructuredRunResult, Input, UserInput } from "./thread";
 export type { UserInputHandler, UserInputRequest } from "./userInput";
 
 export { estimateCost } from "./cost";
@@ -44,7 +44,23 @@ export type {
 } from "./cost";
 
 export type { FunctionTool } from "./functionTools";
+export type {
+  McpElicitationHandler,
+  McpElicitationRequest,
+  McpElicitationResponse,
+} from "./mcpElicitation";
 export { Codex } from "./codex";
+export { legacyMcpSse } from "./legacyMcpSse";
+
+export type {
+  ListThreadsOptions,
+  ListThreadTurnsOptions,
+  ThreadPage,
+  ThreadSummary,
+  ThreadTurnPage,
+  ThreadTurn,
+  ThreadMessage,
+} from "./threadHistory";
 
 export type { CodexLauncher, CodexOptions, CodexProcess } from "./codexOptions";
 
@@ -56,7 +72,14 @@ export type {
   ModelReasoningEffort,
   WebSearchMode,
 } from "./threadOptions";
-export type { CyberAccessProgram, TurnNotification, TurnOptions } from "./turnOptions";
+export type {
+  CyberAccessProgram,
+  StructuredRunOptions,
+  TurnNotification,
+  TurnOptions,
+} from "./turnOptions";
+
+export { ManagedMcpServer } from "./managedMcpServer";
 
 export { PreToolUseHookReviewError, runPreToolUseHook } from "./preToolUse";
 export type {
@@ -67,7 +90,11 @@ export type {
 } from "./preToolUse";
 export type { ToolConfirmationOptions, ToolConfirmationRequest } from "./toolConfirmation";
 
+export { runWithFileCheckpoint } from "./fileCheckpoint";
+export type { FileCheckpoint, FileCheckpointChange } from "./fileCheckpoint";
+
 export { getDisplayText } from "./display";
 export type { DisplayTextTransform } from "./display";
+export { readLocalFile, type ReadLocalFileOptions } from "./readLocalFile";
 export { watchLocalFile } from "./watchLocalFile";
 export type { LocalFileEvent, LocalFileWatchOptions } from "./watchLocalFile";
