@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import threading
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import replace
-from typing import AsyncIterator, Callable, ParamSpec, TypeVar
+from typing import AsyncIterator, Callable, ParamSpec, Sequence, TypeVar
 
 from pydantic import BaseModel
 
 from . import _initialize_metadata
 from ._goal import _GoalOperationState
+from ._mcp_status import McpServerStatusPage
 from ._message_router import LoginCompletion, _TurnRegistration, _TurnSubscription
 from ._user_input import AsyncUserInputHandler, UserInput
 from .client import CodexClient, CodexConfig, _turn_completion, _turn_delta
@@ -23,6 +25,7 @@ from .generated.v2_all import (
     CancelLoginAccountResponse,
     GetAccountParams as V2GetAccountParams,
     GetAccountResponse,
+    ListMcpServerStatusParams,
     LoginAccountParams as V2LoginAccountParams,
     LoginAccountResponse,
     LogoutAccountResponse,
@@ -56,11 +59,23 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 ParamsT = ParamSpec("ParamsT")
 ReturnT = TypeVar("ReturnT")
 
-# Bound workers while allowing cancellation cleanup to outlive an asyncio waiter.
-_TURN_START_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="codex-turn-start")
-# A blocked factory or pending request must never consume shutdown capacity.
-_START_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="codex-start")
-_CLOSE_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="codex-close")
+_START_EXECUTOR: ThreadPoolExecutor
+_CLOSE_EXECUTOR: ThreadPoolExecutor
+_TURN_START_EXECUTOR: ThreadPoolExecutor
+
+
+def _reset_executors() -> None:
+    global _START_EXECUTOR, _CLOSE_EXECUTOR, _TURN_START_EXECUTOR
+    # A blocked factory or pending turn must never consume shutdown capacity.
+    _START_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="codex-start")
+    _CLOSE_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="codex-close")
+    _TURN_START_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="codex-turn-start")
+
+
+_reset_executors()
+if hasattr(os, "register_at_fork"):
+    # A fork copies the pools but leaves their worker threads in the parent.
+    os.register_at_fork(after_in_child=_reset_executors)
 
 
 async def _finish_startup_worker(worker: asyncio.Future[ReturnT]) -> None:
@@ -242,8 +257,12 @@ class AsyncCodexClient:
         """Initialize the Codex session."""
         return await self._call_sync(self._sync.initialize)
 
-    def _subscribe_turn_notifications(self, turn_id: str) -> _TurnSubscription:
-        return self._sync._subscribe_turn_notifications(turn_id)
+    def _subscribe_turn_notifications(
+        self, turn_id: str, *, before_start: bool = False
+    ) -> _TurnSubscription:
+        if before_start and self._session is None:
+            self._session = self._new_session()
+        return self._sync._subscribe_turn_notifications(turn_id, before_start=before_start)
 
     def register_turn_notifications(self, turn_id: str) -> None:
         """Register a turn notification queue on the wrapped sync client."""
@@ -310,18 +329,36 @@ class AsyncCodexClient:
         return await self._call_sync(self._sync.account_logout)
 
     async def thread_start(
-        self, params: V2ThreadStartParams | JsonObject | None = None
+        self,
+        params: V2ThreadStartParams | JsonObject | None = None,
+        *,
+        tools: Sequence[Callable[..., object]] | None = None,
     ) -> ThreadStartResponse:
         """Start a thread using the wrapped sync client."""
-        return await self._call_sync(self._sync.thread_start, params)
+        with self._sync._tools.pending_registration() as registration:
+            return await self._call_sync(
+                self._sync.thread_start,
+                params,
+                tools=tools,
+                _registration=registration,
+            )
 
     async def thread_resume(
         self,
         thread_id: str,
         params: V2ThreadResumeParams | JsonObject | None = None,
+        *,
+        tools: Sequence[Callable[..., object]] | None = None,
     ) -> ThreadResumeResponse:
         """Resume a thread using the wrapped sync client."""
-        return await self._call_sync(self._sync.thread_resume, thread_id, params)
+        with self._sync._tools.pending_registration() as registration:
+            return await self._call_sync(
+                self._sync.thread_resume,
+                thread_id,
+                params,
+                tools=tools,
+                _registration=registration,
+            )
 
     async def thread_list(
         self, params: V2ThreadListParams | JsonObject | None = None
@@ -337,9 +374,18 @@ class AsyncCodexClient:
         self,
         thread_id: str,
         params: V2ThreadForkParams | JsonObject | None = None,
+        *,
+        tools: Sequence[Callable[..., object]] | None = None,
     ) -> ThreadForkResponse:
         """Fork a thread using the wrapped sync client."""
-        return await self._call_sync(self._sync.thread_fork, thread_id, params)
+        with self._sync._tools.pending_registration() as registration:
+            return await self._call_sync(
+                self._sync.thread_fork,
+                thread_id,
+                params,
+                tools=tools,
+                _registration=registration,
+            )
 
     async def thread_archive(self, thread_id: str) -> ThreadArchiveResponse:
         """Archive a thread using the wrapped sync client."""
@@ -356,6 +402,10 @@ class AsyncCodexClient:
     async def thread_set_name(self, thread_id: str, name: str) -> ThreadSetNameResponse:
         """Rename a thread using the wrapped sync client."""
         return await self._call_sync(self._sync.thread_set_name, thread_id, name)
+
+    async def thread_add_context(self, thread_id: str, text: str) -> None:
+        """Append context through the wrapped sync client."""
+        await self._call_sync(self._sync.thread_add_context, thread_id, text)
 
     async def thread_compact(self, thread_id: str) -> ThreadCompactStartResponse:
         """Start thread compaction using the wrapped sync client."""
@@ -455,7 +505,13 @@ class AsyncCodexClient:
     ) -> tuple[TurnStartResponse, _TurnRegistration]:
         session = self._sync
         operation = _TURN_START_EXECUTOR.submit(
-            copy_context().run, session._start_turn, thread_id, input_items, params, for_handle
+            copy_context().run,
+            session._start_turn,
+            thread_id,
+            input_items,
+            params,
+            for_handle,
+            session._router,
         )
         try:
             turn, registration = await asyncio.wrap_future(operation)
@@ -498,6 +554,12 @@ class AsyncCodexClient:
             expected_turn_id,
             input_items,
         )
+
+    async def mcp_server_status_list(
+        self, params: ListMcpServerStatusParams
+    ) -> McpServerStatusPage:
+        """Request a page of MCP server inventory off the event loop."""
+        return await self._call_sync(self._sync.mcp_server_status_list, params)
 
     async def model_list(self, include_hidden: bool = False) -> ModelListResponse:
         """List models using the wrapped sync client."""

@@ -14,19 +14,21 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import IO, Callable, Generator, Iterator, TypeVar
+from typing import IO, Callable, Generator, Iterator, Sequence, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ._agents import AgentDefinition, agent_cache_dir, thread_agent_overrides, write_agent_configs
 from ._goal import _GoalOperationState
 from ._initialize_metadata import _split_user_agent
+from ._mcp_status import McpServerStatusPage
 from ._message_router import MessageRouter, _TurnRegistration, _TurnSubscription
 from ._runtime_requirements import CheckoutCapabilities, require_runtime_version
+from ._tools import _ThreadTools, _tool_reply, _ToolDispatcher, _ToolRegistration
 from ._transport import AppServerTransport, TransportConnection
 from ._user_input import FEATURE as USER_INPUT_FEATURE, UserInput, enable_user_input
 from ._version import __version__ as SDK_VERSION
-from .errors import CodexError, InvalidRequestError, TransportClosedError
+from .errors import CodexError, InvalidRequestError, JsonRpcError, TransportClosedError
 from .generated.notification_registry import NOTIFICATION_MODELS
 from .generated.v2_all import (
     AccountLoginCompletedNotification,
@@ -38,18 +40,25 @@ from .generated.v2_all import (
     GetAccountParams as V2GetAccountParams,
     GetAccountResponse,
     IdleThreadStatus,
+    ListMcpServerStatusParams,
+    ListMcpServerStatusResponse,
     LoginAccountParams as V2LoginAccountParams,
     LoginAccountResponse,
     LogoutAccountResponse,
     ModelListResponse,
+    ServerRequestResolvedNotification,
+    ThreadArchivedNotification,
     ThreadArchiveResponse,
+    ThreadClosedNotification,
     ThreadCompactStartResponse,
+    ThreadDeletedNotification,
     ThreadDeleteResponse,
     ThreadForkParams as V2ThreadForkParams,
     ThreadForkResponse,
     ThreadGoalClearResponse,
     ThreadGoalSetResponse,
     ThreadGoalStatus,
+    ThreadInjectItemsResponse,
     ThreadListParams as V2ThreadListParams,
     ThreadListResponse,
     ThreadReadResponse,
@@ -75,6 +84,10 @@ from .models import (
 from .retry import _retry_on_overload
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
+ResultT = TypeVar("ResultT")
+ThreadResponseT = TypeVar(
+    "ThreadResponseT", ThreadStartResponse, ThreadResumeResponse, ThreadForkResponse
+)
 ApprovalHandler = Callable[[str, JsonObject | None], JsonObject]
 RUNTIME_PKG_NAME = "openai-codex-cli-bin"
 _GOAL_START_TIMEOUT_S = 30.0
@@ -116,6 +129,7 @@ def _params_dict(
         V2ThreadStartParams
         | V2ThreadResumeParams
         | V2ThreadListParams
+        | ListMcpServerStatusParams
         | V2ThreadForkParams
         | V2TurnStartParams
         | V2GetAccountParams
@@ -279,11 +293,15 @@ class CodexClient:
         self._retired = False
         self._proc: subprocess.Popen[str] | None = None
         self._agent_dir: TemporaryDirectory[str] | None = None
-        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
+        self._closing = False
         self._lock = threading.Lock()
         self._thread_start_locks_guard = threading.Lock()
         self._thread_start_locks: dict[str, _ThreadStartLock] = {}
         self._router = MessageRouter()
+        self._handle_router: MessageRouter | None = None
+        self._request_context = threading.local()
+        self._tools = _ToolDispatcher()
         # The placeholder has no reader. Retire it before either launcher
         # can block and never fail a replacement connection through it.
         self._initial_router = self._router
@@ -305,6 +323,8 @@ class CodexClient:
         # a factory or Popen, and publish only the still-current attempt.
         opening = Future[None]()
         with self._lifecycle_lock:
+            if self._closing:
+                raise RuntimeError("Cannot restart Codex during shutdown")
             if self._retired:
                 raise TransportClosedError("Create a new client after closing a custom connection")
             pending = self._opening
@@ -343,9 +363,7 @@ class CodexClient:
                     connection = TransportConnection(config.transport_factory())
                 except Exception:
                     raise TransportClosedError("Could not open App Server transport") from None
-                router = connection.router
             else:
-                router = MessageRouter()
                 env = os.environ.copy()
                 if config.env:
                     env.update(config.env)
@@ -368,6 +386,12 @@ class CodexClient:
             with self._lifecycle_lock:
                 if self._opening is not opening:
                     raise TransportClosedError("Client closed during startup")
+                # A local handle may have subscribed while the process was starting.
+                router = (
+                    connection.router
+                    if connection is not None
+                    else self._handle_router or MessageRouter()
+                )
                 # Keep the callback settings, never a previous connection's pending answers.
                 previous = self._router.user_input
                 if previous is not None:
@@ -386,6 +410,11 @@ class CodexClient:
                 self._stderr_lines = deque(maxlen=self._stderr_lines.maxlen)
                 self._stderr_thread = None
                 self._reader_thread = None
+                if self._handle_router is not None and self._handle_router is not router:
+                    self._handle_router.fail_all(
+                        TransportClosedError("App Server connection changed")
+                    )
+                self._handle_router = None
                 self._router = router
                 if self._proc is not None:
                     self._start_stderr_drain_thread()
@@ -456,6 +485,7 @@ class CodexClient:
         """Detach an async session before scheduling any blocking cleanup."""
         with self._lifecycle_lock:
             self._retired = True
+            self._tools.retire()
             self._cancel_opening_locked()
             self._router.retire()
 
@@ -465,7 +495,15 @@ class CodexClient:
             self._opening = None
 
     def close(self) -> None:
+        self._shutdown(TransportClosedError("Codex process is not running"))
+
+    def _shutdown(
+        self, reason: BaseException, *, failed_router: MessageRouter | None = None
+    ) -> None:
         with self._lifecycle_lock:
+            # A late failure from a retired reader must not close the new process.
+            if self._closing or (failed_router is not None and failed_router is not self._router):
+                return
             self._runtime_version = None
             self._checkout_capabilities = None
             self._cancel_opening_locked()
@@ -473,22 +511,38 @@ class CodexClient:
             proc, self._proc = self._proc, None
             agent_dir, self._agent_dir = self._agent_dir, None
             stderr_thread, reader_thread = self._stderr_thread, self._reader_thread
+            writer = self._lock
+            if proc is not None:
+                self._tools.retire()
+            if self._handle_router is not None:
+                self._handle_router.fail_all(reason)
+                self._handle_router = None
             if transport is not None:
                 self._retired = True
                 self._router.retire()
             elif proc is not None or self._router is self._initial_router:
-                self._router.fail_all(TransportClosedError("Codex process is not running"))
+                self._router.fail_all(reason)
+            if transport is not None or proc is not None:
+                # Releasing a callback can reenter close() from a finalizer.
+                self._closing = True
+                try:
+                    self._tools.close()
+                    self._tools = _ToolDispatcher()
+                    self._lock = threading.Lock()
+                finally:
+                    self._closing = False
         if transport is not None:
             transport.close()
         if proc is not None:
             with agent_dir if agent_dir is not None else nullcontext():
-                self._stop_process(proc, stderr_thread, reader_thread)
+                self._stop_process(proc, stderr_thread, reader_thread, writer)
 
     @staticmethod
     def _stop_process(
         proc: subprocess.Popen[str],
         stderr_thread: threading.Thread | None,
         reader_thread: threading.Thread | None,
+        writer: "threading.Lock | None" = None,
     ) -> None:
         # Stopping the child first releases writers blocked on a full stdin pipe.
         proc.terminate()
@@ -497,9 +551,20 @@ class CodexClient:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-        if proc.stdin:
-            with suppress(OSError):
-                proc.stdin.close()
+
+        def close_stdin() -> None:
+            if proc.stdin is not None:
+                with suppress(OSError):
+                    proc.stdin.close()
+
+        if writer is not None and writer.locked():
+            # A descendant can retain the pipe after the child exits. Don't
+            # let the writer or the buffered stream lock block the next start.
+            closer = threading.Thread(target=close_stdin, daemon=True)
+            closer.start()
+            closer.join(timeout=0.5)
+        else:
+            close_stdin()
         for thread, pipe in (
             (stderr_thread, proc.stderr),
             (reader_thread, proc.stdout),
@@ -551,7 +616,8 @@ class CodexClient:
         *,
         response_model: type[ModelT],
     ) -> ModelT:
-        return self._request(self._router, method, params, response_model=response_model)
+        router = getattr(self._request_context, "router", None) or self._router
+        return self._request(router, method, params, response_model=response_model)
 
     def _request(
         self,
@@ -563,6 +629,15 @@ class CodexClient:
     ) -> ModelT:
         if router.user_input and method in {"thread/start", "thread/resume", "thread/fork"}:
             params = enable_user_input(params or {})
+        params = self._prepare_request_params(method, params)
+        result = self._request_raw(method, params, router=router)
+        if not isinstance(result, dict):
+            raise CodexError(f"{method} response must be a JSON object")
+        response = response_model.model_validate(result)
+        router.observe_response(response, params)
+        return response
+
+    def _prepare_request_params(self, method: str, params: JsonObject | None) -> JsonObject | None:
         runtime_fields = {
             "turn/start": ("toolOutput", "turnTrigger", "serviceTierForTurn"),
             "thread/resume": ("excludeTurns",),
@@ -599,10 +674,19 @@ class CodexClient:
         }:
             if params and isinstance(config := params.get("config"), dict):
                 params = {**params, "config": thread_agent_overrides(config)}
-        result = self._request_raw(method, params, router=router)
-        if not isinstance(result, dict):
-            raise CodexError(f"{method} response must be a JSON object")
-        return response_model.model_validate(result)
+        return params
+
+    def _request_on_router(
+        self, router: MessageRouter, method: str, params: JsonObject, response_model: type[ModelT]
+    ) -> ModelT:
+        # Preserve request() overrides while pinning queued work to its original
+        # connection. Concurrent calls and nested overrides need independent guards.
+        previous = getattr(self._request_context, "router", None)
+        self._request_context.router = router
+        try:
+            return self.request(method, params, response_model=response_model)
+        finally:
+            self._request_context.router = previous
 
     def _request_raw(
         self,
@@ -612,10 +696,19 @@ class CodexClient:
         router: MessageRouter | None = None,
     ) -> JsonValue:
         """Send a JSON-RPC request and wait for the reader thread to route its response."""
-        request_id = str(uuid.uuid4())
         if router is None:
             router = self._router
-        waiter = router.create_response_waiter(request_id)
+        return self._send_request(router, method, params, lambda value: value)
+
+    def _send_request(
+        self,
+        router: MessageRouter,
+        method: str,
+        params: JsonObject | None,
+        decode: Callable[[JsonValue], ResultT],
+    ) -> ResultT:
+        request_id = str(uuid.uuid4())
+        waiter = router.create_response_waiter(request_id, decode)
 
         try:
             message: JsonObject = {"id": request_id, "method": method}
@@ -626,10 +719,7 @@ class CodexClient:
             router.discard_response_waiter(request_id)
             raise
 
-        item = waiter.get()
-        if isinstance(item, BaseException):
-            raise item
-        return item
+        return waiter.result()
 
     def notify(self, method: str, params: JsonObject | None = None) -> None:
         """Send a JSON-RPC notification without waiting for a response."""
@@ -654,7 +744,16 @@ class CodexClient:
         """Return the next routed notification for the requested login id."""
         return self._router.next_login_notification(login_id)
 
-    def _subscribe_turn_notifications(self, turn_id: str) -> _TurnSubscription:
+    def _subscribe_turn_notifications(
+        self, turn_id: str, *, before_start: bool = False
+    ) -> _TurnSubscription:
+        if before_start:
+            with self._lifecycle_lock:
+                # Subscribe before the first local reader can discard an early completion.
+                if self._router is self._initial_router and self.config.transport_factory is None:
+                    if self._handle_router is None:
+                        self._handle_router = MessageRouter()
+                    return self._handle_router.subscribe_turn(turn_id)
         return self._router.subscribe_turn(turn_id)
 
     def register_turn_notifications(self, turn_id: str) -> None:
@@ -727,20 +826,81 @@ class CodexClient:
     def account_logout(self) -> LogoutAccountResponse:
         return self.request("account/logout", None, response_model=LogoutAccountResponse)
 
+    def _request_thread(
+        self,
+        method: str,
+        payload: JsonObject,
+        response_model: type[ThreadResponseT],
+        tools: Sequence[Callable[..., object]] | None,
+        registration: _ToolRegistration | None,
+    ) -> ThreadResponseT:
+        # Queued requests can outlive the submitting connection even without
+        # tools. Keep both registration and delivery on that connection.
+        router, dispatcher = self._router, self._tools
+        if registration is not None and registration.owner is not dispatcher:
+            raise TransportClosedError("Codex process changed before thread request")
+        if tools is None:
+            return self._request_on_router(router, method, payload, response_model)
+
+        # A shared server can broadcast another subscriber's tool call with
+        # the same thread ID. Only a local process can invoke Python functions.
+        if self._transport is not None:
+            raise ValueError("Python tools require a local App Server")
+        if not self.config.experimental_api:
+            raise ValueError("Python tools require experimental_api=True")
+        loop = registration.loop if registration is not None else None
+        handlers = _ThreadTools(tools, loop)
+        # Resume and fork already have persisted declarations.
+        if method == "thread/start":
+            if "dynamicTools" in payload:
+                raise ValueError("Pass either tools or dynamicTools")
+            payload = {**payload, "dynamicTools": handlers.specs}
+
+        def bind(result: JsonValue) -> ThreadResponseT:
+            # Resume can replay an outstanding call immediately after its response.
+            # Bind on the reader before it can dispatch that call.
+            if not isinstance(result, dict):
+                raise CodexError(f"{method} response must be a JSON object")
+            response = response_model.model_validate(result)
+            with self._lifecycle_lock:
+                router.ensure_open()
+                dispatcher.register(response.thread.id, handlers, registration)
+            return response
+
+        if router.user_input:
+            payload = enable_user_input(payload)
+        params = self._prepare_request_params(method, payload)
+        response = self._send_request(router, method, params, bind)
+        router.observe_response(response, params)
+        return response
+
     def thread_start(
-        self, params: V2ThreadStartParams | JsonObject | None = None
+        self,
+        params: V2ThreadStartParams | JsonObject | None = None,
+        *,
+        tools: Sequence[Callable[..., object]] | None = None,
+        _registration: _ToolRegistration | None = None,
     ) -> ThreadStartResponse:
-        return self.request(
-            "thread/start", _params_dict(params), response_model=ThreadStartResponse
+        return self._request_thread(
+            "thread/start",
+            _params_dict(params),
+            ThreadStartResponse,
+            tools,
+            _registration,
         )
 
     def thread_resume(
         self,
         thread_id: str,
         params: V2ThreadResumeParams | JsonObject | None = None,
+        *,
+        tools: Sequence[Callable[..., object]] | None = None,
+        _registration: _ToolRegistration | None = None,
     ) -> ThreadResumeResponse:
         payload = {"threadId": thread_id, **_params_dict(params)}
-        return self.request("thread/resume", payload, response_model=ThreadResumeResponse)
+        return self._request_thread(
+            "thread/resume", payload, ThreadResumeResponse, tools, _registration
+        )
 
     def thread_list(
         self, params: V2ThreadListParams | JsonObject | None = None
@@ -764,9 +924,14 @@ class CodexClient:
         self,
         thread_id: str,
         params: V2ThreadForkParams | JsonObject | None = None,
+        *,
+        tools: Sequence[Callable[..., object]] | None = None,
+        _registration: _ToolRegistration | None = None,
     ) -> ThreadForkResponse:
         payload = {"threadId": thread_id, **_params_dict(params)}
-        return self.request("thread/fork", payload, response_model=ThreadForkResponse)
+        return self._request_thread(
+            "thread/fork", payload, ThreadForkResponse, tools, _registration
+        )
 
     def thread_archive(self, thread_id: str) -> ThreadArchiveResponse:
         return self.request(
@@ -795,6 +960,39 @@ class CodexClient:
             {"threadId": thread_id, "name": name},
             response_model=ThreadSetNameResponse,
         )
+
+    def thread_add_context(self, thread_id: str, text: str) -> None:
+        """Append a standalone tool output to an idle thread's model history."""
+        if not isinstance(text, str):
+            raise TypeError("context must be a string")
+        if not text.strip():
+            raise ValueError("context must not be blank")
+
+        # Injecting during an active turn can trigger another model request.
+        # Serialize the idle check and append with turn starts on this client.
+        with self._thread_start_lock(thread_id) as router:
+            if (
+                router.has_goal(thread_id)
+                or router.has_active_turn(thread_id)
+                or not isinstance(
+                    self._thread_read(router, thread_id, include_turns=False).thread.status.root,
+                    IdleThreadStatus,
+                )
+            ):
+                raise InvalidRequestError(
+                    -32600, f"thread must be idle before adding context: {thread_id}"
+                )
+            self._request(
+                router,
+                "thread/inject_items",
+                {
+                    "threadId": thread_id,
+                    "items": [
+                        {"type": "function_call_output", "name": "add_context", "output": text}
+                    ],
+                },
+                response_model=ThreadInjectItemsResponse,
+            )
 
     def thread_compact(self, thread_id: str) -> ThreadCompactStartResponse:
         return self.request(
@@ -947,8 +1145,9 @@ class CodexClient:
         input_items: list[JsonObject] | JsonObject | str,
         params: V2TurnStartParams | JsonObject | None,
         for_handle: bool,
+        router: MessageRouter | None = None,
     ) -> tuple[TurnStartResponse, _TurnRegistration]:
-        with self._thread_start_lock(thread_id) as router:
+        with self._thread_start_lock(thread_id, router) as router:
             if router.has_goal(thread_id):
                 raise InvalidRequestError(
                     -32600,
@@ -962,9 +1161,7 @@ class CodexClient:
             if router.user_input:
                 self._check_user_input(router, thread_id)
             with router.pending_turn(thread_id) as cursors:
-                started = self._request(
-                    router, "turn/start", payload, response_model=TurnStartResponse
-                )
+                started = self._request_on_router(router, "turn/start", payload, TurnStartResponse)
                 with self._lifecycle_lock:
                     # Low-level callers keep only the ID and need this router to read its events.
                     if not for_handle and router is not self._router:
@@ -996,8 +1193,11 @@ class CodexClient:
                 )
 
     @contextmanager
-    def _thread_start_lock(self, thread_id: str) -> Generator[MessageRouter, None, None]:
-        router = self._router
+    def _thread_start_lock(
+        self, thread_id: str, router: MessageRouter | None = None
+    ) -> Generator[MessageRouter, None, None]:
+        if router is None:
+            router = self._router
         with self._thread_start_locks_guard:
             entry = self._thread_start_locks.get(thread_id)
             if entry is None:
@@ -1046,6 +1246,25 @@ class CodexClient:
             },
             response_model=TurnSteerResponse,
         )
+
+    def mcp_server_status_list(self, params: ListMcpServerStatusParams) -> McpServerStatusPage:
+        # RPC diagnostics, stderr and validation errors may echo sensitive wire data.
+        try:
+            page = self.request(
+                "mcpServerStatus/list",
+                _params_dict(params),
+                response_model=ListMcpServerStatusResponse,
+            )
+        except JsonRpcError as exc:
+            error: CodexError = type(exc)(exc.code, "MCP server status request failed")
+        except (TransportClosedError, OSError):
+            error = TransportClosedError("Transport closed during MCP status request")
+        except (CodexError, UnicodeDecodeError, ValidationError):
+            error = CodexError("Invalid MCP server status response")
+        else:
+            return McpServerStatusPage._from_wire(page)
+        # Raise outside the handler so __context__ cannot expose the original exception.
+        raise error
 
     def model_list(self, include_hidden: bool = False) -> ModelListResponse:
         return self.request(
@@ -1196,7 +1415,9 @@ class CodexClient:
         """Bind the reader and any delayed replies to this connection."""
         stdout = self._proc.stdout if self._proc is not None else None
         self._reader_thread = threading.Thread(
-            target=self._reader_loop, args=(stdout, self._router, self._transport), daemon=True
+            target=self._reader_loop,
+            args=(stdout, self._router, self._tools, self._transport),
+            daemon=True,
         )
         self._reader_thread.start()
 
@@ -1204,15 +1425,21 @@ class CodexClient:
         self,
         stdout: IO[str] | None,
         router: MessageRouter,
+        dispatcher: _ToolDispatcher,
         transport: TransportConnection | None = None,
     ) -> None:
         """Continuously classify transport messages into requests, responses, and events."""
 
+        def send_tool_reply(claim: Callable[[], JsonObject | None]) -> None:
+            # A worker may finish after close or even after a new process starts.
+            with suppress(OSError, ValueError, TransportClosedError):
+                self._write_message(claim, router)
+
         def disconnect(exc: BaseException) -> None:
             if transport is not None:
                 transport.close(exc)
-            else:
-                router.fail_all(exc)
+            elif not router.closed:
+                self._shutdown(exc, failed_router=router)
 
         def reply(claim: Callable[[], JsonObject | None]) -> None:
             try:
@@ -1230,6 +1457,12 @@ class CodexClient:
                     raise TransportClosedError("App Server transport is not running")
                 router.ensure_open()
                 if "method" in msg and "id" in msg:
+                    if (
+                        transport is None
+                        and msg["method"] == "item/tool/call"
+                        and dispatcher.dispatch(msg, send_tool_reply)
+                    ):
+                        continue
                     if msg["method"] == "item/tool/requestUserInput" and router.user_input:
                         router.user_input.dispatch(msg, reply)
                         continue
@@ -1239,9 +1472,23 @@ class CodexClient:
                 if "method" in msg and "id" not in msg:
                     method = msg["method"]
                     if isinstance(method, str):
-                        router.route_notification(
-                            self._coerce_notification(method, msg.get("params"))
-                        )
+                        notification = self._coerce_notification(method, msg.get("params"))
+                        if isinstance(notification.payload, ServerRequestResolvedNotification):
+                            dispatcher.cancel(notification.payload.request_id.root)
+                        elif isinstance(
+                            notification.payload,
+                            (
+                                ThreadArchivedNotification,
+                                ThreadClosedNotification,
+                                ThreadDeletedNotification,
+                            ),
+                        ):
+                            dispatcher.finish(notification.payload.thread_id)
+                        elif isinstance(notification.payload, TurnCompletedNotification):
+                            dispatcher.finish(
+                                notification.payload.thread_id, notification.payload.turn.id
+                            )
+                        router.route_notification(notification)
                     continue
                 router.route_response(msg)
         except BaseException as exc:
@@ -1260,6 +1507,8 @@ class CodexClient:
             return {}
         if self._approval_handler is not None:
             return self._approval_handler(method, params if isinstance(params, dict) else None)
+        if method == "item/tool/call":
+            return _tool_reply("Tool is not registered for this thread", success=False)
         # A shared server can broadcast another subscriber's approval request.
         # Decide from the requesting connection, never mutable client state.
         if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
@@ -1269,30 +1518,33 @@ class CodexClient:
     def _write_message(
         self, payload: JsonObject | Callable[[], JsonObject | None], router: MessageRouter
     ) -> None:
-        with self._lock:
-            # Claim only at write time. Another subscriber may have answered
-            # while this reply was queued behind an earlier send.
-            message = payload if isinstance(payload, dict) else payload()
-            if message is None:
-                return
-            transport = self._transport
-            if transport is not None:
-                if transport.router is not router:
+        # Serialize caller data before writing. Claim queued replies only under the
+        # original connection's write lock, after checking it is still open.
+        line = None if callable(payload) else json.dumps(payload) + "\n"
+        try:
+            with self._lock:
+                transport = self._transport
+                proc = self._proc
+                if router is not self._router:
                     raise TransportClosedError("App Server connection changed")
-                transport.write_message(message)
-                return
-            proc = self._proc
-            if proc is None or proc.stdin is None or router is not self._router:
-                raise TransportClosedError("Codex process is not running")
-            line = json.dumps(message) + "\n"
-            router.ensure_open()
-            try:
+                router.ensure_open()
+                message = payload if isinstance(payload, dict) else payload()
+                if message is None:
+                    return
+                if transport is not None:
+                    transport.write_message(message)
+                    return
+                if proc is None or proc.stdin is None:
+                    raise TransportClosedError("Codex process is not running")
+                if line is None:
+                    line = json.dumps(message) + "\n"
                 proc.stdin.write(line)
                 proc.stdin.flush()
-            except (OSError, ValueError):
-                # A concurrent close may have released this writer by stopping the child.
-                router.ensure_open()
-                raise
+        except (OSError, ValueError) as exc:
+            # A concurrent close may have released a writer blocked in the pipe.
+            router.ensure_open()
+            self._shutdown(exc, failed_router=router)
+            raise
 
     def _read_message(self, stdout: IO[str]) -> dict[str, JsonValue]:
         line = stdout.readline()

@@ -6,7 +6,7 @@ import { abortError, type CodexCli } from "./cli";
 import { TurnTools } from "./functionTools";
 import { AgentMessageItem, ThreadItem } from "./items";
 import { StartThreadOptions, ThreadOptions } from "./threadOptions";
-import { TurnOptions } from "./turnOptions";
+import { StructuredRunOptions, TurnOptions } from "./turnOptions";
 
 const emptyCatalog: TurnTools["definitions"] = [];
 
@@ -20,6 +20,15 @@ export type Turn = {
 
 /** Alias for `Turn` to describe the result of `run()`. */
 export type RunResult = Turn;
+
+/** A completed turn with its original finalResponse and the outcome of local validation. */
+export type StructuredRunResult<T> = RunResult & {
+  output:
+    | { ok: true; value: T; repaired: boolean }
+    | { ok: false; error: unknown; repairError?: unknown };
+};
+
+type OutputCallbacks<T> = Partial<Pick<StructuredRunOptions<T>, "parseOutput" | "repairOutput">>;
 
 /** The result of the `runStreamed` method. */
 export type StreamedTurn = {
@@ -48,15 +57,17 @@ function snapshotOptions(
   options: TurnOptions,
   signal: AbortSignal | undefined,
   toolConfirmation: TurnOptions["toolConfirmation"],
-  onUserInput: TurnOptions["onUserInput"],
+  prompts: Pick<TurnOptions, "onUserInput" | "onMcpElicitation"> | undefined,
 ): TurnOptions {
-  const { onNotification, cyberAccessProgram, outputSchema, tools } = options;
+  const { onNotification, cyberAccessProgram, outputSchema, preserveInputOrder, tools } = options;
   return {
     onNotification: onNotification?.bind(options),
     cyberAccessProgram,
     outputSchema,
+    preserveInputOrder,
     tools,
-    onUserInput,
+    onUserInput: prompts?.onUserInput,
+    onMcpElicitation: prompts?.onMcpElicitation,
     toolConfirmation:
       toolConfirmation === undefined
         ? undefined
@@ -118,9 +129,12 @@ export class Thread {
     await this._session.close();
   }
 
-  private userInputHandler(options: TurnOptions) {
-    // Isolated jobs allow only app functions, even when callers reuse turn options.
-    return this._isolation ? undefined : options.onUserInput;
+  private promptHandlers(options: TurnOptions) {
+    // Isolated jobs allow only app functions. Don't even read prompt getters.
+    if (this._isolation) return;
+    const { onUserInput, onMcpElicitation } = options;
+    if (onUserInput !== undefined || onMcpElicitation !== undefined)
+      return { onUserInput, onMcpElicitation };
   }
 
   /** Provides the input to the agent and streams events as they are produced during the turn. */
@@ -128,21 +142,30 @@ export class Thread {
     let options: TurnOptions | undefined;
     try {
       const { toolConfirmation } = turnOptions;
-      const onUserInput = this.userInputHandler(turnOptions);
-      if (toolConfirmation === undefined && onUserInput === undefined)
-        return { events: this.runStreamedInternal(input, turnOptions, {}) };
-
-      // Pin the signal even if a later getter throws. Never retry a failed getter.
-      options = {};
-      options.signal = turnOptions.signal;
-      options = snapshotOptions(turnOptions, options.signal, toolConfirmation, onUserInput);
+      const prompts = this.promptHandlers(turnOptions);
+      if (toolConfirmation !== undefined || prompts) {
+        // Pin the signal even if a later getter throws. Never retry a failed getter.
+        options = {};
+        options.signal = turnOptions.signal;
+        options = snapshotOptions(turnOptions, options.signal, toolConfirmation, prompts);
+      }
     } catch (error) {
+      if (!options) {
+        // A handler getter failed before we read the signal. Reusing the caller's
+        // options could make a failed turn look pre-aborted and replay its queue.
+        options = {};
+        try {
+          options.signal = turnOptions.signal;
+        } catch {
+          // Preserve the first setup error without retrying either getter.
+        }
+      }
       // Only the first read claims the queue and any isolated job attempt.
-      return { events: this.runStreamedInternal(input, options ?? turnOptions, { error }) };
+      return { events: this.runStreamedInternal(input, options, { error }) };
     }
 
-    // Async generators queue return/throw behind a pending next(). Revoke a
-    // live prompt immediately, even when the next event depends on it.
+    // Async generators queue return/throw behind a pending next(). Interrupt
+    // the read even when it is waiting for a server event or a notification handler.
     const closed = new AbortController();
     const events = this.runStreamedInternal(input, turnOptions, {
       options,
@@ -161,10 +184,11 @@ export class Thread {
     return { events };
   }
 
-  private async *runStreamedInternal(
+  private async *runStreamedInternal<T>(
     input: Input,
-    turnOptions: TurnOptions = {},
+    turnOptions: TurnOptions | StructuredRunOptions<T>,
     stream?: { options?: TurnOptions; closed?: AbortSignal; error?: unknown },
+    callbacks?: OutputCallbacks<T>,
   ): AsyncGenerator<ThreadEvent> {
     // Another run can start a different thread while this one waits for a reply.
     const resumeId = this.id;
@@ -189,7 +213,7 @@ export class Thread {
       input = context.concat(typeof input === "string" ? { type: "text", text: input } : input);
     }
 
-    // Streams already captured both callbacks. Keep ordinary streams lazy
+    // Streams already checked the prompt handlers. Keep ordinary streams lazy
     // and take the queue before reading any setup options for run().
     const options =
       stream?.options ??
@@ -197,10 +221,18 @@ export class Thread {
         turnOptions,
         signal,
         stream ? undefined : turnOptions.toolConfirmation,
-        stream ? undefined : this.userInputHandler(turnOptions),
+        stream ? undefined : this.promptHandlers(turnOptions),
       );
     const known = resumeId ? this._cli.toolDefinitions.get(resumeId) : undefined;
     const tools = new TurnTools(options.tools, known, this._cli.toolCallQueue, !!this._isolation);
+    // Claim the job, context and tools before any output callback getter can re-enter run().
+    if (callbacks && options.outputSchema !== undefined && "parseOutput" in turnOptions) {
+      const { parseOutput } = turnOptions;
+      if (typeof parseOutput === "function") {
+        callbacks.parseOutput = parseOutput;
+        callbacks.repairOutput = turnOptions.repairOutput;
+      }
+    }
     const events = runAppServerTurn(
       this._cli,
       this._session,
@@ -228,9 +260,19 @@ export class Thread {
     }
   }
 
+  /** Run the turn, then decode and validate the final response with `parseOutput`. */
+  async run<T>(
+    input: Input,
+    turnOptions: StructuredRunOptions<T>,
+  ): Promise<StructuredRunResult<Awaited<T>>>;
   /** Provides the input to the agent and returns the completed turn. */
-  async run(input: Input, turnOptions: TurnOptions = {}): Promise<Turn> {
-    const generator = this.runStreamedInternal(input, turnOptions);
+  async run(input: Input, turnOptions?: TurnOptions): Promise<Turn>;
+  async run<T>(
+    input: Input,
+    turnOptions: TurnOptions | StructuredRunOptions<T> = {},
+  ): Promise<Turn | StructuredRunResult<Awaited<T>>> {
+    const callbacks: OutputCallbacks<T> = {};
+    const generator = this.runStreamedInternal(input, turnOptions, undefined, callbacks);
     const items: ThreadItem[] = [];
     let finalAnswer: string | undefined;
     let fallback: string | undefined;
@@ -265,6 +307,34 @@ export class Thread {
         }
       }
     }
-    return { items, finalResponse: finalAnswer ?? fallback ?? blank?.text ?? "", usage };
+    const finalResponse = finalAnswer ?? fallback ?? blank?.text ?? "";
+    const turn = { items, finalResponse, usage };
+    const { parseOutput, repairOutput } = callbacks;
+    if (parseOutput) {
+      const output = await parseStructuredOutput(finalResponse, parseOutput, repairOutput);
+      return { ...turn, output };
+    }
+    return turn;
+  }
+}
+
+async function parseStructuredOutput<T>(
+  finalResponse: string,
+  parseOutput: StructuredRunOptions<T>["parseOutput"],
+  repairOutput: StructuredRunOptions<T>["repairOutput"],
+): Promise<StructuredRunResult<Awaited<T>>["output"]> {
+  const parse = (text: string) => parseOutput(JSON.parse(text));
+  try {
+    return { ok: true, value: await parse(finalResponse), repaired: false };
+  } catch (error) {
+    if (!repairOutput) {
+      return { ok: false, error };
+    }
+    try {
+      const replacement = await repairOutput(finalResponse, error);
+      return { ok: true, value: await parse(replacement), repaired: true };
+    } catch (repairError) {
+      return { ok: false, error, repairError };
+    }
   }
 }

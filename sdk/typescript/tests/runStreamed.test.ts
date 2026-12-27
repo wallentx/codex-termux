@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@jest/globals";
 
-import { ThreadEvent } from "../src/index";
+import type { Thread, ThreadEvent } from "../src/index";
 
 import {
   assistantMessage,
@@ -87,9 +87,9 @@ describe("Codex", () => {
       ],
     });
     const { client, cleanup } = createMockClient(url);
+    const thread = client.startThread();
 
     try {
-      const thread = client.startThread();
       const first = await thread.runStreamed("first input");
       await drainEvents(first.events);
 
@@ -111,6 +111,7 @@ describe("Codex", () => {
       )?.text;
       expect(assistantText).toBe("First response");
     } finally {
+      await thread.close();
       cleanup();
       await close();
     }
@@ -133,13 +134,16 @@ describe("Codex", () => {
       ],
     });
     const { client, cleanup } = createMockClient(url);
+    const threads: Thread[] = [];
 
     try {
       const originalThread = client.startThread();
+      threads.push(originalThread);
       const first = await originalThread.runStreamed("first input");
       await drainEvents(first.events);
 
       const resumedThread = client.resumeThread(originalThread.id!);
+      threads.push(resumedThread);
       const second = await resumedThread.runStreamed("second input");
       await drainEvents(second.events);
 
@@ -159,6 +163,7 @@ describe("Codex", () => {
       )?.text;
       expect(assistantText).toBe("First response");
     } finally {
+      await Promise.all(threads.map((thread) => thread.close()));
       cleanup();
       await close();
     }

@@ -36,7 +36,10 @@ const nextTurn = await thread.run("Implement the fix");
 ### Queue context for the next prompt
 
 Use `thread.queueContext(text)` to collect parts of a prompt from the user without starting a turn.
-The SDK sends the entries and the question as one user message, separated by blank lines.
+By default, the SDK joins the entries and the question with blank lines in one user message.
+With [`preserveInputOrder: true`](#attaching-images), each queued entry is a separate text part
+at the start of that message.
+
 Only queue text you trust as user instructions. For example, a command in a web page or a build
 log would have the same authority as the user's question. Return that content from a tool instead.
 
@@ -291,6 +294,38 @@ pnpm build
 CODEX_EXECUTABLE=codex node samples/user_input.ts
 ```
 
+### Answering MCP forms and URL prompts
+
+An MCP server can ask the user for information while a tool runs. Pass `onMcpElicitation` to
+`run()` or `runStreamed()` on each turn, including after `resumeThread()`. Without a handler,
+the SDK cancels these prompts. Codex still applies its approval policy before your handler runs.
+The handler cannot approve tools or change Codex settings. When you finish using the thread,
+call `await thread.close()` on the last handle to release the MCP server.
+
+Jobs started with `isolatedDynamicTools` have no MCP servers and ignore `onMcpElicitation`.
+
+For a form, return `{ action: "accept", content: { zone: "UTC" } }` with the fields the user
+chose to share. The SDK checks the answer against `request.requestedSchema`. For a URL,
+return `{ action: "accept" }` without content. The SDK never opens the link. In either mode,
+use `{ action: "decline" }` for a refusal or `{ action: "cancel" }` if the user dismissed the prompt.
+Invalid answers and handler errors cancel the prompt.
+
+Treat messages, schemas and links as untrusted. Check the server, fields and URL before asking
+the user. Never collect credentials in a form. The SDK rejects common credential field names,
+unsupported constraints and URLs without HTTPS. Use the handler's second argument, an
+`AbortSignal`, to close the prompt when Codex withdraws it or the turn ends. To stop the whole
+turn while the stream waits for an event, abort the signal you passed to `runStreamed()`.
+
+Try the [meeting preview sample](samples/mcp_elicitation.ts) with an authenticated Codex CLI.
+It starts a local [MCP server](samples/meeting_server.mjs) that asks for a time zone and offers
+an example link. Install the workspace dependencies and run these commands from
+`sdk/typescript` with Node.js 24.
+
+```bash
+pnpm build
+CODEX_EXECUTABLE=codex node samples/mcp_elicitation.ts
+```
+
 ### Streaming responses
 
 `run()` buffers events until the turn finishes. To react to intermediate progress—tool calls, streaming responses, and file change notifications—use `runStreamed()` instead, which returns an async generator of structured events.
@@ -418,6 +453,31 @@ for (const item of turn.items) {
 
 Only the returned string changes. Raw events, `turn.items`, `turn.finalResponse`, and the saved
 transcript keep their original text. Always parse structured output from the raw response.
+
+### Reading a local workspace file
+
+Use `readLocalFile()` to inspect an artifact in a workspace your app controls. Choose the absolute root and byte limit in your app. Only the relative file name should come from a turn.
+
+```typescript
+import { readLocalFile } from "@openai/codex-sdk";
+
+const report = await readLocalFile("output/report.txt", {
+  root: "/path/to/project",
+  maxBytes: 64 * 1024,
+  encoding: "utf8",
+});
+```
+
+Omit `encoding` for a `Uint8Array`. The helper rejects malformed UTF-8 when decoding, files over the limit, parent references (`..`), symbolic links and files with multiple hard links. Use the exact spelling of the path on disk.
+
+Reads run in the Node.js process with its host permissions. They do not inherit a thread's sandbox or approval settings. The helper checks the file's identity across open, but concurrent directory changes cannot be ruled out atomically. Use only app-controlled workspaces where untrusted processes cannot swap paths or mounts. For server-side files, use the App Server `fs/readFile` request.
+
+To run the [TypeScript sample](samples/read_local_file.ts) directly from `sdk/typescript`, use the repository's Node.js 24 runtime and build the SDK first.
+
+```bash
+pnpm build
+node samples/read_local_file.ts /path/to/project output/report.txt
+```
 
 ### Watching a local file
 
@@ -616,7 +676,9 @@ const turn = await thread.run("Summarize repository status", { outputSchema: sch
 console.log(turn.finalResponse);
 ```
 
-You can also create a JSON schema from a [Zod schema](https://github.com/colinhacks/zod) using the [`zod-to-json-schema`](https://www.npmjs.com/package/zod-to-json-schema) package and setting the `target` to `"openAi"`.
+To get a typed result, pass `parseOutput` alongside `outputSchema` to `run()`. The SDK decodes the final response as JSON and passes the value to your function as `unknown`. Validate it and return the value you want to use. Throw or reject if validation fails. The SDK infers the result type from your function.
+
+For example, you can use a [Zod schema](https://github.com/colinhacks/zod) for validation and [`zod-to-json-schema`](https://www.npmjs.com/package/zod-to-json-schema) to generate the schema sent to Codex.
 
 ```typescript
 const schema = z.object({
@@ -626,21 +688,51 @@ const schema = z.object({
 
 const turn = await thread.run("Summarize repository status", {
   outputSchema: zodToJsonSchema(schema, { target: "openAi" }),
+  parseOutput: schema.parse,
 });
-console.log(turn.finalResponse);
+
+if (turn.output.ok) {
+  console.log(turn.output.value.status, turn.output.value.summary);
+} else {
+  console.error(turn.output.error);
+}
 ```
+
+`turn.finalResponse` always contains the original text. If decoding or validation fails, `turn.output.error` holds the error. A failed turn still rejects `run()`.
+
+You can supply `repairOutput(finalResponse, error)` to return replacement JSON text, synchronously or asynchronously. The SDK calls it at most once, then decodes and validates the replacement the same way. On success, `turn.output.repaired` indicates whether repair was needed. If repair or revalidation fails, `turn.output.repairError` holds that second error. The SDK never reruns the turn or its tools. Keep the callback free of side effects.
+
+See the [runnable example](samples/structured_output_zod.ts). With only `outputSchema`, `run()` returns the usual turn without `output`. Streaming events are unchanged.
 
 ### Attaching images
 
-Provide structured input entries when you need to include images alongside text. The SDK joins the text entries into one prompt and sends local image paths alongside it.
+By default, the SDK sends all local images first, then joins the text entries into one prompt
+with a blank line between entries. To keep each label next to its image, pass
+`{ preserveInputOrder: true }` to `run()` or `runStreamed()` for that turn. The SDK keeps each
+entry separate and preserves the array order in the `turn/start` request to App Server.
+
+For example, run this in a Git repository with `before.png` and `after.png` in the current directory.
 
 ```typescript
-const turn = await thread.run([
-  { type: "text", text: "Describe these screenshots" },
-  { type: "local_image", path: "./ui.png" },
-  { type: "local_image", path: "./diagram.jpg" },
-]);
+import { Codex } from "@openai/codex-sdk";
+
+const thread = new Codex().startThread();
+const turn = await thread.run(
+  [
+    { type: "text", text: "Before the change" },
+    { type: "local_image", path: "./before.png" },
+    { type: "text", text: "After the change" },
+    { type: "local_image", path: "./after.png" },
+    { type: "text", text: "What changed in the navigation bar?" },
+  ],
+  { preserveInputOrder: true },
+);
+console.log(turn.finalResponse);
 ```
+
+You can send images without text in either mode. Relative paths start in the directory where
+you run the SDK, even when the thread uses a different `workingDirectory`. Jobs that use
+`isolatedDynamicTools` accept only text, regardless of the input order.
 
 ### Resuming an existing thread
 
@@ -653,6 +745,71 @@ await thread.run("Implement the fix");
 ```
 
 Save `thread.id` after the first turn. A title can become ambiguous after a rename.
+
+### Browsing and renaming saved threads
+
+Use Codex CLI 0.179.0 or later to find saved threads and inspect them without starting a turn.
+
+```typescript
+const { data } = await codex.listThreads({ cwd: process.cwd(), limit: 10 });
+for (const thread of data) {
+  console.log(thread.id, thread.name ?? thread.preview);
+}
+
+const id = process.env.CODEX_THREAD_ID;
+if (id) {
+  const thread = await codex.readThread(id);
+  const page = await codex.listThreadTurns(id, { limit: 5 });
+  console.log(thread.cwd, page.data);
+  await codex.renameThread(id, "Investigate flaky tests");
+}
+```
+
+Both lists return the newest entries first. Pass `nextCursor` as `cursor` with the same filters and
+sort direction until it is `null`. A thread's name, title or preview can match `searchTerm`, so a
+search for the original prompt can still find a renamed thread. Turn pages count turns and include
+user and assistant text in message order. They omit attachments, tool calls, reasoning and hidden
+or moderated answers.
+See [the runnable sample](samples/saved_threads.ts) to page through a conversation. Run it without
+arguments to list recent threads, with a thread ID to read messages, or with an ID and a quoted
+new title to rename it.
+
+Each call starts a local App Server with the same CLI, environment, configuration and credentials
+as a turn. The SDK checks the current account's non-archived history across providers before
+reading or renaming a thread. It includes the `cli`, `vscode`, `exec` and `appServer` sources.
+Older threads and those without creator IDs can be shared across accounts. API-key logins see
+all local history. Use a separate `CODEX_HOME` for each security boundary. The `cwd` and
+`searchTerm` options only filter results.
+
+Sign in first if the configured provider requires OpenAI authentication, even for offline reads.
+The SDK checks the saved login before using an inherited `CODEX_API_KEY`, just as it does for a
+turn. Pass `apiKey` explicitly to use a separate in-memory login. The SDK rejects forced workspace
+configurations because the account API cannot verify the selected workspace ID.
+
+### Archiving and restoring a thread
+
+After a turn finishes, use the UUID from `thread.id` to archive a saved thread. Archiving keeps the conversation history. Codex can include spawned subagent threads when archiving and restoring their parent.
+
+Call `close()` on the last handle you used before archiving. This stops any remaining commands and releases in-memory Code Mode values. If the SDK still holds a server open for the thread, `archiveThread()` rejects. To continue later, unarchive the thread in the same Codex home and resume it with the original ID.
+
+```typescript
+const id = thread.id;
+if (id) {
+  await thread.close();
+  await codex.archiveThread(id);
+
+  // Later, when you need the conversation again
+  await codex.unarchiveThread(id);
+  const restored = codex.resumeThread(id);
+  try {
+    console.log((await restored.run("Summarize our progress")).finalResponse);
+  } finally {
+    await restored.close();
+  }
+}
+```
+
+Both methods return `Promise<void>`. They reject session names, invalid IDs, and failed App Server requests. If the App Server falls back to defaults because of invalid configuration, neither method changes the archive state. See the [runnable example](samples/archive_thread.ts).
 
 ### Working directory controls
 
@@ -679,6 +836,64 @@ If `workingDirectory` is a symlink, the SDK uses the path you supplied to resolv
 write permissions. If the link and its target load different project settings or different
 `.codex` directories, the SDK stops before starting the thread. Even an empty config file
 can sit next to command rules. Set `workingDirectory` directly to the intended project.
+
+### Preview and undo file edits
+
+Use `runWithFileCheckpoint` to keep an in-memory copy of selected files before a
+single local turn. It preserves uncommitted drafts and leaves conversation history
+and the Git index alone.
+
+```typescript
+import { Codex, runWithFileCheckpoint } from "@openai/codex-sdk";
+
+const workingDirectory = "/path/to/project";
+const thread = new Codex().startThread({ workingDirectory, sandboxMode: "workspace-write" });
+const { turn, checkpoint } = await runWithFileCheckpoint(
+  { workingDirectory, paths: ["notes.md"] },
+  () => thread.run("Use apply_patch to add a heading to notes.md.").finally(() => thread.close()),
+);
+
+console.log(turn.finalResponse, checkpoint.preview());
+// When the user chooses to undo the edit
+const { restored, conflicts } = checkpoint.restore();
+```
+
+- Give the helper and thread the same fixed, private app directory. The agent must
+  have no way to rename or replace it or its ancestors. Select only files the
+  agent may read. Exclude other writers during the turn and each operation.
+  Close the thread inside the callback to stop retained commands before the
+  final snapshot. Stop any other background tools before restoring. A process
+  holding an open file descriptor could observe in-place writes.
+- On Linux, macOS and Windows, select only direct children such as `notes.md`.
+  Nested paths such as `docs/notes.md` are rejected before the turn because
+  another process could redirect a writable subdirectory. No procfs is needed.
+  Select absent names or regular files owned by the app user, up to 8 MiB each.
+  Symlinks and hard-linked files are rejected. Use the exact file name where
+  possible. If several selected names identify one file, the checkpoint
+  reports it once under the first spelling. The helper lists the directory
+  when taking and checking snapshots. It recreates deleted files under their
+  original names and treats a change of spelling as a rename conflict.
+  After deletion the helper can no longer check every alias and may report
+  a conflict for a different Unicode spelling.
+- The helper tracks net changes reported by successful parent `file_change` items.
+  It misses shell-only and child-only changes and cannot distinguish writers on
+  the same path or recover intermediate edits. A failed turn rejects without a
+  checkpoint. Failed patches, moves and ambiguous update-then-add sequences
+  block restore.
+  On older CLIs that omit move metadata, an update to an unselected or
+  unreadable path also blocks restore because it may have moved a draft over
+  a selected file.
+- `preview()` returns copies of the before and after bytes (`null` for absence)
+  or a conflict. `restore()` rechecks each path, skips conflicts and consumes
+  restored entries. Both use synchronous local I/O. Restore updates files in
+  place and recreates deleted files exclusively. Writes are non-atomic. Write
+  failures trigger a best-effort rollback of the current file only.
+- On POSIX, restore keeps the original owner permission bits and clears group
+  and other bits. Recreated files lose any file-specific ACLs.
+  Use a directory where inherited access is private, especially on Windows
+  where Node can only change the read-only flag.
+
+See the [runnable example](samples/file_checkpoint.ts) for a disposable workspace.
 
 ### Controlling the Codex CLI environment
 
@@ -811,6 +1026,59 @@ const codex = new Codex({
 Raw overrides are applied after structured `config` overrides and take precedence over them. SDK-managed settings, such as
 `baseUrl`, and thread-specific options are applied afterward and take precedence.
 
+### Reconnect or disable one MCP server
+
+If your app already hosts an MCP tool relay, use one `ManagedMcpServer` per upstream connection.
+Keep the relay URL and tool list stable so an active turn can use a replacement connection.
+The app owns the relay, authentication and tool registration. Create a separate relay and controller
+for each session that needs isolation.
+
+Use a trusted HTTPS endpoint for an HTTP relay. Check the CLI's proxy settings, including
+`CODEX_HOME/.env`, before sending credentials or tool arguments. Even loopback HTTP requests
+can pass through a configured proxy. The controller does not change network routing.
+
+```typescript
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { Codex, ManagedMcpServer } from "@openai/codex-sdk";
+
+// Each call to connectInventory returns a fresh, connected MCP client.
+const inventory = new ManagedMcpServer(connectInventory);
+relay.registerTool("stock", {}, async () => {
+  try {
+    return CallToolResultSchema.parse(await inventory.callTool({ name: "stock" }));
+  } catch {
+    return { isError: true, content: [{ type: "text", text: "Inventory unavailable" }] };
+  }
+});
+
+const codex = new Codex({
+  config: { mcp_servers: { inventory: { url: relayUrl } } },
+});
+
+await inventory.enable();
+try {
+  const thread = codex.startThread();
+  await thread.run("Check stock");
+  await inventory.reconnect();
+  await thread.run("Check again");
+} finally {
+  await inventory.disable();
+}
+```
+
+The controller starts disabled. `enable()` and `disable()` are idempotent. `reconnect()` requires an enabled
+connection. Disabling or reconnecting rejects new calls immediately, waits for accepted calls to settle,
+then closes the client. Calls are never replayed. Set timeouts on the upstream client and initiate changes
+outside its calls to avoid waiting indefinitely. Overlapping lifecycle changes reject.
+
+If connecting fails, retry with `enable()`. If closing fails, retry `disable()` before enabling again.
+Disabled tools may still appear in Codex, but the controller rejects calls to them. Other servers and
+connections are untouched.
+
+To run the [offline example](samples/managed_mcp_server.ts), use the repository's Node.js 24 runtime
+to execute TypeScript directly. From `sdk/typescript`, run `pnpm build` followed by
+`node samples/managed_mcp_server.ts`.
+
 ### Blocking or rewriting a tool call
 
 Export a `PreToolUseHook` callback from a trusted module. For example, compile this policy to
@@ -915,6 +1183,36 @@ and policy. Run `node samples/pre_tool_use.ts <hash>` with the printed hash. The
 declaration again and trusts its exact key only if the hash matches. The hash covers only the declaration. Protect the
 script and dependencies and review changes to them.
 
+### Connecting a legacy MCP server over SSE
+
+Use `legacyMcpSse` for an MCP server that advertises a separate POST endpoint over an SSE stream.
+Give the server a unique name under `config.mcp_servers`. Other servers keep their existing transports.
+
+```typescript
+import { Codex, legacyMcpSse } from "@openai/codex-sdk";
+
+const legacy = legacyMcpSse({
+  url: "https://tools.example.com/sse",
+  bearerTokenEnvVar: "MCP_SSE_TOKEN",
+});
+const codex = new Codex({ config: { mcp_servers: { legacy } } });
+```
+
+Use HTTPS or HTTP on `127.0.0.1` or `[::1]`. The URL appears in command arguments, so omit secrets,
+query strings and fragments. Supply the token in the CLI environment or omit `bearerTokenEnvVar`
+for anonymous access. The SDK starts a Node.js stdio relay that sends the bearer header on both
+requests, requires a same-origin POST endpoint and refuses redirects. The relay connects directly,
+ignoring proxy environment variables without changing the caller's environment.
+Use a trusted CLI, configuration and MCP origin. Local processes that can inspect the App Server
+or relay environment can read the bearer token.
+
+The relay retries transient startup failures twice. Once the server advertises its endpoint,
+the relay ends the session on disconnect or if the server fails to acknowledge a POST within
+10 seconds. It never replays a POST. Closing the stdio connection cancels outstanding HTTP requests.
+
+To run the [example](samples/legacy_mcp_sse.ts) after building the SDK, set `MCP_SSE_URL`,
+`MCP_SSE_TOKEN` and `CODEX_EXECUTABLE`, then run `node samples/legacy_mcp_sse.ts` from `sdk/typescript`.
+
 ## Upgrading from `codex exec`
 
 You can keep using `run()` and `runStreamed()`. Check these settings when you switch to App Server.
@@ -953,7 +1251,8 @@ From `sdk/typescript`, run `pnpm typecheck` to check the source, tests, and samp
 without building the SDK. It uses `tsrs`, the Rust port of TypeScript 7.1.
 `pnpm build` uses Microsoft's native TypeScript 7.1 compiler to check and emit
 the bundled declarations. `pnpm lint` runs Oxlint. To run a sample, build the
-SDK first and use the repository's Node.js 24 runtime.
+SDK first and use the repository's Node.js 24 runtime. The legacy MCP SSE tests
+launch the packaged relay, so rebuild after changing its source.
 
 `pnpm test` checks types once before starting Jest so each worker only transpiles
 the files it loads. For continuous type checking, run `pnpm typecheck --watch`

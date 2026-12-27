@@ -3,6 +3,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,13 +18,13 @@ from openai_codex.generated.v2_all import IdleThreadStatus, ThreadReadResponse
 
 def test_transport_failure_reaches_pending_and_future_requests() -> None:
     router = CodexClient()._router
-    pending = router.create_response_waiter("first")
+    pending = router.create_response_waiter("first", lambda value: value)
     error = TransportClosedError("stdout closed")
     router.fail_all(error)
 
-    assert pending.get_nowait() is error
+    assert pending.exception(timeout=0) is error
     with pytest.raises(TransportClosedError, match="stdout closed"):
-        router.create_response_waiter("next")
+        router.create_response_waiter("next", lambda value: value)
     with pytest.raises(TransportClosedError, match="stdout closed"), router.pending_turn("thread"):
         pytest.fail("Cannot begin a turn after EOF")
 
@@ -156,7 +157,9 @@ for line in sys.stdin:
     assert attempts.read_text().splitlines() == ["thread/read"]
 
 
-@pytest.mark.parametrize("operation", ["turn", "turn-reply", "goal", "login"])
+@pytest.mark.parametrize(
+    "operation", ["turn", "turn-reply", "goal", "context-lock", "context", "login"]
+)
 def test_restart_does_not_transfer_an_in_flight_operation_to_the_new_process(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, operation: str
 ) -> None:
@@ -175,12 +178,21 @@ if sys.stdin.readline():
             client.start()
 
         request = client._request_raw
+        start_lock = client._thread_start_lock
+
+        @contextmanager
+        def restart_after_lock(thread_id):
+            with start_lock(thread_id) as router:
+                restart()
+                yield router
 
         def respond(method, params, **kwargs):
             if operation == "turn-reply" and method == "turn/start":
                 restart()
                 return {"turn": {"id": "old", "status": "inProgress", "items": []}}
             if method == "thread/read":
+                if operation == "context":
+                    restart()
                 return {}
             if method == "thread/goal/clear":
                 restart()
@@ -197,6 +209,8 @@ if sys.stdin.readline():
         )
         monkeypatch.setattr(client, "_request_raw", respond)
         monkeypatch.setattr("openai_codex.client.require_runtime_version", restart)
+        if operation == "context-lock":
+            monkeypatch.setattr(client, "_thread_start_lock", restart_after_lock)
         with pytest.raises(TransportClosedError):
             if operation == "turn":
                 client.turn_start("thread", "hello", {"serviceTierForTurn": "fast"})
@@ -204,6 +218,8 @@ if sys.stdin.readline():
                 client.turn_start("thread", "hello")
             elif operation == "goal":
                 client.start_goal_operation("thread", "objective")
+            elif operation in ("context-lock", "context"):
+                client.thread_add_context("thread", "observation")
             else:
                 client.account_login_start({"type": "chatgpt"})
         assert not received.exists()
