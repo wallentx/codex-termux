@@ -147,8 +147,8 @@ class _TurnRegistration:
 class MessageRouter:
     """Route reader-thread messages to the SDK operation waiting for them.
 
-    The app-server stdio transport is a single ordered stream, so only the
-    reader thread should consume stdout. This router keeps the rest of the SDK
+    The App Server transport is a single ordered stream, so only the
+    reader thread should consume it. This router keeps the rest of the SDK
     from competing for that stream by giving each in-flight JSON-RPC request
     its own queue and each turn consumer its own event cursor.
     """
@@ -157,6 +157,7 @@ class MessageRouter:
         """Create empty response, turn, and global notification queues."""
         # GC can release abandoned subscriptions during another routing operation.
         self._lock = threading.RLock()
+        self._closing = False
         self._closed_reason: str | None = None
         self.user_input: UserInput | None = None
         self._response_waiters: dict[str, queue.Queue[ResponseQueueItem]] = {}
@@ -164,6 +165,7 @@ class MessageRouter:
             str, queue.Queue[NotificationQueueItem] | LoginCompletion
         ] = {}
         self._pending_login_notifications: dict[str, deque[Notification]] = {}
+        self._global_readers: dict[asyncio.AbstractEventLoop, deque[Future[None]]] = {}
         self._turn_condition = threading.Condition(self._lock)
         self._turn_states: dict[str, _TurnState] = {}
         self._turn_notifications: dict[str, _TurnSubscription] = {}
@@ -174,13 +176,22 @@ class MessageRouter:
     @property
     def closed(self) -> bool:
         with self._lock:
-            return self._closed_reason is not None
+            return self._closing or self._closed_reason is not None
+
+    def retire(self) -> None:
+        """Reject queued writes before shutdown can run on a worker."""
+        with self._lock:
+            self._closing = True
+            if self.user_input:
+                self.user_input.cancel()
 
     def ensure_open(self) -> None:
         """Reject work once the reader can no longer deliver a response."""
         with self._lock:
             if self._closed_reason is not None:
                 raise TransportClosedError(self._closed_reason)
+            if self._closing:
+                raise TransportClosedError("App Server transport is closing")
 
     def create_response_waiter(self, request_id: str) -> queue.Queue[ResponseQueueItem]:
         """Register a one-shot queue for a JSON-RPC response id."""
@@ -198,8 +209,10 @@ class MessageRouter:
             self._response_waiters.pop(request_id, None)
 
     @staticmethod
-    def _next_notification(notifications: queue.Queue[NotificationQueueItem]) -> Notification:
-        item = notifications.get()
+    def _next_notification(
+        notifications: queue.Queue[NotificationQueueItem], *, block: bool = True
+    ) -> Notification:
+        item = notifications.get(block=block)
         if isinstance(item, BaseException):
             # Leave EOF for the next reader without retaining this reader's traceback.
             notifications.put(TransportClosedError(str(item)))
@@ -210,6 +223,45 @@ class MessageRouter:
         """Block until the next notification that is not scoped to a turn."""
 
         return self._next_notification(self._global_notifications)
+
+    def _wake_global_readers(self) -> None:
+        # Keep FIFO order within each loop without waiting for a paused loop to resume.
+        if not self._global_readers or self._global_notifications is None:
+            return
+        if self._closed_reason is None and self._global_notifications.empty():
+            return
+        for readers in self._global_readers.values():
+            if not readers[0].done():
+                readers[0].set_result(None)
+
+    async def next_global_notification_async(self) -> Notification:
+        """Wait for readiness without letting a cancelled reader take an event."""
+        if self._global_notifications is None:
+            raise RuntimeError("Global notifications are disabled for this client")
+        loop = asyncio.get_running_loop()
+        ready: Future[None] = Future()
+        with self._lock:
+            readers = self._global_readers.setdefault(loop, deque())
+            readers.append(ready)
+            self._wake_global_readers()
+        try:
+            while True:
+                # Yield even for buffered events. Only the resumed task takes an item.
+                await asyncio.shield(asyncio.wrap_future(ready))
+                with self._lock:
+                    try:
+                        return self._next_notification(self._global_notifications, block=False)
+                    except queue.Empty:
+                        # A synchronous reader or another loop got there first.
+                        self.ensure_open()
+                        ready = Future()
+                        readers[0] = ready
+        finally:
+            with self._lock:
+                readers.remove(ready)
+                if not readers:
+                    del self._global_readers[loop]
+                self._wake_global_readers()
 
     def register_login(self, login_id: str) -> None:
         """Register a queue for one interactive login attempt."""
@@ -330,11 +382,13 @@ class MessageRouter:
         if not state.subscribers and self._turn_states.get(state.id) is state:
             del self._turn_states[state.id]
 
-    def register_turn(self, turn_id: str) -> _TurnRegistration:
+    def register_turn(self, turn_id: str, *, allow_new: bool = True) -> _TurnRegistration:
         """Create or reuse the default low-level consumer."""
         with self._lock:
             if turn_id in self._turn_notifications:
                 return _TurnRegistration(self._turn_notifications[turn_id], created=False)
+            if not allow_new:
+                raise TransportClosedError("App Server transport is not running")
             subscription = self.subscribe_turn(turn_id)
             self._turn_notifications[turn_id] = subscription
             return _TurnRegistration(subscription, created=True)
@@ -396,29 +450,31 @@ class MessageRouter:
     def route_response(self, msg: dict[str, JsonValue]) -> None:
         """Deliver a JSON-RPC response or error to its request waiter."""
 
-        request_id = msg.get("id")
-        with self._lock:
-            waiter = self._response_waiters.pop(str(request_id), None)
-        if waiter is None:
-            return
-
+        # Keep the waiter reachable by fail_all until decoding has succeeded.
+        item: ResponseQueueItem = msg.get("result")
         if "error" in msg:
             err = msg["error"]
+            item = CodexError("Malformed JSON-RPC error response")
             if isinstance(err, dict):
                 raw_code = err.get("code", -32000)
                 try:
-                    code = int(raw_code) if isinstance(raw_code, (int, float, str)) else None
+                    # Never truncate a malformed code into a retryable queue rejection.
+                    if isinstance(raw_code, float) and raw_code.is_integer():
+                        raw_code = int(raw_code)
+                    code = int(raw_code) if isinstance(raw_code, (int, str)) else None
                 except (ValueError, OverflowError):
                     code = None
                 if code is not None:
-                    waiter.put(
-                        map_jsonrpc_error(code, str(err.get("message", "unknown")), err.get("data"))
-                    )
-                    return
-            waiter.put(CodexError("Malformed JSON-RPC error response"))
-            return
-
-        waiter.put(msg.get("result"))
+                    try:
+                        item = map_jsonrpc_error(
+                            code, str(err.get("message", "unknown")), err.get("data")
+                        )
+                    except RecursionError:
+                        item = CodexError("JSON-RPC error response nested too deeply")
+        with self._lock:
+            waiter = self._response_waiters.pop(str(msg.get("id")), None)
+        if waiter is not None:
+            waiter.put(item)
 
     def route_notification(self, notification: Notification) -> None:
         """Deliver a notification to a turn queue or the global queue."""
@@ -457,6 +513,7 @@ class MessageRouter:
                     return
             if turn_id is None:
                 self._global_notifications.put(notification)
+                self._wake_global_readers()
                 return
             state = self._turn_states.setdefault(turn_id, _TurnState(turn_id, thread_id))
             state.thread_id = thread_id or state.thread_id
@@ -470,12 +527,12 @@ class MessageRouter:
             state.wake_async_readers()
             self._turn_condition.notify_all()
 
-    def fail_all(self, exc: BaseException) -> None:
-        """Wake every blocked waiter when the reader thread exits."""
+    def fail_all(self, exc: BaseException) -> bool:
+        """Wake all waiters and give the first caller ownership of shutdown."""
 
         with self._lock:
             if self._closed_reason is not None:
-                return
+                return False
             self._closed_reason = str(exc)
             if self.user_input:
                 self.user_input.cancel()
@@ -504,6 +561,9 @@ class MessageRouter:
         for goal_operation in goal_operations:
             goal_operation.fail(exc)
         self._global_notifications.put(exc)
+        with self._lock:
+            self._wake_global_readers()
+        return True
 
     def _notification_turn_id(self, notification: Notification) -> str | None:
         """Extract routing ids from generated metadata or raw unknown payloads."""

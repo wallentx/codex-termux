@@ -103,6 +103,8 @@ py_test(
         requirement("packaging"),
         requirement("pydantic"),
         requirement("pytest"),
+        requirement("uvicorn"),
+        requirement("websockets"),
     ],
 )
 

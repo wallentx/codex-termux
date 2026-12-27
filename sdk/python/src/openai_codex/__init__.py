@@ -12,7 +12,9 @@ run a turn::
         print(result.final_response)
 """
 
+from ._agents import AgentDefinition
 from ._output import OutputParseError, ParsedTurnResult
+from ._transport import AppServerTransport
 from ._version import __version__
 from .api import (
     ApprovalMode,
@@ -33,8 +35,11 @@ from .api import (
     RunInput,
     Sandbox,
     SkillInput,
+    SubagentEvent,
+    SubagentMessage,
     TextInput,
     Thread,
+    ThreadTags,
     TurnHandle,
     TurnResult,
 )
@@ -59,6 +64,8 @@ from .retry import retry_on_overload
 __all__ = [
     "__version__",
     "CodexConfig",
+    "AgentDefinition",
+    "AppServerTransport",
     "Codex",
     "AsyncCodex",
     "ApprovalMode",
@@ -67,12 +74,15 @@ __all__ = [
     "DeviceCodeLoginHandle",
     "AsyncChatgptLoginHandle",
     "AsyncDeviceCodeLoginHandle",
+    "ThreadTags",
     "Thread",
     "AsyncThread",
     "TurnHandle",
     "AsyncTurnHandle",
     "ParsedTurnResult",
     "TurnResult",
+    "SubagentEvent",
+    "SubagentMessage",
     "Input",
     "InputItem",
     "RunInput",

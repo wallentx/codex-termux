@@ -127,10 +127,10 @@ Depending on the model's tool settings, Codex can call `quantity` directly or ru
 `text(2 * Number(await tools.quantity({ item: "bolts" })))` in Code Mode. The script receives the
 string before it continues. A callback can also return a promise for a string.
 
-For saved threads, App Server stores the tool names, descriptions and schemas. Start a new thread
-to change them. On each later turn, including after `resumeThread()`, pass the definitions and callbacks
-you want to enable again. App Server restores the original definitions by name. It can still show an
-omitted tool to the model, but a call to that tool fails without running a previous callback.
+For saved threads, App Server stores tool names, namespaces, descriptions, schemas and loading
+settings. Start a new thread to change them. On each later turn, including after `resumeThread()`,
+pass the definitions and callbacks you want to enable again. Codex can still show an omitted tool
+to the model, but a call to that tool fails without running a previous callback.
 
 When resuming a thread, the SDK asks App Server to route the functions you supply to the current
 connection. If the server reports that it cannot grant a requested function, the SDK rejects
@@ -149,6 +149,44 @@ Callbacks run in your Node process with your application's permissions. Validate
 authorize side effects. Several calls can run concurrently. Use the second argument,
 `{ callId, signal }`, to identify a call and cancel pending work. If a callback throws, the model
 receives a generic tool failure and can continue the turn.
+
+#### Discovering functions on demand
+
+Codex loads functions eagerly by default. If you have many functions, set `deferLoading: true`
+on the ones you want Codex to find on demand. Deferred functions require a namespace. Include
+terms users might search for in the namespace and function descriptions.
+
+For example, register the `quantity` function above on a new thread.
+
+```typescript
+const warehouse = { name: "warehouse", description: "Check inventory and stock levels." };
+const stock = { ...quantity, namespace: warehouse, deferLoading: true };
+const inventory = codex.startThread();
+try {
+  const result = await inventory.run("How many bolts are in stock?", { tools: [stock] });
+  console.log(result.finalResponse);
+} finally {
+  await inventory.close();
+}
+```
+
+You can mix eager and deferred functions in one namespace. Use the same namespace description
+for all of them. Function names must be unique within each namespace. Another namespace or a
+top-level function can use the same name. The SDK matches each call by namespace and name.
+When present, `tool_call.tool` and `function_call_output.name` use `warehouse.quantity` for the
+example above and `quantity` for the top-level function.
+
+The model and its tool settings determine how Codex discovers functions. Descriptions give
+search hints without guaranteeing a match or ranking. Deferring a function does not restrict
+access to it. Jobs with `isolatedDynamicTools` accept only eager, top-level functions.
+
+To run the [example](samples/deferred_tools.ts) from `sdk/typescript`, sign in to the Codex CLI
+and use Node.js 24.
+
+```bash
+pnpm build
+CODEX_EXECUTABLE="$(command -v codex)" node samples/deferred_tools.ts
+```
 
 #### Share reads and serialize writes
 
@@ -213,6 +251,44 @@ To run the [complete sample](samples/isolated_dynamic_tools.ts) from `sdk/typesc
 ```bash
 pnpm build
 CODEX_EXECUTABLE="$(command -v codex)" node samples/isolated_dynamic_tools.ts
+```
+
+### Answering agent questions (experimental)
+
+Pass `onUserInput` to `run()` or `runStreamed()` to answer questions during that run. Pass it
+again on each later run, including after `resumeThread()`. The agent decides whether to ask.
+The callback handles neither approvals nor MCP forms. Jobs that use `isolatedDynamicTools`
+ignore `onUserInput` because they can call only the functions you supply.
+
+When App Server starts or resumes a thread, the SDK enables questions in Default mode if you
+pass the callback and your configuration omits `features.default_mode_request_user_input`.
+If the SDK keeps the server open between turns, that setting stays in effect. You can change
+or omit the callback on each run. If you first add a callback to a running thread, you may
+need to call `await thread.close()` before the next run to enable questions. Closing the server
+stops any running commands.
+
+If the saved working directory is a symlink, pass the link as `workingDirectory` to
+`resumeThread()`. Otherwise, the SDK may discover a project setting that disables questions
+only after App Server resumes the thread. In that case the SDK stops before sending your prompt.
+
+The SDK calls `onUserInput(request, signal)` with the thread, turn and item IDs and an array of
+`questions`. Show each question and its options to the intended user. Return an object with one
+nonblank string per question ID, or a promise for that object. For example, if the question ID
+is `color` and the user selects `Blue`, return `{ color: "Blue" }`. Use the exact option label.
+Accept free text when the question has no options or `isOther` is true.
+
+Return `null` to skip the request. If the callback throws or any answer is invalid, the SDK sends
+no answers for that request and the turn can continue. Use the callback's `AbortSignal` to close
+your prompt when the request resolves or the turn ends. The SDK ignores late replies.
+Answers can reach the model and thread history, including for questions with `isSecret` set.
+Avoid collecting passwords or credentials.
+
+To try the [terminal example](samples/user_input.ts) from this checkout, sign in with the Codex
+CLI and run these commands from `sdk/typescript` with Node.js 24.
+
+```bash
+pnpm build
+CODEX_EXECUTABLE=codex node samples/user_input.ts
 ```
 
 ### Streaming responses
@@ -296,6 +372,83 @@ Both produce an update with `subagentThreadId: null` and the reported `toolStatu
 The tracker never guesses a child ID, opens a child session or reads saved history.
 
 See the [streaming sample](samples/subagent_activity.ts) for handling missing results.
+
+### Estimating token costs
+
+Use `estimateCost` with usage and your own prices in USD per million tokens. For a new thread where you know which model handled the run, pass `run().usage` or the usage from `turn.completed`:
+
+```typescript
+import { Codex, estimateCost } from "@openai/codex-sdk";
+
+const model = "gpt-5.4";
+const thread = new Codex().startThread({ model });
+const turn = await thread.run("Summarize the project");
+const estimate = estimateCost({
+  thread: { source: "turn", threadId: thread.id!, model, before: "new", after: turn.usage },
+  // Illustrative prices. Return undefined for an unknown rate.
+  rates: () => ({ input: 5, cachedInput: 0.5, cacheWriteInput: 5, output: 20 }),
+});
+console.log(estimate.estimatedUsd, estimate.warnings);
+```
+
+CLI 0.179.0 can include earlier turns in usage on resume. Pass the previous cumulative usage as `before` for the same thread. Use `"new"` only for fresh threads or independently measured deltas, and `null` for unknown baselines or models. Use a single completion per run with this approach. Cached reads and writes are priced separately from regular input. Reasoning is already included in output.
+
+For multiple models, pass `source: "account"` with the `threadUsage` snapshots from App Server `account/usage/read` for each thread ID. The SDK makes no requests. It matches groups by model, speed and reasoning effort. These counters do not separate cache writes, so use an input rate appropriate to all uncached input. The `snapshot_lag` warning means delayed updates or concurrent work may fall inside the interval. These estimates cannot establish exact per-turn charges.
+
+Supply known child IDs and their counters in `subagents`. Set `disjoint: true` only if the usage excludes the other supplied threads. Duplicate IDs and potential overlaps are skipped. See the [offline example](samples/cost.ts).
+
+`estimatedUsd`, `byModel` and `byThread` cover only priced usage you supplied. The total is `null` if nothing could be priced. Check `warnings` for missing prices, unavailable or unchanged usage, and inconsistent snapshots. The helper cannot discover missing children.
+
+### Customizing display text
+
+Use `getDisplayText()` with an item from `turn.items` or a streamed item event. It returns the
+agent message, reasoning summary, or error message. Other items return `null`. The optional
+transform receives the text and a copy of its metadata. Return `null` to hide a message.
+
+```typescript
+import { getDisplayText } from "@openai/codex-sdk";
+
+for (const item of turn.items) {
+  const display = getDisplayText(item, (text, context) =>
+    context.type === "reasoning" ? null : text.replaceAll(process.cwd(), "."),
+  );
+  if (display !== null) console.log(display);
+}
+```
+
+Only the returned string changes. Raw events, `turn.items`, `turn.finalResponse`, and the saved
+transcript keep their original text. Always parse structured output from the raw response.
+
+### Watching a local file
+
+Use `watchLocalFile()` to refresh a view when anyone changes a file on the Node.js host.
+Pass a trusted path. Relative paths resolve from `process.cwd()`, independently of the thread's
+working directory and sandbox. The watch reads no file contents and sends nothing to Codex.
+
+```typescript
+import { watchLocalFile } from "@openai/codex-sdk";
+
+const watch = watchLocalFile("README.md", {
+  onChange: ({ path, type }) => console.log(type, path),
+  onError: (error) => console.error("Watch stopped", error),
+});
+try {
+  await thread.run("Summarize this project");
+} finally {
+  watch.close();
+  await thread.close();
+}
+```
+
+The parent directory must exist. The watch matches one exact filename, including after a file
+replacement. Node's `fs.watch` can coalesce, duplicate, or miss notifications. Events without a
+filename are ignored. Treat `change` and `rename` as hints to refresh. A watch ends on `close()`,
+a filesystem error, or cancellation via the optional `signal`. Setup errors and already aborted
+signals throw synchronously. On Node.js versions without `events.addAbortListener`, use a
+dedicated signal if other listeners could stop abort propagation. Remote files require the
+App Server's `fs/watch` API.
+
+See [the streaming example](samples/display_and_watch.ts) for cancellation and cleanup.
 
 ### Confirming tool calls in the host app (experimental)
 
@@ -580,6 +733,57 @@ give each job its own `CODEX_HOME` and restrict access to that directory.
 
 If you set `baseUrl`, the SDK passes it as a `--config openai_base_url=...` override.
 
+### Launching the CLI yourself
+
+Use a `launcher` to track child processes, choose spawn options, or run Codex through a wrapper.
+The SDK calls it each time it starts Codex. It can reuse App Server across turns or start
+additional servers for configuration or authentication. It can also run `debug models --bundled` to check for
+Code Mode on resume and `mcp get` to verify a plugin's credential settings before forwarding a key.
+Always use the same executable and forward the supplied settings. Return a fresh Node child
+process synchronously with stdin, stdout, and stderr piped, as in the default `spawn()` configuration.
+
+```typescript
+import { spawn } from "node:child_process";
+import { Codex, type CodexLauncher } from "@openai/codex-sdk";
+
+const launcher: CodexLauncher = ({ args, cwd, env }) => {
+  const child = spawn("/opt/codex/bin/codex", args, { cwd, env, windowsHide: true });
+  child.once("close", () => console.log("Closed Codex process", child.pid));
+  return child;
+};
+
+const codex = new Codex({ launcher });
+const thread = codex.startThread();
+try {
+  const turn = await thread.run("Summarize this repository");
+  console.log(turn.finalResponse);
+} finally {
+  await thread.close();
+}
+```
+
+Use a trusted absolute executable path so the project cannot redirect the launch. Forward the
+arguments without a shell and pass through `cwd` and `env` unchanged. The turn server starts in the
+caller's directory, which can differ from the thread's `workingDirectory`. To read linked worktree
+settings, the SDK can start a separate server at the filesystem root without `CODEX_API_KEY`.
+The environment and stdin can contain credentials. The launcher replaces bundled CLI lookup
+and cannot be combined with `codexPathOverride`.
+
+With `toolConfirmation`, return the App Server process itself. The SDK verifies that the
+returned process owns the connection. A wrapper must use `exec` to preserve the process ID.
+
+The SDK reads `apiKey` and `CODEX_API_KEY` before calling the launcher. Set the key on the client
+as described above. An explicit OpenAI login key normally travels over stdin. A provider with
+`env_key = "CODEX_API_KEY"` receives the explicit key through the environment when the server restarts.
+Setting a key only inside a launcher or wrapper can leave App Server using a saved login.
+
+The SDK handles JSON-RPC, cancellation, and shutdown. Wrappers must support `app-server --listen stdio://`
+and the lookup commands, preserve access to local paths, and stay alive until Codex exits.
+On App Server shutdown the SDK ends stdin, then closes its pipes and kills the returned child
+if it is still running after two seconds.
+The launcher is responsible for any descendants. Use the child's `exit` event to clean them up,
+since inherited pipes can delay `close`. See the [process tracking example](samples/custom_launcher.ts).
+
 ### Passing `--config` overrides
 
 Use the `config` option to provide additional Codex CLI configuration overrides. The SDK accepts a JSON object, flattens it
@@ -606,6 +810,110 @@ const codex = new Codex({
 
 Raw overrides are applied after structured `config` overrides and take precedence over them. SDK-managed settings, such as
 `baseUrl`, and thread-specific options are applied afterward and take precedence.
+
+### Blocking or rewriting a tool call
+
+Export a `PreToolUseHook` callback from a trusted module. For example, compile this policy to
+`policy.mjs` or use the same JavaScript without the type annotation.
+
+```typescript
+import type { PreToolUseHook } from "@openai/codex-sdk";
+
+const check: PreToolUseHook = ({ toolName, toolInput }) => {
+  if (
+    toolName === "Bash" &&
+    toolInput &&
+    typeof toolInput === "object" &&
+    !Array.isArray(toolInput)
+  ) {
+    if (toolInput.command === "pwd") return { decision: "continue" };
+    if (toolInput.command === "ls -la") {
+      return { decision: "rewrite", updatedInput: { command: "ls -l" } };
+    }
+  }
+  return { decision: "deny", reason: "Only directory inspection is allowed." };
+};
+
+export default check;
+```
+
+Save this dedicated command as `check.mjs` beside the policy. For each matching call, Codex waits
+for the command's decision. The SDK imports the policy in a separate Node process so its output
+cannot supply a hook response. The policy runs with the hook's privileges. Use a fixed file URL,
+keep the installed SDK's `dist` files together, and reserve stdout for the command.
+
+```javascript
+import { runPreToolUseHook } from "@openai/codex-sdk";
+
+await runPreToolUseHook(new URL("./policy.mjs", import.meta.url));
+```
+
+On POSIX, configure the synchronous command in `config.toml` using trusted absolute paths outside
+agent-writable directories. Review and trust just that command in `/hooks` before running the SDK.
+
+```toml
+[[hooks.PreToolUse]]
+matcher = "^Bash$"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "exec /opt/node/bin/node /opt/app/check.mjs"
+timeout = 15
+onFailure = "block"
+```
+
+The callback receives the CLI's hook arguments and can return a decision or a native `Promise`.
+The SDK validates synchronous decisions directly. For async callbacks it validates the resolved
+value, after JavaScript has handled any thenables. Pass `{ timeoutMs, signal }`
+as the second argument to `runPreToolUseHook` to control cancellation. Exceptions, invalid decisions,
+unexpected policy stdout, cancellation and process timeout (10 seconds by default) deny the call.
+The CLI sends denial reasons and stderr on exit code 2 to the model. Keep the CLI timeout longer
+and set `onFailure` to `"block"` so the CLI also blocks startup failures and hung processes.
+
+The runner stays in the CLI's hook process group so the CLI can stop it on timeout. SDK cancellation
+interrupts input reads and stops the runner. On POSIX, use `exec` as shown so the dedicated command
+leads the hook group. Only then can the SDK also send `SIGTERM` to that group. Never run the
+launcher in a pipeline. Windows helpers, detached processes and helpers that ignore `SIGTERM` can
+survive SDK cancellation. Manage external side effects in the application.
+
+Function and MCP calls can supply any JSON value as `toolInput`, including `null`. Malformed
+arguments can arrive as a string. Check the shape before reading fields. To repair arguments,
+return an `updatedInput` object in the tool's hook format. For `exec_command`, Bash exposes `command`
+and a rewrite replaces only `cmd`. Other arguments, including `workdir` and requested sandbox
+permissions, are preserved. Return plain JSON data, including for nested fields. Non-enumerable
+properties, accessors, proxies and sparse arrays cause a denial because serialization can change
+or omit their contents. The SDK denies calls with negative zero or integers outside JavaScript's
+safe range in either the incoming arguments or a rewrite to avoid changing their values in transit.
+
+The event preserves the CLI's model, permission mode, transcript path and subagent identity
+when present. On CLIs supporting `includeWorkspaceRoots`, an opted-in command receives
+`workspaceRoots`. An empty array means no roots were supplied. An absent field means roots
+are unknown. Check for it before relying on roots. CLI 0.179.0 rejects this session override.
+For an intercepted `apply_patch`, the CLI can supply `workspaceCwd` (before the shell changed
+directories) and `parentToolUseId` (the outer shell call). Check for these optional fields before
+relying on them. The patch's own `cwd` and `toolUseId` can differ.
+
+Codex still applies its normal policies and other hooks. Any veto wins, and competing rewrites can
+change the final arguments. CLI 0.179.0 dispatches `exec_command` as Bash but skips `write_stdin`.
+Untrusted, disabled or policy-excluded hooks can be skipped entirely. Keep sandbox and permission
+controls in place.
+
+For session configuration, set `requiredPreToolUseHook` on `Codex` to require a specific command.
+With `{ command, matcher }` and no `pin`, the SDK inspects the declaration using `hooks/list` and
+throws `PreToolUseHookReviewError` with its `key` and `hash` before creating or resuming a thread.
+After review, pass `pin: { key, hash }` alongside the command and matcher. Before sending your prompt,
+the SDK checks the loaded thread for that exact enabled, synchronous, trusted session command.
+The pin checks trust. Supply the approved trust entry separately via `configOverrides`.
+
+Jobs using `isolatedDynamicTools` load only managed hooks. The SDK rejects a job that combines
+`isolatedDynamicTools` with `requiredPreToolUseHook` before launching the CLI, even for inspection.
+The same restriction applies to `toolConfirmation`, which requires its own hook exclusively.
+
+For a POSIX example, build the SDK, set `CODEX_EXECUTABLE` to the absolute path of your Codex CLI
+and run `node samples/pre_tool_use.ts` from `sdk/typescript`. Review the printed declaration, script
+and policy. Run `node samples/pre_tool_use.ts <hash>` with the printed hash. The sample inspects the
+declaration again and trusts its exact key only if the hash matches. The hash covers only the declaration. Protect the
+script and dependencies and review changes to them.
 
 ## Upgrading from `codex exec`
 

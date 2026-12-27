@@ -10,6 +10,7 @@ import pytest
 import openai_codex
 import openai_codex.types as public_types
 from openai_codex import (
+    AgentDefinition,
     ApprovalMode,
     AsyncCodex,
     AsyncThread,
@@ -33,6 +34,8 @@ except ModuleNotFoundError:
 EXPECTED_ROOT_EXPORTS = [
     "__version__",
     "CodexConfig",
+    "AgentDefinition",
+    "AppServerTransport",
     "Codex",
     "AsyncCodex",
     "ApprovalMode",
@@ -41,12 +44,15 @@ EXPECTED_ROOT_EXPORTS = [
     "DeviceCodeLoginHandle",
     "AsyncChatgptLoginHandle",
     "AsyncDeviceCodeLoginHandle",
+    "ThreadTags",
     "Thread",
     "AsyncThread",
     "TurnHandle",
     "AsyncTurnHandle",
     "ParsedTurnResult",
     "TurnResult",
+    "SubagentEvent",
+    "SubagentMessage",
     "Input",
     "InputItem",
     "RunInput",
@@ -81,10 +87,14 @@ EXPECTED_TYPES_EXPORTS = [
     "AskForApproval",
     "CancelLoginAccountResponse",
     "CancelLoginAccountStatus",
+    "CollabAgentStatus",
+    "CollabAgentTool",
+    "CollabAgentToolCallStatus",
     "GetAccountResponse",
     "InitializeResponse",
     "ItemCompletedNotification",
     "JsonObject",
+    "MessagePhase",
     "ModelListResponse",
     "Notification",
     "Personality",
@@ -94,8 +104,10 @@ EXPECTED_TYPES_EXPORTS = [
     "SandboxMode",
     "SandboxPolicy",
     "SortDirection",
+    "SubAgentActivityKind",
     "ThreadArchiveResponse",
     "ThreadCompactStartResponse",
+    "ThreadDeleteResponse",
     "ThreadItem",
     "ThreadListCwdFilter",
     "ThreadListResponse",
@@ -236,6 +248,7 @@ def test_curated_public_api_has_builtin_help_documentation() -> None:
         "Codex": Codex,
         "AsyncCodex": AsyncCodex,
         "CodexConfig": CodexConfig,
+        "AgentDefinition": AgentDefinition,
         "Thread": Thread,
         "AsyncThread": AsyncThread,
         "TurnHandle": TurnHandle,
@@ -565,8 +578,10 @@ def test_lifecycle_methods_are_codex_scoped() -> None:
     for fn in (
         Codex.thread_archive,
         Codex.thread_unarchive,
+        Codex.thread_delete,
         AsyncCodex.thread_archive,
         AsyncCodex.thread_unarchive,
+        AsyncCodex.thread_delete,
     ):
         _assert_no_any_annotations(fn)
 

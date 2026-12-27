@@ -12,6 +12,8 @@ from openai_codex import (
     Codex,
     AsyncCodex,
     CodexConfig,
+    AgentDefinition,
+    AppServerTransport,
     ApprovalMode,
     Sandbox,
     ChatgptLoginHandle,
@@ -43,6 +45,7 @@ from openai_codex.types import (
     GetAccountResponse,
     InitializeResponse,
     Personality,
+    ReasoningEffort,
     ThreadItem,
     ThreadTokenUsage,
     TurnError,
@@ -53,6 +56,87 @@ from openai_codex.types import (
 - Version: `openai_codex.__version__`
 - Requires Python >= 3.10
 - Public Codex protocol value and event types live in `openai_codex.types`
+
+## Named subagent roles
+
+Use `CodexConfig.agents` to give every thread on a client the same set of named
+roles. The parent sees each role's `description` when choosing a subagent.
+The child receives `instructions` as developer instructions. Omit `instructions`,
+`model`, or `reasoning_effort` to use Codex's usual defaults for that setting.
+
+```python
+from openai_codex import AgentDefinition, Codex, CodexConfig
+from openai_codex.types import ReasoningEffort
+
+config = CodexConfig(
+    agents={
+        "reviewer": AgentDefinition(
+            description="Review Python changes for correctness.",
+            instructions="Find edge cases and cite the affected lines.",
+            model="gpt-5.4",
+            reasoning_effort=ReasoningEffort.high,
+        )
+    }
+)
+
+with Codex(config=config) as codex:
+    thread = codex.thread_start()
+    result = thread.run("Ask the reviewer subagent to review the changes in this directory.")
+    print(result.final_response)
+```
+
+`AsyncCodex(config=config)` accepts the same configuration. Codex decides whether
+to delegate. Defining roles leaves disabled subagents and managed settings
+in place.
+
+Names may contain ASCII letters, digits, hyphens, and underscores. Avoid reserved
+keys in the CLI's `[agents]` table such as `enabled` and `max_depth`. At startup
+the SDK adds one `agents.<name>.config_file` override per role after
+`config_overrides`. **Use a distinct name to keep an existing role's restrictions.**
+A same-named definition replaces the previous role file for this client. If the
+old file disabled tools or skills, the child can regain access to those that
+the parent permits. Other roles and the caller's `CODEX_HOME` are preserved.
+Thread settings like `config={"agents": {"max_depth": 2}}` keep the client's
+roles. Put dotted overrides at the top level of `config`. They take precedence
+over the same nested setting.
+
+The SDK keeps role files in a private temporary directory in the host user's
+cache until the client closes. The cache must be outside the launch workspace
+and sandbox-writable temporary directories (`/tmp` and `TMPDIR` on Unix,
+`TEMP` and `TMP` on Windows). Keep it outside thread workspaces and additional
+writable roots as well. Full-access commands can modify these files. Use the standard
+launcher or set `codex_bin`. Named roles require a local SDK launch and cannot be
+combined with `launch_args_override` or `transport_factory`.
+
+## Connecting to a separately managed App Server
+
+By default the SDK launches the pinned CLI over stdio. A zero-argument
+`transport_factory` can launch a process or open a fresh, dedicated
+`AppServerTransport` to an existing server. Omit local launch settings
+(`codex_bin`, `launch_args_override`, `config_overrides`, `cwd`, `env`, `agents`).
+Thread paths refer to the server host.
+
+Both clients accept `CodexConfig(transport_factory=open_connection, experimental_api=False)`.
+The [runnable example](../examples/README.md#remote-app-server) opens an authenticated
+WebSocket over SSH. Connect only to a trusted server and keep credentials out of
+URLs, arguments and logs.
+
+- The SDK handles `initialize` and `initialized`. Both clients use blocking methods,
+  which `AsyncCodex` runs off the event loop. Set timeouts in your factory and adapter.
+- `send(message: str)` sends one JSON object. `recv()` returns one JSON string or
+  bytes, or `None` on EOF. One reader runs concurrently with serialized writes.
+  The SDK declines command and file-change approval requests on custom connections.
+  Use a dedicated thread to avoid deciding another subscriber's approvals.
+- The SDK calls `close()` once, including on initialization failure or disconnect.
+  Unblock reads and writes and release only the resources your launcher owns.
+  Clean up partial resources yourself if the factory raises.
+- The SDK does not reconnect or replay requests. If you stop awaiting an RPC,
+  its worker can still be waiting for a response or shutdown. To interrupt
+  a turn, use `handle.interrupt()`.
+  After a send failure or disconnect, check server state with a fresh client before retrying.
+  Handles stay with their original connection. Use a new sync client after
+  closing a custom connection. Reopening an async client creates a fresh
+  session. Explicitly resume the desired thread before sending further input.
 
 ## Codex (sync)
 
@@ -75,6 +159,8 @@ Properties/methods:
 - `thread_fork(thread_id: str, *, approval_mode=None, base_instructions=None, config=None, cwd=None, developer_instructions=None, ephemeral=None, include_turns: bool | None = None, model=None, model_provider=None, sandbox: Sandbox | None = None, service_tier=None) -> Thread`
 - `thread_archive(thread_id: str) -> ThreadArchiveResponse`
 - `thread_unarchive(thread_id: str) -> Thread`
+- `thread_delete(thread_id: str, *, confirm: Literal[True]) -> ThreadDeleteResponse`
+- [`thread_tags -> ThreadTags`](#tag-and-delete-saved-threads)
 - `models(*, include_hidden: bool = False) -> ModelListResponse`
 
 Context manager:
@@ -191,6 +277,8 @@ Properties/methods:
 - `thread_fork(thread_id: str, *, approval_mode=None, base_instructions=None, config=None, cwd=None, developer_instructions=None, ephemeral=None, include_turns: bool | None = None, model=None, model_provider=None, sandbox: Sandbox | None = None, service_tier=None) -> Awaitable[AsyncThread]`
 - `thread_archive(thread_id: str) -> Awaitable[ThreadArchiveResponse]`
 - `thread_unarchive(thread_id: str) -> Awaitable[AsyncThread]`
+- `thread_delete(thread_id: str, *, confirm: Literal[True]) -> Awaitable[ThreadDeleteResponse]`
+- [`thread_tags -> ThreadTags`](#tag-and-delete-saved-threads)
 - `models(*, include_hidden: bool = False) -> Awaitable[ModelListResponse]`
 
 The [deprecated personality selection](#deprecated-personality-selection)
@@ -202,6 +290,73 @@ Async context manager:
 async with AsyncCodex() as codex:
     ...
 ```
+
+## Hosting an MCP server in your app
+
+`openai_codex.mcp_host.McpHost(app, *, trusted_python, path="/mcp")` runs an existing
+Streamable HTTP ASGI app in a background thread. Its tools and resources can
+use data already in your Python process. Pass the returned entry under a fresh
+server name in the thread's `mcp_servers` configuration.
+
+Use a local CLI. The example assumes you have signed in to Codex and installed
+`mcp>=1.26,<2` in your application environment. That package includes Uvicorn.
+
+**Choose a trusted interpreter for the bridge.** It runs with the host's
+permissions. Its executable, environment and packages must stay outside every
+client's writable roots. A project-local `.venv` in a writable workspace is
+unsafe, including when another client can change it before the next launch.
+The host cannot infer the permissions of future clients.
+
+For example, if clients cannot write to `~/.venvs`, create a bridge environment
+there. On Windows, use `Scripts/python.exe` in place of `bin/python`.
+
+```sh
+python -m venv ~/.venvs/codex-mcp
+~/.venvs/codex-mcp/bin/python -m pip install "mcp>=1.26,<2"
+```
+
+```python
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+
+from openai_codex import Codex, CodexConfig
+from openai_codex.mcp_host import McpHost
+
+inventory = FastMCP("inventory")
+stock = {"pears": 3}
+
+
+@inventory.tool()
+def count(item: str) -> int:
+    return stock.get(item, 0)
+
+
+python = Path.home() / ".venvs/codex-mcp/bin/python"
+with McpHost(inventory.streamable_http_app(), trusted_python=python) as entry:
+    with Codex(CodexConfig(experimental_api=False)) as codex:
+        thread = codex.thread_start(config={"mcp_servers": {"inventory": entry}})
+        print(thread.run("Use inventory to count the pears.").final_response)
+```
+
+With `AsyncCodex`, use `async with McpHost(...)`, then `async with AsyncCodex(...)`
+and await `thread_start` and `run`. Multiple clients can share a live host. Close
+them before leaving its context. Create a fresh FastMCP server for a new host
+because FastMCP's Streamable HTTP session manager can start only once.
+
+Codex starts a private stdio bridge with the specified interpreter in isolated
+mode (`-I`). The SDK captures the bridge code when you import `mcp_host`, so
+later clients do not reload a script from the workspace. The bridge connects
+directly to the app on an ephemeral
+`127.0.0.1` port. It ignores proxy settings for that connection and leaves the
+client's environment alone. The server runs in your app. Only the transport
+runs in the child process.
+
+The host checks a fresh bearer credential on every HTTP request and removes it
+before calling the app. Use an app that does not need its own Authorization
+header. The entry contains the credential for the bridge. Keep it in memory,
+never log or persist it, and discard it on exit. The context shuts down the
+app and releases the port.
 
 ## Login handles
 
@@ -224,8 +379,11 @@ Async handle methods return awaitables.
 
 Async handle methods return awaitables.
 
-`wait()` consumes only the completion notification for its matching login
-attempt. API-key login completes synchronously and does not return a handle.
+Async callers can call `wait()` again after a timeout or cancellation. All
+waiters on the same handle share the result. After reconnecting, an old
+handle can still return a completed result but cannot cancel a login on
+the new connection. API-key login completes synchronously and does not
+return a handle.
 
 ## Thread / AsyncThread
 
@@ -358,6 +516,64 @@ The SDK doesn't scan the workspace. Edits made by shell commands or other
 tools may be missing. To follow each snapshot as it arrives, use `stream()`
 and read `event.payload.diff` on `turn/diff/updated` notifications.
 
+## Tag and delete saved threads
+
+Each `Codex` or `AsyncCodex` instance has its own in-memory `thread_tags`.
+These methods are synchronous even on `AsyncCodex`. They send nothing to
+the server or model, leave thread names alone and write nothing to disk.
+Use a separate client for each user and store. To keep tags across restarts,
+save them in your application under the user, store and thread ID, then
+restore them with `set`.
+
+- `thread_tags.set(thread_id, *tags)` replaces the tags. Use nonblank strings.
+  Duplicates collapse. Pass only the ID to clear its tags.
+- `thread_tags.get(thread_id)` returns a `frozenset` of local tags, even if
+  another client has deleted the thread.
+- `thread_tags.find(tag, page)` returns matching entries from a
+  `thread_list()` page in server order. Matching is exact and case-sensitive.
+  Use fresh pages from the same client. Follow `page.next_cursor` even if
+  there are no matches on a page. Missing IDs might be on another page,
+  filtered out or archived, so searching never removes tags.
+
+This example uses a temporary store and runs one model turn with
+`OPENAI_API_KEY`. It deletes the new conversation by its ID.
+
+```python
+import os
+from tempfile import TemporaryDirectory
+
+from openai_codex import Codex, CodexConfig
+
+with TemporaryDirectory() as home:
+    config = CodexConfig(
+        env={"CODEX_HOME": home, "CODEX_SQLITE_HOME": home},
+        config_overrides=('cli_auth_credentials_store="file"',),
+        experimental_api=False,
+    )
+    with Codex(config) as codex:
+        codex.login_api_key(os.environ["OPENAI_API_KEY"])
+        thread = codex.thread_start(ephemeral=False)
+        thread.run("Reply with OK.")
+        codex.thread_tags.set(thread.id, "demo", "temporary")
+        page = codex.thread_list()
+        print([t.id for t in codex.thread_tags.find("demo", page)])
+        codex.thread_delete(thread.id, confirm=True)
+```
+
+Use `thread_archive` to hide a conversation you might restore with
+`thread_unarchive`. Rewinding a conversation removes recent turns while
+keeping the thread. **Deletion is permanent.** `thread_delete` asks the
+server to remove saved history, including spawned descendants, for all
+clients sharing the store. It can close loaded threads. It does not undo
+file changes. Check ownership and stop active work before passing the
+exact ID from the server. Tags provide no authorization.
+
+After the server acknowledges deletion, the client clears local tags for
+the requested ID. Errors propagate without an automatic retry. If the
+response is lost or an async call is cancelled, deletion may still have
+happened. Refresh the listing before retrying. Clear stale tags for known
+deleted IDs, including descendants, with `thread_tags.set(thread_id)`.
+
 ## Sandbox
 
 Use `sandbox=` consistently on thread lifecycle methods and turns:
@@ -383,6 +599,62 @@ passed to `run(...)` or `turn(...)` applies to that turn and subsequent turns.
 
 A `thread.turn(...)` handle receives events from when the call sends its request.
 Other handles start when they join; use `thread.read(include_turns=True)` for earlier history.
+
+### Track subagent activity
+
+Use `turn.subagent_events()` to follow the subagent updates that reach a parent turn.
+The same method supports `async for` on an `AsyncTurnHandle`.
+
+```python
+from openai_codex import Codex, CodexConfig
+from openai_codex.types import CollabAgentStatus
+
+with Codex(CodexConfig(experimental_api=False)) as codex:
+    thread = codex.thread_start()
+    turn = thread.turn("Ask a subagent to summarize this project and wait for it.")
+    for event in turn.subagent_events(include_child_messages=True):
+        print(event.agent_thread_id, event.activity, event.tool, event.tool_status)
+        if event.agent_status == CollabAgentStatus.completed and event.message is not None:
+            print(event.message)
+        for message in event.child_messages:
+            print(message.turn_id, message.text)
+```
+
+Each `SubagentEvent` identifies the parent item with `item_id`. Lifecycle items
+report `activity` and `agent_path`. Collaboration calls report `tool` and
+`tool_status` for each target. A completed spawn call can have an
+`agent_status` of `pendingInit`. The child's last reported state and any
+result or error text appear in `agent_status` and `message`.
+
+A call without a known target yields one update with `agent_thread_id=None`.
+The SDK skips items without an item ID and lifecycle updates without an
+agent thread ID. Other missing or unrecognized values are `None`. Identical
+updates for the same item and agent are emitted once. A turn may report only
+part of a lifecycle, or no subagent activity at all. The SDK does not subscribe
+to child threads, so child tokens and final messages are not guaranteed.
+
+By default, the iterator only reads parent notifications. With
+`include_child_messages=True`, a reported child completion also triggers a
+`thread/read` for a child observed starting on this turn. This can delay the
+next event. The SDK checks the child and parent thread IDs and returns new
+assistant messages in `event.child_messages` as a tuple of `SubagentMessage`
+objects with `turn_id`, `item_id`, `text`, and `phase`. These are saved
+messages, separate from the tool's `message`, which may contain the same text.
+
+The SDK includes completed child turns rooted at the current parent turn.
+For histories without root IDs, it accepts only a single turn. If the read
+is rejected or the history is unavailable, incomplete, or ambiguous, the
+parent update still arrives. The SDK does not poll for late messages.
+History reads use the original turn's connection. If that connection closes,
+an attempted read raises `TransportClosedError` even if the client has reconnected.
+
+Choose one consumer per handle. `subagent_events()` consumes `stream()`,
+including the parent's completion, and discards unrelated notifications.
+Use `run()` when you need the parent's result or `stream()` for all notifications.
+The filtered iterator ends on parent completion, including failure or
+interruption. Transport errors propagate. If you stop early, use
+`contextlib.closing` or `contextlib.aclosing` to release the subscription.
+Closing the iterator leaves the turn running.
 
 ### TurnHandle
 
