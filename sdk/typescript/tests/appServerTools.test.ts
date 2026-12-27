@@ -2,6 +2,7 @@ import { randomInt } from "node:crypto";
 
 import { expect, it } from "@jest/globals";
 
+import { appServerSpy, observeThreadSettings } from "./appServerSpy";
 import {
   assistantMessage,
   responseCompleted,
@@ -37,7 +38,7 @@ const direct = sse(
 );
 const done = sse(responseStarted("done"), assistantMessage("Done"), responseCompleted("done"));
 
-it("returns a host function's result directly and to the calling exec script", async () => {
+it("returns a host function's result directly and keeps Code Mode state across turns", async () => {
   const nested = sse(
     responseStarted("r2"),
     {
@@ -46,20 +47,32 @@ it("returns a host function's result directly and to the calling exec script", a
         type: "custom_tool_call",
         call_id: "outer",
         name: "exec",
-        input: 'const n = await tools.lookup({key: "second"}); text("double=" + 2 * Number(n));',
+        input:
+          'const n = await tools.lookup({key: "second"}); store("n", n); text("double=" + 2 * Number(n));',
       },
     },
     responseCompleted("r2"),
   );
-  const proxy = await startResponsesTestProxy({ responseBodies: [direct, nested, done] });
+  const read = sse(
+    responseStarted("r3"),
+    {
+      type: "response.output_item.done",
+      item: { type: "custom_tool_call", call_id: "read", name: "exec", input: 'text(load("n"));' },
+    },
+    responseCompleted("r3"),
+  );
+  const proxy = await startResponsesTestProxy({
+    responseBodies: [direct, nested, done, read, done],
+  });
   const { client, cleanup } = createTestClient({
     baseUrl: proxy.url,
     config: { features: { code_mode: true } },
   });
+  const thread = client.startThread({ model: "fixture" });
   try {
     const calls: unknown[] = [];
     let value = 0;
-    const answer = await client.startThread({ model: "fixture" }).run("Run both lookups", {
+    const answer = await thread.run("Run both lookups", {
       signal: AbortSignal.timeout(10000),
       tools: [
         {
@@ -94,7 +107,15 @@ it("returns a host function's result directly and to the calling exec script", a
         output: expect.arrayContaining([{ type: "input_text", text: `double=${2 * value}` }]),
       }),
     );
+    await thread.run("Read the saved lookup", { signal: AbortSignal.timeout(10000) });
+    expect(proxy.requests.at(-1)!.json.input).toContainEqual(
+      expect.objectContaining({
+        call_id: "read",
+        output: expect.arrayContaining([{ type: "input_text", text: String(value) }]),
+      }),
+    );
   } finally {
+    await thread.close();
     cleanup();
     await proxy.close();
   }
@@ -254,7 +275,13 @@ it("uses only the current turn's callback when resuming a thread", async () => {
   const proxy = await startResponsesTestProxy({
     responseBodies: [direct, done, direct, done, direct, done],
   });
-  const { client, cleanup } = createTestClient({ baseUrl: proxy.url });
+  const { client, cleanup } = createTestClient({
+    baseUrl: proxy.url,
+    // Exercise the resume path that reads project settings at the restored cwd.
+    config: { sandbox_workspace_write: { writable_roots: [process.env.CODEX_HOME!] } },
+  });
+  const spy = appServerSpy();
+  const { replies, restore } = observeThreadSettings();
   const calls: string[] = [];
   const bindLookup = (value: string) => ({
     ...lookup,
@@ -274,10 +301,24 @@ it("uses only the current turn's callback when resuming a thread", async () => {
   try {
     const signal = AbortSignal.timeout(20000);
     const thread = client.startThread({ model: "fixture" });
-    const first = await thread.run("First lookup", { tools: [bindLookup("original")], signal });
+    const first = await thread.run("First lookup", {
+      tools: [bindLookup("original"), { ...bindLookup("unused"), name: "unused" }],
+      signal,
+    });
     expect(first.finalResponse).toBe("Done");
     expectLatestOutput("original");
+    await thread.close();
 
+    const changed = { ...bindLookup("wrong schema"), inputSchema: { type: "object" } };
+    for (const id of [thread.id!, "First lookup"]) {
+      await expect(
+        client.resumeThread(id).run("Wrong tool", { tools: [changed], signal }),
+      ).rejects.toThrow("Start a new thread");
+    }
+    expect(proxy.requests).toHaveLength(2);
+    expect(spy.params("thread/resume")).toHaveLength(0);
+
+    const before = spy.children.length;
     const resumed = client.resumeThread(thread.id!);
     const { events } = await resumed.runStreamed("Next lookup", {
       tools: [bindLookup("updated")],
@@ -292,16 +333,47 @@ it("uses only the current turn's callback when resuming a thread", async () => {
     });
     expect(received.at(-1)?.type).toBe("turn.completed");
     expectLatestOutput("updated");
+    expect(spy.params("thread/resume").map((r) => r.dynamicToolRegistrations)).toEqual([
+      [{ name: "lookup" }],
+    ]);
+    // Older servers broadcast calls without reporting grants.
+    expect(replies).toHaveLength(2);
+    const grants = replies[1]!.dynamicToolRegistrations;
+    if (grants !== undefined) expect(grants).toMatchObject([{ name: "lookup" }]);
 
     await resumed.run("Lookup without a callback", { signal });
     expect(resumed.id).toBe(thread.id);
     expectLatestOutput("Tool failed");
     expect(calls).toEqual(["original", "updated"]);
+    expect(spy.children).toHaveLength(before + 1);
+    await resumed.close();
   } finally {
+    restore();
+    spy.restore();
     cleanup();
     await proxy.close();
   }
 }, 25000);
+
+it("rejects tools added to an initially empty catalog on the same client", async () => {
+  const proxy = await startResponsesTestProxy({ responseBodies: [done, done] });
+  const { client, cleanup } = createTestClient({ baseUrl: proxy.url });
+  const options = { model: "fixture" };
+  try {
+    const original = client.startThread(options);
+    await original.run("Empty catalog");
+    for (const id of [original.id!, "Empty catalog"]) {
+      const resumed = client.resumeThread(id, options);
+      await expect(
+        resumed.run("Follow up", { tools: [{ ...lookup, execute: () => "ok" }] }),
+      ).rejects.toThrow("Start a new thread");
+    }
+    expect(proxy.requests).toHaveLength(1);
+  } finally {
+    cleanup();
+    await proxy.close();
+  }
+}, 15000);
 
 it.each(["new", "unmatched title"])(
   "rejects duplicate names and changed schemas for a %s thread",

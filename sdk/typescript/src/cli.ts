@@ -3,9 +3,11 @@ import { statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
-import { appServerAuthArgs } from "./appServerAuth";
+import { appServerAuthArgs, isApiKeyVariable } from "./appServerAuth";
+import type { IdleServers } from "./appServerConnection";
 import type { CodexConfigObject, CodexConfigValue, CodexOptions } from "./codexOptions";
 import { envKey } from "./env";
+import type { TurnTools } from "./functionTools";
 
 const INTERNAL_ORIGINATOR_ENV = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE";
 const TYPESCRIPT_SDK_ORIGINATOR = "codex_sdk_ts";
@@ -27,20 +29,24 @@ type CodexPathResolution = {
   pathDirs: string[];
 };
 
-/** Resolve the native binary once, then start an independent stdio server for each turn. */
+/** Resolve the native binary once, then prepare each stdio server with the current settings. */
 export class CodexCli {
+  readonly idleServers: IdleServers = new Map();
+  readonly closingWriters = new Map<string, Promise<void>>();
+  // Resume replies omit tool schemas. Remember the original definitions, never callbacks.
+  readonly toolDefinitions = new Map<string, TurnTools["definitions"]>();
   private readonly executablePath: string;
   private readonly pathDirs: string[];
   readonly options: CodexOptions;
 
   constructor(options: CodexOptions) {
-    this.options = options;
+    const { baseUrl, apiKey, config, configOverrides, env } = options;
+    this.options = { baseUrl, apiKey, config, configOverrides, env };
     const executable = options.codexPathOverride;
     if (executable) {
-      // Preserve relative overrides when the server starts in a different working directory.
       this.executablePath =
         executable.includes("/") || executable.includes(path.sep)
-          ? path.resolve(executable)
+          ? resolveCallerPath(executable)
           : executable;
       this.pathDirs = [];
     } else {
@@ -50,7 +56,11 @@ export class CodexCli {
     }
   }
 
-  startAppServer(cwd: string, config: CodexConfigObject, apiKey?: string) {
+  // The account check and the subsequent key login must use the same home,
+  // executable and config even if the caller changes process.env meanwhile.
+  prepareAppServer(cwd: string, config: CodexConfigObject, serverCwd?: string) {
+    const callerCwd = serverCwd ?? process.cwd();
+    serverCwd ??= cwd;
     const { config: defaults, configOverrides, baseUrl } = this.options;
     const overrides = [
       ...serializeConfigOverrides(defaults ?? {}),
@@ -59,21 +69,43 @@ export class CodexCli {
       ...serializeConfigOverrides(config),
     ];
     const env: Record<string, string> = {};
-    for (const [key, value] of Object.entries(this.options.env ?? process.env)) {
+    const source = this.options.env ?? process.env;
+    // A change in key order must not invalidate a running command's launch settings.
+    for (const key of Object.keys(source).sort()) {
+      const value = source[key];
       if (value !== undefined) env[key] = value;
     }
     env[envKey(env, INTERNAL_ORIGINATOR_ENV)] ||= TYPESCRIPT_SDK_ORIGINATOR;
-    if (apiKey) env[envKey(env, "CODEX_API_KEY")] = apiKey;
     let executable = this.executablePath;
     // Starting in a project must not redirect credentials or executable lookup into it.
-    if (cwd !== process.cwd()) {
-      for (const name of ["CODEX_HOME", "HOME", "USERPROFILE"]) {
+    if (cwd !== callerCwd) {
+      for (const name of ["CODEX_HOME", "HOME", "USERPROFILE", "CODEX_CA_CERTIFICATE"]) {
         const key = envKey(env, name);
         const value = env[key];
-        if (value) env[key] = resolveCallerPath(value);
+        if (value) env[key] = resolveCallerPath(value, callerCwd);
+      }
+    }
+    // When the server starts in the caller, leave relative paths for credential
+    // helpers to resolve in their configured auth.cwd.
+    if (serverCwd !== callerCwd) {
+      const cert = envKey(env, "SSL_CERT_FILE");
+      if (env[cert]) env[cert] = resolveCallerPath(env[cert], callerCwd);
+      // Node preloads run before a caller-supplied CLI wrapper can change directory.
+      const node = envKey(env, "NODE_OPTIONS");
+      if (env[node]) {
+        env[node] = env[node].replace(
+          /((?:^|\s)(?:--require(?:=|\s+)|-r\s+))(?:"(\.\.?[\\/][^"]+)"|(\.\.?[\\/]\S+))/g,
+          (_, flag, quoted, file) => flag + JSON.stringify(resolveCallerPath(quoted ?? file)),
+        );
       }
       const key = envKey(env, "PATH");
       const dirs = env[key] === undefined ? undefined : resolveSearchPath(env[key]);
+      // POSIX PATH cannot quote a colon without adding search entries.
+      if (dirs && process.platform !== "win32" && dirs.some((dir) => dir.includes(":"))) {
+        throw new Error(
+          "Cannot resolve relative PATH entries from a directory containing ':'. Use an absolute PATH.",
+        );
+      }
       if (dirs) {
         env[key] = dirs
           .map((dir) => (dir.includes(path.delimiter) ? `"${dir}"` : dir))
@@ -87,6 +119,25 @@ export class CodexCli {
       }
     }
     if (this.pathDirs.length) prependPathDirs(env, this.pathDirs);
+    return { executable, overrides, cwd: serverCwd, env };
+  }
+
+  startAppServer(
+    { executable, overrides, cwd, env }: ReturnType<CodexCli["prepareAppServer"]>,
+    apiKey?: string,
+    keySource: "login" | "environment" = "login",
+  ) {
+    if (apiKey) {
+      // A login key belongs on stdin. Shell commands and their snapshots can
+      // see the server environment, including a shadowed key on Windows.
+      env = { ...env };
+      for (const name of Object.keys(env)) {
+        if (isApiKeyVariable(name)) {
+          delete env[name];
+        }
+      }
+      if (keySource === "environment") env.CODEX_API_KEY = apiKey;
+    }
     return spawn(
       executable,
       [
@@ -101,13 +152,19 @@ export class CodexCli {
   }
 }
 
-function resolveCallerPath(dir: string): string {
+function resolveCallerPath(dir: string, cwd = process.cwd()): string {
   // Windows considers \home absolute, but its drive changes with the working directory.
-  return process.platform === "win32" || !path.isAbsolute(dir) ? path.resolve(dir) : dir;
+  if (process.platform === "win32") return path.resolve(cwd, dir);
+  if (path.isAbsolute(dir)) return dir;
+  // POSIX follows symlinks before evaluating .., whereas path.resolve collapses them.
+  if (dir.split("/").includes("..")) return `${cwd}/${dir}`;
+  return path.resolve(cwd, dir);
 }
 
 function resolveSearchPath(searchPath: string): string[] {
-  if (process.platform !== "win32") return searchPath.split(path.delimiter).map(resolveCallerPath);
+  if (process.platform !== "win32") {
+    return searchPath.split(path.delimiter).map((dir) => resolveCallerPath(dir));
+  }
 
   // Like libuv, skip separators inside quoted Windows paths. Strip the quotes
   // before resolving a relative entry against the caller's directory.
@@ -198,9 +255,14 @@ function flattenConfigOverrides(
   }
 }
 
+function quoteTomlString(value: string): string {
+  // TOML basic strings require escaping DEL even though JSON allows it literally.
+  return JSON.stringify(value).replaceAll("\u007f", "\\u007f");
+}
+
 function toTomlValue(value: CodexConfigValue, path: string): string {
   if (typeof value === "string") {
-    return JSON.stringify(value);
+    return quoteTomlString(value);
   } else if (typeof value === "number") {
     if (!Number.isFinite(value)) {
       throw new Error(`Codex config override at ${path} must be a finite number`);
@@ -233,7 +295,7 @@ function toTomlValue(value: CodexConfigValue, path: string): string {
 
 const TOML_BARE_KEY = /^[A-Za-z0-9_-]+$/;
 function formatTomlKey(key: string): string {
-  return TOML_BARE_KEY.test(key) ? key : JSON.stringify(key);
+  return TOML_BARE_KEY.test(key) ? key : quoteTomlString(key);
 }
 
 function isPlainObject(value: unknown): value is CodexConfigObject {

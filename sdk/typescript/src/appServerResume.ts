@@ -6,11 +6,16 @@ type Request = (method: string, params: unknown) => Promise<unknown>;
 
 // Match the UUID forms accepted by exec. A missing UUID is a resume error,
 // never a reason to look up a title or silently start another conversation.
-function isThreadId(value: string): boolean {
-  if (/^[0-9a-f]{32}$/i.test(value)) return true;
+export function canonicalThreadId(value: string): string | null {
+  if (/^[0-9a-f]{32}$/i.test(value)) {
+    return value.toLowerCase().replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, "$1-$2-$3-$4-$5");
+  }
   const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
-  if (value.startsWith("{") && value.endsWith("}")) return uuid.test(value.slice(1, -1));
-  return uuid.test(value.replace(/^urn:uuid:/, ""));
+  const id =
+    value.startsWith("{") && value.endsWith("}")
+      ? value.slice(1, -1)
+      : value.replace(/^urn:uuid:/, "");
+  return uuid.test(id) ? id.toLowerCase() : null;
 }
 
 /** Like exec resume, look up non-UUID arguments by exact title in this directory. */
@@ -20,7 +25,8 @@ export async function resolveThreadId(
   request: Request,
 ): Promise<string | null> {
   if (!value) return null;
-  if (isThreadId(value)) return value;
+  const id = canonicalThreadId(value);
+  if (id) return id;
 
   // Defaults would exclude non-interactive sessions and other providers.
   const params: ThreadListParams = {
@@ -42,7 +48,7 @@ export async function resolveThreadId(
       "unknown",
     ],
   };
-  let displayNameMatch: string | null = null;
+  let match: string | null = null;
   do {
     const page = (await request("thread/list", params)) as ThreadListResponse;
     // searchTerm also matches previews and substrings. A goal or image preview
@@ -51,29 +57,35 @@ export async function resolveThreadId(
       // A name can come from the legacy index or a rename before or after
       // migration. None of those fields reliably identifies the stored title.
       if (thread.name !== null) {
-        if (thread.name !== value || displayNameMatch !== null) throw ambiguousTitle();
-        // Check later pages for competing titles before resuming by name.
-        displayNameMatch = thread.id;
-        continue;
+        if (thread.name !== value) throw ambiguousTitle();
+      } else {
+        const matchesTitle = (await firstMessageTitle(thread.id, request)) === value;
+        // Legacy listings hide a name equal to the preview. A goal or image
+        // can supply that preview before the first text message sets the title.
+        if (
+          thread.historyMode === "legacy" &&
+          (trimTitle(thread.preview) === value) !== matchesTitle
+        ) {
+          throw ambiguousTitle();
+        }
+        if (!matchesTitle) continue;
       }
-
-      const matchesTitle = (await firstMessageTitle(thread.id, request)) === value;
-      // Legacy listings hide a name equal to the preview. A goal or image
-      // can supply that preview before the first text message sets the title.
-      if (thread.historyMode === "legacy" && (thread.preview.trim() === value) !== matchesTitle) {
-        throw ambiguousTitle();
-      }
-      if (!matchesTitle) continue;
-      if (displayNameMatch !== null) throw ambiguousTitle();
-      return thread.id;
+      // An opening message can collide with another title on a later page.
+      if (match !== null && match !== thread.id) throw ambiguousTitle();
+      match = thread.id;
     }
     params.cursor = page.nextCursor;
   } while (params.cursor);
-  return displayNameMatch;
+  return match;
 }
 
 function ambiguousTitle() {
   return new Error("Ambiguous thread title. Pass the thread ID to resumeThread().");
+}
+
+// Rust's str::trim preserves a BOM and removes NEXT LINE. JavaScript does the opposite.
+function trimTitle(text: string) {
+  return text.match(/\P{White_Space}(?:.*\P{White_Space})?/su)?.[0] ?? "";
 }
 
 // The local store derives the initial title from the first nonempty user text.
@@ -93,7 +105,7 @@ async function firstMessageTitle(threadId: string, request: Request) {
         const text = item.content
           .map((input) => (input.type === "text" ? input.text : ""))
           .join("");
-        const title = text.replace(/^[\s\S]*?## My request for Codex:/, "").trim();
+        const title = trimTitle(text.replace(/^[\s\S]*?## My request for Codex:/, ""));
         if (title) return title;
       }
     }

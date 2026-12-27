@@ -5,7 +5,7 @@ import path from "node:path";
 
 import { describe, expect, it } from "@jest/globals";
 
-import { appServerApiKey } from "../src/appServerAuth";
+import { appServerApiKey, providerNeedsEnvironmentKey } from "../src/appServerAuth";
 import { CodexCli, prependPathDirs, resolveNativePackage } from "../src/cli";
 import type { CodexConfigObject } from "../src/codexOptions";
 
@@ -32,6 +32,21 @@ describe("CodexCli", () => {
         "features.shell_snapshot=false",
         "features.plugins=false",
         "sandbox_workspace_write.network_access=true",
+      ],
+    },
+    {
+      name: "escaped DEL characters in TOML strings and inline table keys",
+      config: {
+        notify: ["node", "a\u007fb\u007fc.mjs"],
+        developer_instructions: "first\u007f\nsecond\\u007f",
+        entries: [{ "key\u007f": "value\u007f" }],
+      },
+      configOverrides: ["raw=a\u007fb"],
+      expectedOverrides: [
+        'notify=["node", "a\\u007fb\\u007fc.mjs"]',
+        'developer_instructions="first\\u007f\\nsecond\\\\u007f"',
+        'entries=[{"key\\u007f" = "value\\u007f"}]',
+        "raw=a\u007fb",
       ],
     },
     {
@@ -76,7 +91,7 @@ describe("CodexCli", () => {
     async ({ config, configOverrides, expectedOverrides }) => {
       spawnMock.mockClear();
       const cli = new CodexCli({ codexPathOverride: "codex", config, configOverrides });
-      cli.startAppServer(process.cwd(), {});
+      cli.startAppServer(cli.prepareAppServer(process.cwd(), {}));
       expect(spawnMock.mock.calls[0]?.[1]).toEqual([
         "app-server",
         "--listen",
@@ -86,11 +101,29 @@ describe("CodexCli", () => {
     },
   );
 
-  it("keeps raw overrides before managed settings and every credential out of argv", () => {
+  it("keeps the first client's settings when the caller reuses the options object", () => {
+    const options = {
+      codexPathOverride: "codex",
+      config: { sandbox_mode: "read-only" },
+      env: { CODEX_API_KEY: "first" },
+    };
+    const first = new CodexCli(options);
+    const initial = first.prepareAppServer(process.cwd(), {});
+    options.config = { sandbox_mode: "workspace-write" };
+    options.env = { CODEX_API_KEY: "second" };
+    const second = new CodexCli(options);
+    expect(second.prepareAppServer(process.cwd(), {})).toMatchObject({
+      overrides: ['sandbox_mode="workspace-write"'],
+      env: { CODEX_API_KEY: "second" },
+    });
+    expect(first.prepareAppServer(process.cwd(), {})).toEqual(initial);
+  });
+
+  it("keeps raw overrides ordered and explicit login keys out of argv and the environment", () => {
     spawnMock.mockClear();
     const cli = new CodexCli({
       codexPathOverride: "./bin/codex",
-      env: { CODEX_HOME: "/tmp/codex-home", CUSTOM_ENV: "custom" },
+      env: { CODEX_HOME: "/tmp/codex-home", CUSTOM_ENV: "custom", CODEX_API_KEY: "ambient" },
       config: { approval_policy: "never" },
       configOverrides: [
         'approval_policy="on-failure"',
@@ -98,7 +131,10 @@ describe("CodexCli", () => {
       ],
       baseUrl: "https://managed.example.test",
     });
-    cli.startAppServer("/work", { approval_policy: "on-request" }, "test-key");
+    cli.startAppServer(
+      cli.prepareAppServer("/work", { approval_policy: "on-request" }),
+      "test-key",
+    );
     const [file, args, options] = spawnMock.mock.calls[0]!;
     expect(file).toBe(path.resolve("bin/codex"));
     expect(args).toEqual([
@@ -123,23 +159,59 @@ describe("CodexCli", () => {
       CODEX_HOME: path.resolve("/tmp/codex-home"),
       CUSTOM_ENV: "custom",
       CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_sdk_ts",
-      CODEX_API_KEY: "test-key",
     });
   });
 
   it("keeps relative credentials and executable paths anchored to the caller", () => {
     spawnMock.mockClear();
     const env = { CODEX_HOME: "./.runtime", PATH: `./bin${path.delimiter}.` };
-    new CodexCli({ codexPathOverride: "./bin/codex", env }).startAppServer(
-      path.resolve("project"),
-      {},
-    );
+    const cli = new CodexCli({ codexPathOverride: "./bin/codex", env });
+    cli.startAppServer(cli.prepareAppServer(path.resolve("project"), {}));
     expect(spawnMock.mock.calls[0]?.[2]?.env).toMatchObject({
       CODEX_HOME: path.resolve(".runtime"),
       PATH: [path.resolve("bin"), process.cwd()].join(path.delimiter),
     });
     expect(env.CODEX_HOME).toBe("./.runtime");
   });
+
+  it("keeps helper paths and SSL_CERT_FILE relative only when the server starts in the caller", () => {
+    const env = {
+      NODE_OPTIONS: "--trace-warnings --require=./instrument.cjs",
+      PATH: "./bin",
+      SSL_CERT_FILE: "cert.pem",
+      CODEX_CA_CERTIFICATE: "ca.pem",
+    };
+    const cli = new CodexCli({ codexPathOverride: "./wrapper", env });
+    const project = path.resolve("project");
+    expect(cli.prepareAppServer(project, {}, process.cwd()).env).toMatchObject({
+      ...env,
+      CODEX_CA_CERTIFICATE: path.resolve("ca.pem"),
+    });
+    expect(cli.prepareAppServer(project, {}).env).toMatchObject({
+      SSL_CERT_FILE: path.resolve("cert.pem"),
+      CODEX_CA_CERTIFICATE: path.resolve("ca.pem"),
+      PATH: path.resolve("bin"),
+      NODE_OPTIONS: "--trace-warnings --require=" + JSON.stringify(path.resolve("instrument.cjs")),
+    });
+  });
+
+  if (process.platform !== "win32") {
+    it("never introduces a search directory from a colon in the caller path", () => {
+      const project = path.resolve("project");
+      const env = { PATH: ".:/bin" };
+      const cli = new CodexCli({ codexPathOverride: "codex", env });
+      const cwd = process.cwd();
+      const caller = path.join(process.env.CODEX_HOME!, "work:relative:other");
+      mkdirSync(caller);
+      process.chdir(caller);
+      try {
+        expect(cli.prepareAppServer(project, {}, process.cwd()).env.PATH).toBe(env.PATH);
+        expect(() => cli.prepareAppServer(project, {})).toThrow("absolute PATH");
+      } finally {
+        process.chdir(cwd);
+      }
+    });
+  }
 
   it("keeps rooted Windows paths on the caller's drive when the project is on another", () => {
     spawnMock.mockClear();
@@ -153,7 +225,8 @@ describe("CodexCli", () => {
     Object.defineProperty(process, "platform", { value: "win32" });
     try {
       const env = { CODEX_HOME: "/account", HOME: "/home", USERPROFILE: "\\user", Path: "/bin" };
-      new CodexCli({ codexPathOverride: "./codex.exe", env }).startAppServer("D:\\project", {});
+      const cli = new CodexCli({ codexPathOverride: "./codex.exe", env });
+      cli.startAppServer(cli.prepareAppServer("D:\\project", {}));
     } finally {
       Object.defineProperty(process, "platform", platform);
       delimiter.restore();
@@ -191,12 +264,12 @@ describe("CodexCli", () => {
     Object.defineProperty(process, "platform", { value: "win32" });
     try {
       const cli = new CodexCli({ codexPathOverride: "codex", env: { Path: searchPath } });
-      cli.startAppServer(project, {});
+      cli.startAppServer(cli.prepareAppServer(project, {}));
       expect(spawnMock.mock.calls[0]?.[0]).toBe(path.join(trusted, "codex.exe"));
       expect(spawnMock.mock.calls[0]?.[2]?.cwd).toBe(project);
 
       const isolated = new CodexCli({ codexPathOverride: "codex", env: { CODEX_HOME: home } });
-      isolated.startAppServer(project, {});
+      isolated.startAppServer(isolated.prepareAppServer(project, {}));
       expect(spawnMock.mock.calls[1]?.[0]).toBe(path.join(trusted, "codex.exe"));
       expect(spawnMock.mock.calls[1]?.[2]?.env).toEqual({
         CODEX_HOME: home,
@@ -207,7 +280,7 @@ describe("CodexCli", () => {
         codexPathOverride: "codex",
         env: { PATH: path.join(home, "missing") },
       });
-      expect(() => missing.startAppServer(project, {})).toThrow(/codex/);
+      expect(() => missing.startAppServer(missing.prepareAppServer(project, {}))).toThrow(/codex/);
       expect(spawnMock).toHaveBeenCalledTimes(2);
     } finally {
       Object.defineProperty(process, "platform", platform);
@@ -215,7 +288,7 @@ describe("CodexCli", () => {
     }
   });
 
-  it.each(["linux", "win32"])("resolves environment names as Node does on %s", (platform) => {
+  it.each(["linux", "win32"])("resolves environment names as Node does on %s", async (platform) => {
     spawnMock.mockClear();
     const env = {
       Codex_Home: "./.runtime",
@@ -229,9 +302,14 @@ describe("CodexCli", () => {
     Object.defineProperty(process, "platform", { value: platform });
     try {
       const cli = new CodexCli({ codexPathOverride: "./bin/codex", env });
+      expect(await providerNeedsEnvironmentKey({ env_key: "codex_api_key" }, "login", {})).toBe(
+        platform === "win32",
+      );
+      const header = { env_http_headers: { "api-key": "codex_api_key" } };
+      expect(await providerNeedsEnvironmentKey(header, "from-env", env)).toBe(platform === "win32");
       const key = appServerApiKey(cli.options);
       expect(key).toBe(platform === "win32" ? "from-env" : undefined);
-      cli.startAppServer(path.resolve("project"), {}, key);
+      cli.startAppServer(cli.prepareAppServer(path.resolve("project"), {}));
       expect(spawnMock.mock.calls[0]?.[2]?.env).toEqual(
         platform === "win32"
           ? {
@@ -243,6 +321,13 @@ describe("CodexCli", () => {
             }
           : { ...env, CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "codex_sdk_ts" },
       );
+      const inherited = { ...env, CODEX_API_KEY: "shadowed" };
+      const explicit = new CodexCli({ codexPathOverride: "./bin/codex", env: inherited });
+      explicit.startAppServer(explicit.prepareAppServer(process.cwd(), {}), "explicit");
+      const childEnv = spawnMock.mock.calls[1]?.[2]?.env;
+      expect(childEnv?.CODEX_API_KEY).toBeUndefined();
+      expect(childEnv?.Codex_Api_Key).toBe(platform === "win32" ? undefined : "from-env");
+      expect(inherited.CODEX_API_KEY).toBe("shadowed");
       expect(env.Codex_Home).toBe("./.runtime");
     } finally {
       Object.defineProperty(process, "platform", original);
