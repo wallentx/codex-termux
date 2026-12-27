@@ -56,6 +56,34 @@ The retrieval team owns search.
 Codex decides whether to call a tool. If you see only an answer, check that
 the prompt asks for the lookup and the docstring explains what it returns.
 
+## Limit a job to your functions
+
+An ordinary thread can use built-in tools and MCP servers alongside
+`lookup_owner`. To give Codex only your functions, call `isolated_tools.run()`
+or await `isolated_tools.run_async()`. Each call starts a fresh temporary
+thread with no execution environments. Supply the base instructions for
+the job and the developer instructions for using your tools. The thread
+doesn't inherit instructions from `AGENTS.md`.
+
+The CLI pinned in this checkout predates isolation. Use a trusted
+[Codex CLI](https://developers.openai.com/codex/cli/) 0.179.0 or newer.
+From `sdk/python`, replace `/path/to/codex` with its executable path and
+run the [sync](../examples/isolated_tools/sync.py) or
+[async](../examples/isolated_tools/async.py) example.
+
+```bash
+uv run python examples/isolated_tools/sync.py /path/to/codex
+uv run python examples/isolated_tools/async.py /path/to/codex
+```
+
+Both examples ask who owns search. Expect `retrieval`. If App Server
+doesn't confirm isolation, the SDK raises `CodexError` before sending the
+question. It never retries on an ordinary thread.
+
+You can't resume the job or delegate a review. Your functions still run
+with your application's permissions. See [isolated jobs](api-reference.md#isolated-jobs)
+for configuration and cancellation behavior.
+
 ## Resume a thread with the same tool
 
 For another question in the same thread, call `thread.run()` again. To
@@ -80,6 +108,52 @@ with Codex() as codex:
 Run `python owner.py` again. The second answer should name the identity
 team. Keep the function name and parameters compatible with the saved
 tool. To add a new tool, start a new thread.
+
+## Share reads and run writes one at a time
+
+Use one `ToolLock` for tools that share data. Save this example as
+`inventory.py`. It changes only a dictionary in memory.
+
+```python
+from openai_codex import ApprovalMode, Codex, Sandbox, ToolLock
+
+stock = {"pears": 3, "apples": 2}
+lock = ToolLock()
+
+
+def count(item: str) -> int:
+    """Return the number of items in stock."""
+    return stock.get(item, 0)
+
+
+def reserve(item: str) -> bool:
+    """Reserve one item if it is in stock."""
+    if count(item) == 0:
+        return False
+    stock[item] -= 1
+    return True
+
+
+with Codex() as codex:
+    inventory = codex.with_tools(tools=[lock.read(count), lock.write(reserve)])
+    thread = inventory.thread_start(sandbox=Sandbox.read_only, approval_mode=ApprovalMode.deny_all)
+    thread.run("Use count for pears and apples, then use reserve once for pears.")
+    print(stock)
+```
+
+Run `python inventory.py`. If Codex reserves one pear, you'll see
+`{'pears': 2, 'apples': 2}`. The two counts can overlap. A reservation
+waits for earlier calls to finish and blocks later calls until it finishes.
+Order follows the requests the SDK receives. Codex decides which calls to
+make and whether to send them in parallel.
+
+Reuse the same lock across tools, threads and clients in this process,
+including when you resume a thread. Plain functions and direct Python
+calls bypass the lock. A tool that waits for another tool on the same
+lock can deadlock.
+
+Both clients hold the lock until the function finishes, even if you interrupt
+the turn. Wait for any background work on the shared data before returning.
 
 ## Troubleshoot a tool call
 

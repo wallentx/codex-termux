@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import uuid
 from _thread import LockType
 from collections import deque
@@ -14,16 +15,18 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import IO, Callable, Generator, Iterator, Sequence, TypeVar
+from typing import IO, Callable, Generator, Iterator, Literal, Sequence, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
+from . import _run
 from ._agents import AgentDefinition, agent_cache_dir, thread_agent_overrides, write_agent_configs
 from ._goal import _GoalOperationState
 from ._initialize_metadata import _split_user_agent
 from ._mcp_status import McpServerStatusPage
 from ._message_router import MessageRouter, _TurnRegistration, _TurnSubscription
 from ._runtime_requirements import CheckoutCapabilities, require_runtime_version
+from ._tool_lock import _ToolInput
 from ._tools import _ThreadTools, _tool_reply, _ToolDispatcher, _ToolRegistration
 from ._transport import AppServerTransport, TransportConnection
 from ._user_input import FEATURE as USER_INPUT_FEATURE, UserInput, enable_user_input
@@ -46,6 +49,7 @@ from .generated.v2_all import (
     LoginAccountResponse,
     LogoutAccountResponse,
     ModelListResponse,
+    NotLoadedThreadStatus,
     ServerRequestResolvedNotification,
     ThreadArchivedNotification,
     ThreadArchiveResponse,
@@ -93,6 +97,11 @@ RUNTIME_PKG_NAME = "openai-codex-cli-bin"
 _GOAL_START_TIMEOUT_S = 30.0
 
 
+# The stable schema used for SDK generation omits this experimental method.
+class _TurnSettingsUpdateResponse(BaseModel):
+    status: Literal["applied", "targetUnavailable"]
+
+
 @dataclass(slots=True)
 class _ThreadStartLock:
     lock: LockType = field(default_factory=threading.Lock)
@@ -122,6 +131,31 @@ def _turn_delta(event: Notification, turn_id: str) -> AgentMessageDeltaNotificat
 def _active_turn_id_from_error(exc: InvalidRequestError) -> str | None:
     match = re.search(r" but found `?([^`]+)`?$", exc.message)
     return match.group(1) if match is not None else None
+
+
+def _require_isolated_thread(result: JsonObject) -> None:
+    # The stable model omits experimental fields and defaults missing instruction
+    # sources to []. Check the wire values before binding any Python functions.
+    thread = result.get("thread")
+    if (
+        result.get("isolatedDynamicTools") is not True
+        or result.get("instructionSources") != []
+        or not isinstance(thread, dict)
+        or thread.get("ephemeral") is not True
+        or thread.get("environments") != []
+        or thread.get("turns") != []
+        or not isinstance(status := thread.get("status"), dict)
+        or status.get("type") != "idle"
+        or thread.get("path") is not None
+        or thread.get("forkedFromId") is not None
+        or thread.get("parentThreadId") is not None
+        or not isinstance(thread_id := thread.get("id"), str)
+        or not thread_id.strip()
+    ):
+        raise CodexError(
+            "App Server did not confirm a fresh isolatedDynamicTools thread. "
+            "Set CodexConfig.codex_bin to a CLI that supports isolation."
+        )
 
 
 def _params_dict(
@@ -285,6 +319,8 @@ class CodexClient:
         self,
         config: CodexConfig | None = None,
         approval_handler: ApprovalHandler | None = None,
+        *,
+        _buffer_global_notifications: bool = True,
     ) -> None:
         self.config = config or CodexConfig()
         self._approval_handler = approval_handler
@@ -298,7 +334,8 @@ class CodexClient:
         self._lock = threading.Lock()
         self._thread_start_locks_guard = threading.Lock()
         self._thread_start_locks: dict[str, _ThreadStartLock] = {}
-        self._router = MessageRouter()
+        self._buffer_global_notifications = _buffer_global_notifications
+        self._router = self._new_router()
         self._handle_router: MessageRouter | None = None
         self._request_context = threading.local()
         self._tools = _ToolDispatcher()
@@ -310,6 +347,9 @@ class CodexClient:
         self._reader_thread: threading.Thread | None = None
         self._runtime_version: str | None = None
         self._checkout_capabilities: CheckoutCapabilities | None = None
+
+    def _new_router(self) -> MessageRouter:
+        return MessageRouter(buffer_global_notifications=self._buffer_global_notifications)
 
     def __enter__(self) -> "CodexClient":
         self.start()
@@ -360,7 +400,7 @@ class CodexClient:
                         "transport_factory cannot be combined with local launch options"
                     )
                 try:
-                    connection = TransportConnection(config.transport_factory())
+                    connection = TransportConnection(config.transport_factory(), self._new_router())
                 except Exception:
                     raise TransportClosedError("Could not open App Server transport") from None
             else:
@@ -390,7 +430,7 @@ class CodexClient:
                 router = (
                     connection.router
                     if connection is not None
-                    else self._handle_router or MessageRouter()
+                    else self._handle_router or self._new_router()
                 )
                 # Keep the callback settings, never a previous connection's pending answers.
                 previous = self._router.user_input
@@ -423,6 +463,7 @@ class CodexClient:
                 opening.set_result(None)
         except BaseException as exc:
             stderr_thread = reader_thread = None
+            writer = None
             with self._lifecycle_lock:
                 if self._opening is opening:
                     self._opening = None
@@ -430,6 +471,8 @@ class CodexClient:
                     self._checkout_capabilities = None
                     if self._proc is not None:
                         proc, self._proc = self._proc, None
+                        # A caller can write as soon as the new router is visible.
+                        writer, self._lock = self._lock, threading.Lock()
                         agent_dir, self._agent_dir = self._agent_dir, None
                         stderr_thread, reader_thread = self._stderr_thread, self._reader_thread
                         self._router.fail_all(
@@ -440,7 +483,7 @@ class CodexClient:
                 connection.close(exc)
             with agent_dir if agent_dir is not None else nullcontext():
                 if proc is not None:
-                    self._stop_process(proc, stderr_thread, reader_thread)
+                    self._stop_process(proc, stderr_thread, reader_thread, writer)
             raise
 
     @staticmethod
@@ -542,29 +585,40 @@ class CodexClient:
         proc: subprocess.Popen[str],
         stderr_thread: threading.Thread | None,
         reader_thread: threading.Thread | None,
-        writer: "threading.Lock | None" = None,
+        writer: LockType | None,
     ) -> None:
-        # Stopping the child first releases writers blocked on a full stdin pipe.
-        proc.terminate()
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-
         def close_stdin() -> None:
             if proc.stdin is not None:
                 with suppress(OSError):
                     proc.stdin.close()
 
+        # A launcher may need EOF to exit. After detachment no new writes can
+        # reach this pipe. If a write is in flight, signal the child first and
+        # share the shutdown deadline between the write and the child.
+        timeout = 2.0
+        closer = None
         if writer is not None and writer.locked():
-            # A descendant can retain the pipe after the child exits. Don't
-            # let the writer or the buffered stream lock block the next start.
-            closer = threading.Thread(target=close_stdin, daemon=True)
-            closer.start()
-            closer.join(timeout=0.5)
+            proc.terminate()
+            deadline = time.monotonic() + timeout
+            if writer.acquire(timeout=timeout):
+                writer.release()
+                close_stdin()
+            else:
+                # A descendant can retain the pipe even after the child exits.
+                # Don't block a new session on the buffered stream lock.
+                closer = threading.Thread(target=close_stdin, daemon=True)
+                closer.start()
+            timeout = max(0.0, deadline - time.monotonic())
         else:
             close_stdin()
+            proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        if closer is not None:
+            closer.join(timeout=0.5)
         for thread, pipe in (
             (stderr_thread, proc.stderr),
             (reader_thread, proc.stdout),
@@ -752,7 +806,7 @@ class CodexClient:
                 # Subscribe before the first local reader can discard an early completion.
                 if self._router is self._initial_router and self.config.transport_factory is None:
                     if self._handle_router is None:
-                        self._handle_router = MessageRouter()
+                        self._handle_router = self._new_router()
                     return self._handle_router.subscribe_turn(turn_id)
         return self._router.subscribe_turn(turn_id)
 
@@ -831,7 +885,7 @@ class CodexClient:
         method: str,
         payload: JsonObject,
         response_model: type[ThreadResponseT],
-        tools: Sequence[Callable[..., object]] | None,
+        tools: Sequence[_ToolInput] | None,
         registration: _ToolRegistration | None,
     ) -> ThreadResponseT:
         # Queued requests can outlive the submitting connection even without
@@ -861,6 +915,8 @@ class CodexClient:
             # Bind on the reader before it can dispatch that call.
             if not isinstance(result, dict):
                 raise CodexError(f"{method} response must be a JSON object")
+            if method == "thread/start" and payload.get("isolatedDynamicTools") is True:
+                _require_isolated_thread(result)
             response = response_model.model_validate(result)
             with self._lifecycle_lock:
                 router.ensure_open()
@@ -878,7 +934,7 @@ class CodexClient:
         self,
         params: V2ThreadStartParams | JsonObject | None = None,
         *,
-        tools: Sequence[Callable[..., object]] | None = None,
+        tools: Sequence[_ToolInput] | None = None,
         _registration: _ToolRegistration | None = None,
     ) -> ThreadStartResponse:
         return self._request_thread(
@@ -894,7 +950,7 @@ class CodexClient:
         thread_id: str,
         params: V2ThreadResumeParams | JsonObject | None = None,
         *,
-        tools: Sequence[Callable[..., object]] | None = None,
+        tools: Sequence[_ToolInput] | None = None,
         _registration: _ToolRegistration | None = None,
     ) -> ThreadResumeResponse:
         payload = {"threadId": thread_id, **_params_dict(params)}
@@ -925,7 +981,7 @@ class CodexClient:
         thread_id: str,
         params: V2ThreadForkParams | JsonObject | None = None,
         *,
-        tools: Sequence[Callable[..., object]] | None = None,
+        tools: Sequence[_ToolInput] | None = None,
         _registration: _ToolRegistration | None = None,
     ) -> ThreadForkResponse:
         payload = {"threadId": thread_id, **_params_dict(params)}
@@ -1139,6 +1195,31 @@ class CodexClient:
         """Start a turn and register its notification queue as early as possible."""
         return self._start_turn(thread_id, input_items, params, for_handle=False)[0]
 
+    @staticmethod
+    def _check_no_active_goal(router: MessageRouter, thread_id: str) -> None:
+        if router.has_goal(thread_id):
+            raise InvalidRequestError(-32600, f"thread has an active goal operation: {thread_id}")
+
+    def _resume_if_unloaded(
+        self,
+        router: MessageRouter,
+        params: V2ThreadResumeParams,
+        turn_params: V2TurnStartParams | JsonObject | None,
+        cancelled: threading.Event | None = None,
+    ) -> None:
+        with self._thread_start_lock(params.thread_id, router):
+            self._check_no_active_goal(router, params.thread_id)
+            self._prepare_request_params("turn/start", _params_dict(turn_params))
+            # The caller may have resumed with explicit permissions since unarchiving.
+            # Rejoining a loaded thread can replay pending requests and in-progress items.
+            thread = self._thread_read(router, params.thread_id, include_turns=False).thread
+            if cancelled is not None and cancelled.is_set():
+                return
+            if isinstance(thread.status.root, NotLoadedThreadStatus):
+                self._request_on_router(
+                    router, "thread/resume", _params_dict(params), ThreadResumeResponse
+                )
+
     def _start_turn(
         self,
         thread_id: str,
@@ -1146,13 +1227,15 @@ class CodexClient:
         params: V2TurnStartParams | JsonObject | None,
         for_handle: bool,
         router: MessageRouter | None = None,
+        *,
+        resume_params: V2ThreadResumeParams | None = None,
     ) -> tuple[TurnStartResponse, _TurnRegistration]:
+        if resume_params is not None:
+            if router is None:
+                router = self._router
+            self._resume_if_unloaded(router, resume_params, params)
         with self._thread_start_lock(thread_id, router) as router:
-            if router.has_goal(thread_id):
-                raise InvalidRequestError(
-                    -32600,
-                    f"thread has an active goal operation: {thread_id}",
-                )
+            self._check_no_active_goal(router, thread_id)
             payload: JsonObject = {
                 **_params_dict(params),
                 "threadId": thread_id,
@@ -1246,6 +1329,19 @@ class CodexClient:
             },
             response_model=TurnSteerResponse,
         )
+
+    def turn_set_model(self, thread_id: str, turn_id: str, model: str) -> bool:
+        """Let the runtime check the exact active turn and model compatibility atomically."""
+        if not isinstance(model, str):
+            raise TypeError("model must be a string")
+        if not model.strip():
+            raise ValueError("model must be a nonempty model ID")
+        result = self.request(
+            "turn/settings/update",
+            {"threadId": thread_id, "turnId": turn_id, "model": model},
+            response_model=_TurnSettingsUpdateResponse,
+        )
+        return result.status == "applied"
 
     def mcp_server_status_list(self, params: ListMcpServerStatusParams) -> McpServerStatusPage:
         # RPC diagnostics, stderr and validation errors may echo sensitive wire data.
@@ -1357,7 +1453,7 @@ class CodexClient:
         text: str,
         params: V2TurnStartParams | JsonObject | None = None,
     ) -> Iterator[AgentMessageDeltaNotification]:
-        """Start a text turn and yield only its agent-message delta payloads."""
+        """Yield agent-message deltas and raise TurnFailedError if the turn fails."""
         started, registration = self._start_turn(thread_id, text, params, for_handle=False)
         turn_id = started.turn.id
         try:
@@ -1365,7 +1461,8 @@ class CodexClient:
                 notification = registration.cursor.next()
                 if delta := _turn_delta(notification, turn_id):
                     yield delta
-                elif _turn_completion(notification, turn_id):
+                elif completed := _turn_completion(notification, turn_id):
+                    _run._raise_for_failed_turn(completed.turn)
                     break
         finally:
             registration.cursor.close()

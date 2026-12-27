@@ -12,10 +12,11 @@ from typing import AsyncIterator, Callable, ParamSpec, Sequence, TypeVar
 
 from pydantic import BaseModel
 
-from . import _initialize_metadata
+from . import _initialize_metadata, _run
 from ._goal import _GoalOperationState
 from ._mcp_status import McpServerStatusPage
 from ._message_router import LoginCompletion, _TurnRegistration, _TurnSubscription
+from ._tool_lock import _ToolInput
 from ._user_input import AsyncUserInputHandler, UserInput
 from .client import CodexClient, CodexConfig, _turn_completion, _turn_delta
 from .errors import TransportClosedError
@@ -78,8 +79,8 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_executors)
 
 
-async def _finish_startup_worker(worker: asyncio.Future[ReturnT]) -> None:
-    """Retire a startup worker without replacing the original failure."""
+async def _finish_lifecycle_worker(worker: asyncio.Future[ReturnT]) -> None:
+    """Retire a lifecycle worker without replacing the original failure."""
     done = asyncio.gather(worker, return_exceptions=True)
     while not done.done():
         with contextlib.suppress(asyncio.CancelledError):
@@ -95,9 +96,11 @@ class AsyncCodexClient:
         *,
         on_user_input: AsyncUserInputHandler | None = None,
         user_input_timeout_s: float = 120.0,
+        _buffer_global_notifications: bool = True,
     ) -> None:
         """Create the wrapped sync client that owns the connection."""
         self._config = config
+        self._buffer_global_notifications = _buffer_global_notifications
         self._on_user_input = on_user_input
         self._user_input_timeout_s = user_input_timeout_s
         self._used_custom_transport = False
@@ -105,7 +108,9 @@ class AsyncCodexClient:
         self._opening: asyncio.Future[None] | None = None
 
     def _new_session(self) -> CodexClient:
-        session = CodexClient(config=self._config)
+        session = CodexClient(
+            config=self._config, _buffer_global_notifications=self._buffer_global_notifications
+        )
         if self._on_user_input is not None:
             router = session._router
             router.user_input = UserInput(
@@ -166,7 +171,7 @@ class AsyncCodexClient:
                 return _initialize_metadata.validate_initialize_metadata(await self.initialize())
             except BaseException:
                 if sync is self._session:
-                    await _finish_startup_worker(asyncio.create_task(self.close()))
+                    await _finish_lifecycle_worker(asyncio.create_task(self.close()))
                 raise
 
         loop = asyncio.get_running_loop()
@@ -188,12 +193,12 @@ class AsyncCodexClient:
             except BaseException:
                 # Cancellation only interrupts the wait. Let a late launch finish
                 # before closing, then let the old RPC finish before reuse.
-                await _finish_startup_worker(start)
-                await _finish_startup_worker(
+                await _finish_lifecycle_worker(start)
+                await _finish_lifecycle_worker(
                     loop.run_in_executor(workers, copy_context().run, sync.close)
                 )
                 if initialize is not None:
-                    await _finish_startup_worker(initialize)
+                    await _finish_lifecycle_worker(initialize)
                 raise
         finally:
             workers.shutdown(wait=False)
@@ -207,28 +212,34 @@ class AsyncCodexClient:
         # cancel the worker or close the initiating caller's connection.
         opening = self._opening
         worker = None
-        if opening is None:
-            worker = _START_EXECUTOR.submit(copy_context().run, sync.start)
-            waiter = asyncio.wrap_future(worker)
-            self._opening = waiter
-        else:
-            waiter = asyncio.shield(opening)
+        # Keep a worker for role cleanup even if shutdown cannot start another thread.
+        role_executor = (
+            ThreadPoolExecutor(max_workers=1) if opening is None and sync.config.agents else None
+        )
         try:
+            if opening is None:
+                worker = (role_executor or _START_EXECUTOR).submit(copy_context().run, sync.start)
+                waiter = asyncio.wrap_future(worker)
+                self._opening = waiter
+            else:
+                waiter = asyncio.shield(opening)
             await waiter
         except asyncio.CancelledError:
             if sync is not self._session:
                 raise TransportClosedError("Client closed during startup") from None
-            if worker is not None and sync.config.agents:
+            if worker is not None and role_executor is not None:
                 # Retire immediately, then wait for both owners of the files:
                 # close handles a published process, start handles a late one.
-                closing = self._begin_close()
-                await _finish_startup_worker(asyncio.wrap_future(worker))
+                closing = self._begin_close(role_executor)
+                await _finish_lifecycle_worker(asyncio.wrap_future(worker))
                 if closing is not None:
-                    await _finish_startup_worker(closing)
+                    await _finish_lifecycle_worker(closing)
             elif opening is None:
                 await self.close()
             raise
         finally:
+            if role_executor is not None:
+                role_executor.shutdown(wait=False)
             if opening is None and sync is self._session:
                 self._opening = None
         if sync is not self._session:
@@ -241,16 +252,30 @@ class AsyncCodexClient:
         if closing := self._begin_close():
             await asyncio.shield(closing)
 
-    def _begin_close(self) -> asyncio.Future[None] | None:
-        sync, self._session = self._session, None
+    def _begin_close(
+        self, executor: ThreadPoolExecutor | None = None
+    ) -> asyncio.Future[None] | None:
+        """Reserve a worker before detaching the session, then release it to close."""
+        sync = self._session
         if sync is None:
             return None
-        # The shutdown pool may itself be busy closing other clients.
-        sync._retire_launch()
-        opening, self._opening = self._opening, None
-        if opening is not None:
-            opening.cancel()
-        closing = _CLOSE_EXECUTOR.submit(copy_context().run, sync.close)
+        detached = Future[bool]()
+
+        def close_session() -> None:
+            # A fast worker must not finish before a queued start is retired.
+            if detached.result():
+                sync.close()
+
+        try:
+            closing = (executor or _CLOSE_EXECUTOR).submit(copy_context().run, close_session)
+            self._session = None
+            sync._retire_launch()
+            opening, self._opening = self._opening, None
+            if opening is not None:
+                opening.cancel()
+        finally:
+            # submit() can enqueue work before failing to start a thread.
+            detached.set_result(self._session is not sync)
         return asyncio.wrap_future(closing)
 
     async def initialize(self) -> InitializeResponse:
@@ -332,7 +357,7 @@ class AsyncCodexClient:
         self,
         params: V2ThreadStartParams | JsonObject | None = None,
         *,
-        tools: Sequence[Callable[..., object]] | None = None,
+        tools: Sequence[_ToolInput] | None = None,
     ) -> ThreadStartResponse:
         """Start a thread using the wrapped sync client."""
         with self._sync._tools.pending_registration() as registration:
@@ -348,7 +373,7 @@ class AsyncCodexClient:
         thread_id: str,
         params: V2ThreadResumeParams | JsonObject | None = None,
         *,
-        tools: Sequence[Callable[..., object]] | None = None,
+        tools: Sequence[_ToolInput] | None = None,
     ) -> ThreadResumeResponse:
         """Resume a thread using the wrapped sync client."""
         with self._sync._tools.pending_registration() as registration:
@@ -375,7 +400,7 @@ class AsyncCodexClient:
         thread_id: str,
         params: V2ThreadForkParams | JsonObject | None = None,
         *,
-        tools: Sequence[Callable[..., object]] | None = None,
+        tools: Sequence[_ToolInput] | None = None,
     ) -> ThreadForkResponse:
         """Fork a thread using the wrapped sync client."""
         with self._sync._tools.pending_registration() as registration:
@@ -502,8 +527,27 @@ class AsyncCodexClient:
         input_items: list[JsonObject] | JsonObject | str,
         params: V2TurnStartParams | JsonObject | None,
         for_handle: bool,
+        *,
+        resume_params: V2ThreadResumeParams | None = None,
     ) -> tuple[TurnStartResponse, _TurnRegistration]:
         session = self._sync
+        router = session._router
+        if resume_params is not None:
+            # Keep a stalled read or resume off the caller's default executor.
+            cancelled = threading.Event()
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    _TURN_START_EXECUTOR,
+                    copy_context().run,
+                    session._resume_if_unloaded,
+                    router,
+                    resume_params,
+                    params,
+                    cancelled,
+                )
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
         operation = _TURN_START_EXECUTOR.submit(
             copy_context().run,
             session._start_turn,
@@ -511,7 +555,7 @@ class AsyncCodexClient:
             input_items,
             params,
             for_handle,
-            session._router,
+            router,
         )
         try:
             turn, registration = await asyncio.wrap_future(operation)
@@ -554,6 +598,10 @@ class AsyncCodexClient:
             expected_turn_id,
             input_items,
         )
+
+    async def turn_set_model(self, thread_id: str, turn_id: str, model: str) -> bool:
+        """Update the active turn using the wrapped sync client."""
+        return await self._call_sync(self._sync.turn_set_model, thread_id, turn_id, model)
 
     async def mcp_server_status_list(
         self, params: ListMcpServerStatusParams
@@ -634,7 +682,7 @@ class AsyncCodexClient:
         text: str,
         params: V2TurnStartParams | JsonObject | None = None,
     ) -> AsyncIterator[AgentMessageDeltaNotification]:
-        """Stream text deltas from one turn without monopolizing the event loop."""
+        """Yield agent-message deltas and raise TurnFailedError if the turn fails."""
         started, registration = await self._start_turn(thread_id, text, params, for_handle=False)
         turn_id = started.turn.id
         with registration.consume_async() as subscription:
@@ -642,5 +690,6 @@ class AsyncCodexClient:
                 event = await subscription.next_async()
                 if delta := _turn_delta(event, turn_id):
                     yield delta
-                elif _turn_completion(event, turn_id):
+                elif completed := _turn_completion(event, turn_id):
+                    _run._raise_for_failed_turn(completed.turn)
                     break

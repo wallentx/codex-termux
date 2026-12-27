@@ -33,6 +33,39 @@ Call `run()` repeatedly on the same `Thread` instance to continue that conversat
 const nextTurn = await thread.run("Implement the fix");
 ```
 
+### Setting instructions for a new thread
+
+Use `developerInstructions` to add guidance while keeping the model's built-in instructions.
+For example, an application can set a consistent review format without changing the user's prompt.
+
+```typescript
+const thread = codex.startThread({
+  developerInstructions: "List findings by severity and include a file and line for each.",
+});
+await thread.run("Review the latest commit");
+```
+
+For a complete replacement, set `baseInstructions` explicitly. This removes the model's default
+coding guidance and can reduce performance. You can still provide separate developer guidance.
+
+```typescript
+const thread = codex.startThread({
+  baseInstructions: "You are a copy editor. Suggest edits to the supplied text only.",
+  developerInstructions: "Preserve technical terms and explain each edit.",
+});
+```
+
+Both options accept nonblank, well-formed Unicode strings. They override the corresponding
+`config` and `configOverrides` settings for each turn on that `Thread`. Other threads keep their
+own settings. `resumeThread()` uses saved history and the current CLI configuration. If you set
+startup instructions, keep using the same `Thread` to continue a running command across turns.
+
+For an isolated job, you must supply both instructions inside `isolatedDynamicTools`. Those
+instructions take precedence over the top-level options.
+
+The SDK sends these options directly to App Server over standard input. Use trusted text and keep
+secrets out of instructions. Codex sends them to the model and can save them in session history.
+
 ### Queue context for the next prompt
 
 Use `thread.queueContext(text)` to collect parts of a prompt from the user without starting a turn.
@@ -408,6 +441,49 @@ The tracker never guesses a child ID, opens a child session or reads saved histo
 
 See the [streaming sample](samples/subagent_activity.ts) for handling missing results.
 
+### Steering a running turn
+
+Use `onTurnStarted` with `run()` or `runStreamed()` to get an `ActiveTurn` handle. Call its
+`steer()` method to add a correction while Codex works. The callback runs as soon as App Server
+identifies the turn, even if your app is still reading earlier events.
+
+```typescript
+import { Codex } from "@openai/codex-sdk";
+
+const thread = new Codex().startThread();
+const { events } = await thread.runStreamed("Review the test coverage", {
+  async onTurnStarted(turn) {
+    try {
+      await turn.steer("Focus on the authentication tests.");
+    } catch (error) {
+      console.error(`Could not steer turn ${turn.turnId}`, error);
+    }
+  },
+});
+
+for await (const event of events) {
+  if (event.type === "item.completed") console.log(event.item);
+}
+```
+
+Like `run()`, `steer()` accepts text and local images. Set [`preserveInputOrder: true`](#attaching-images)
+when you start the turn to keep each correction's text and images in order. Jobs with
+`isolatedDynamicTools` accept only text.
+
+The promise resolves when App Server accepts the input for that handle's `threadId` and
+`turnId`. Keep reading the original stream for the answer.
+If the turn ends or you cancel it before App Server confirms the input, `steer()` rejects. A fast
+turn can end before the callback runs. Each automatic goal continuation gets a fresh handle.
+Keep the original handle with any delayed input so it cannot reach a later turn.
+
+For an interactive example, build the SDK and run [samples/steer.ts](samples/steer.ts) from
+`sdk/typescript` with Node.js 24 and a signed-in Codex CLI.
+
+```bash
+pnpm build
+CODEX_EXECUTABLE="$(command -v codex)" node samples/steer.ts
+```
+
 ### Estimating token costs
 
 Use `estimateCost` with usage and your own prices in USD per million tokens. For a new thread where you know which model handled the run, pass `run().usage` or the usage from `turn.completed`:
@@ -709,7 +785,8 @@ See the [runnable example](samples/structured_output_zod.ts). With only `outputS
 By default, the SDK sends all local images first, then joins the text entries into one prompt
 with a blank line between entries. To keep each label next to its image, pass
 `{ preserveInputOrder: true }` to `run()` or `runStreamed()` for that turn. The SDK keeps each
-entry separate and preserves the array order in the `turn/start` request to App Server.
+entry separate and preserves the array order in both the initial prompt (`turn/start`) and
+[corrections to the running turn](#steering-a-running-turn) (`turn/steer`).
 
 For example, run this in a Git repository with `before.png` and `after.png` in the current directory.
 
@@ -810,6 +887,50 @@ if (id) {
 ```
 
 Both methods return `Promise<void>`. They reject session names, invalid IDs, and failed App Server requests. If the App Server falls back to defaults because of invalid configuration, neither method changes the archive state. See the [runnable example](samples/archive_thread.ts).
+
+### Tagging and deleting saved threads
+
+Use the UUID from `thread.id` after a turn starts. Tags stay in memory on one `Codex` client, so
+they work across resumed handles and never reach the CLI or model. Store them in your app's database
+if you need them across restarts.
+
+```typescript
+codex.threadTags.set(savedThreadId, ["review", "bug"]);
+console.log(codex.threadTags.get(savedThreadId)); // ["review", "bug"]
+console.log(codex.threadTags.find("review")); // Locally tagged IDs
+```
+
+`set` replaces the tags and removes duplicates. Pass `[]` to clear them. UUIDs are normalized to lowercase.
+Tag matching is case-sensitive and doesn't check whether a session still exists.
+
+**Deletion is permanent for every client sharing the Codex store and can also remove spawned
+subagent threads.** Ask the user to confirm the specific saved ID before calling `deleteThread`.
+It requires a UUID and `{ confirm: true }` and sends `thread/delete` to App Server without another
+prompt. Finish active turns and call `await thread.close()` on the last handle you used first.
+Deletion rejects if this client still holds an idle server for the thread. It never starts or resumes
+a turn. It uses your saved login unless you pass `apiKey` explicitly to `new Codex()`. If App Server
+falls back to default settings because it cannot load the configuration, deletion stops.
+
+```typescript
+if (await confirmDeletion(savedThreadId)) {
+  await codex.deleteThread(savedThreadId, { confirm: true });
+}
+```
+
+Only the deleted ID's tags on this client are cleared on success. Other clients' tags and tags
+on deleted descendants can become stale. If deletion fails or the connection closes before the
+reply, the promise rejects and local tags stay unchanged. Check the store before retrying.
+
+To try [the interactive example](samples/thread_tags.mjs), build the SDK with `pnpm build`
+from `sdk/typescript` using the repository's Node.js 24 runtime. Set `CODEX_EXECUTABLE` to the
+path of a CLI with `thread/delete` support (tested with 0.179.0) and `SAVED_THREAD_ID` to a disposable
+session's UUID. Run the example from the same directory on Node.js 18 or later.
+
+```sh
+node samples/thread_tags.mjs "$SAVED_THREAD_ID"
+```
+
+Press Enter to keep the thread. Only typing its exact UUID at the terminal prompt confirms deletion.
 
 ### Working directory controls
 
@@ -1247,11 +1368,11 @@ await thread.run("Run the tests using the installed dependencies");
 
 ## Developing the SDK
 
-From `sdk/typescript`, run `pnpm typecheck` to check the source, tests, and samples
+From `sdk/typescript`, run `pnpm typecheck` to check the source, tests, and TypeScript samples
 without building the SDK. It uses `tsrs`, the Rust port of TypeScript 7.1.
 `pnpm build` uses Microsoft's native TypeScript 7.1 compiler to check and emit
-the bundled declarations. `pnpm lint` runs Oxlint. To run a sample, build the
-SDK first and use the repository's Node.js 24 runtime. The legacy MCP SSE tests
+the bundled declarations. `pnpm lint` runs Oxlint. Use the repository's Node.js 24 runtime
+to build the SDK and run the TypeScript samples. The legacy MCP SSE tests
 launch the packaged relay, so rebuild after changing its source.
 
 `pnpm test` checks types once before starting Jest so each worker only transpiles

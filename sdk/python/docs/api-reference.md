@@ -371,6 +371,9 @@ Use the returned view to start, resume or fork a thread. It shares the
 client's connection. Threads you start directly on `codex` don't inherit
 the view's tools. Create a new view after switching clients.
 
+Plain functions can run concurrently. To let reads overlap while writes
+run alone, [register tools with a shared `ToolLock`](python-tools.md#share-reads-and-run-writes-one-at-a-time).
+
 The SDK uses each function's name, docstring and parameter annotations to
 describe the tool to the model.
 Python tools require a local App Server and the experimental API, which
@@ -425,6 +428,29 @@ Both clients run synchronous functions on worker threads. For an
 function running, including when you resume or fork a thread. Interrupting
 the turn or closing the client requests cancellation of pending async
 calls. A synchronous function that has already started can keep running.
+
+### Isolated jobs
+
+Use `from openai_codex import isolated_tools` to [run one text prompt with only your functions](python-tools.md#limit-a-job-to-your-functions).
+
+- `isolated_tools.run(input, *, tools, base_instructions, developer_instructions, config=None) -> TurnResult`
+- `await isolated_tools.run_async(input, *, tools, base_instructions, developer_instructions, config=None) -> TurnResult`
+
+Pass at least one Python function or bound method. Use nonblank strings for
+the prompt and both instructions. Each call opens a local client and requests
+`isolatedDynamicTools` on a new ephemeral thread. The SDK requires App Server
+to confirm isolation, an empty environment list and no instruction files
+before it sends the prompt. It closes the client when the job ends.
+
+Set `CodexConfig.codex_bin` to a compatible CLI (0.179.0 or newer).
+Keep `experimental_api=True`. The job rejects custom transports, launch
+arguments, `config_overrides` and named agents. It uses the CLI's normal
+authentication and managed policies. You can't resume, fork or delegate
+a review from the job.
+
+`run_async()` accepts sync and async functions. Canceling the job requests
+cancellation of async functions. A running sync function can still finish
+and change application state. The SDK discards its late result.
 
 ### Resume or fork a thread with tools
 
@@ -593,6 +619,18 @@ IDs and opaque cursors as untrusted data.
 ## Thread / AsyncThread
 
 `Thread` and `AsyncThread` share the same shape and intent.
+
+After `thread = codex.thread_unarchive(thread_id)`, you can call `thread.turn(...)`
+or `thread.run(...)` right away. You can also read the saved conversation with
+`thread.read(include_turns=True)` without resuming it.
+
+If the thread is still unloaded, the first turn resumes it. A saved goal can
+continue as soon as the thread resumes, so the SDK applies any `cwd`, `sandbox`,
+and `approval_mode` you pass to that turn when it resumes the thread. To set
+other options before the first turn, call `codex.thread_resume(thread.id, ...)`
+yourself. To [rebind saved Python tools](#resume-or-fork-a-thread-with-tools),
+resume with `codex.with_tools(tools=[lookup_owner]).thread_resume(thread.id)`.
+With `AsyncCodex`, await each call.
 
 ### Thread
 
@@ -924,6 +962,7 @@ Closing the iterator leaves the turn running.
 ### TurnHandle
 
 - `steer(input: str | Input) -> TurnSteerResponse`
+- `set_model(model: str) -> bool` (experimental)
 - `interrupt() -> TurnInterruptResponse`
 - `stream() -> Iterator[Notification]`
 - `run() -> TurnResult`
@@ -936,6 +975,7 @@ Behavior notes:
 ### AsyncTurnHandle
 
 - `steer(input: str | Input) -> Awaitable[TurnSteerResponse]`
+- `set_model(model: str) -> Awaitable[bool]` (experimental)
 - `interrupt() -> Awaitable[TurnInterruptResponse]`
 - `stream() -> AsyncIterator[Notification]`
 - `run() -> Awaitable[TurnResult]`
@@ -944,6 +984,46 @@ Behavior notes:
 
 - `stream()` and `run()` consume only notifications for their own turn ID
 - one `AsyncCodex` instance can stream multiple active turns concurrently
+
+### Switch models during a turn (experimental)
+
+Use `set_model` to change the model for later steps of one running turn, such
+as the request that follows a tool call. It leaves requests already in flight
+and the model for future turns unchanged. Calling it immediately after
+`thread.turn()` can change even the first request if that request hasn't
+started yet. The SDK never restarts the turn, replays tools, or selects a
+fallback model.
+
+Enable `features.step_model_switching` on the thread and keep
+`CodexConfig.experimental_api` enabled (the SDK default). Set `START_MODEL`
+and `NEXT_MODEL` to compatible model IDs available to your provider.
+
+```python
+import os
+
+from openai_codex import Codex
+
+with Codex() as codex:
+    thread = codex.thread_start(
+        model=os.environ["START_MODEL"],
+        config={"features.step_model_switching": True},
+    )
+    turn = thread.turn("Read README.md and summarize the installation steps.")
+    if not turn.set_model(os.environ["NEXT_MODEL"]):
+        print("The turn is no longer active.")
+    print(turn.run().final_response)
+```
+
+With `AsyncCodex`, use `await turn.set_model(model)`. Both methods return
+`True` when the runtime accepts the update. The turn may finish without
+another model request. `False` means the target turn is unavailable, even
+if a newer turn is running on the same thread.
+
+The experimental `turn/settings/update` method works with CLI 0.153.4 and
+0.179.0. Older versions such as 0.150.0 lack it. A runtime without the
+method, a disabled capability or feature, or an incompatible model raises
+a `JsonRpcError` subclass. The runtime needs catalog metadata for both
+models. Provider access errors can still surface on the next request.
 
 ## Inputs
 
@@ -1148,6 +1228,10 @@ from openai_codex import (
 ```
 
 When a turn fails, sync and async `run()` calls raise `TurnFailedError`.
+The low-level `CodexClient.stream_text()` and `AsyncCodexClient.stream_text()`
+methods raise the same exception during iteration. Wrap the `for` or `async for`
+loop in `try` because a turn can fail before the first delta or after partial output.
+
 Catch `TurnFailedError` before its base classes, `CodexError` and `RuntimeError`,
 to handle turn failures separately. The exception's `error` attribute holds
 the server's `TurnError` or `None` if the server omitted it. When present,
