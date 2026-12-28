@@ -6,6 +6,14 @@ use codex_history::VerifiedAnswer;
 use codex_history::VerifiedQuestionAnswer;
 use codex_thread_context_ids_test_support::thread_context_ids;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
+
+fn render_retained_instructions(
+    context: &RetainedContext,
+    render: impl Fn(&RetainedUserMessage) -> Option<GuardianRootMessage>,
+) -> Vec<RetainedInstructionItem> {
+    render_scoped_instructions(context, HistoryScope::Conversation, render)
+}
 
 #[test]
 fn instructions_preserve_source_order_and_whole_records() {
@@ -171,10 +179,18 @@ fn ordinary_exchanges_keep_roles_and_drop_assistant_context_before_restrictions(
         assert!(text.contains("Some context was omitted."));
         assert!(!text.contains("Deploy to staging?"));
     }
-    let user_instruction = render_retained_instructions(&context, retained_assistant_message)
-        .pop()
-        .unwrap();
+    let mut assistant_context = render_retained_instructions(&context, retained_assistant_message);
+    let user_instruction = assistant_context.pop().unwrap();
+    let local = |context: &RetainedContext| {
+        render_scoped_instructions(context, HistoryScope::Actor, retained_assistant_message)
+    };
+    assert_eq!(local(&context), assistant_context);
+
     let mut checkpoint = serde_json::to_value(&context).unwrap();
+    let mut fork = checkpoint.clone();
+    fork["assistant_messages"][0]["inherited"] = true.into();
+    assert!(local(&serde_json::from_value(fork).unwrap()).is_empty());
+
     checkpoint["assistant_messages"][0]["text"] = "".into();
     let restored = serde_json::from_value(checkpoint.clone()).unwrap();
     assert_eq!(
@@ -532,28 +548,16 @@ fn both_reviewers_read_the_saved_sender_snapshot() {
         "user: Only use the staging pool. {}\n",
         "x".repeat(LONG_SNAPSHOT_BYTES)
     );
-    for (text, expected) in [
-        (long_snapshot.as_str(), long_snapshot.as_str()),
+    for (id, text, expected) in [
+        ("first", long_snapshot.as_str(), long_snapshot.as_str()),
+        ("", long_snapshot.as_str(), long_snapshot.as_str()),
         (
+            "first",
             "",
             "Host: No sender evidence fits the configured budget. Do not infer permission from missing sender evidence.\n",
         ),
     ] {
-        let mut retained = RetainedContext::default();
-        assert!(
-            retained.record_sender_user_messages(&codex_history::CodexHarnessMetadata {
-                sender_user_messages: Some(Box::new(codex_history::SenderUserMessages {
-                    receiver_turn_id: "turn".to_owned(),
-                    receiver_message_id: "delivery".to_owned(),
-                    text: text.to_owned(),
-                })),
-                ..Default::default()
-            })
-        );
-        let history = RetainedTranscript {
-            retained,
-            messages: Vec::new(),
-        };
+        let history = sender_history(id, text);
         let expected = ContentItem::InputText {
             text: expected.to_owned(),
         };
@@ -561,14 +565,126 @@ fn both_reviewers_read_the_saved_sender_snapshot() {
             crate::ContextProfile::synchronous(),
             crate::ContextProfile::asynchronous(),
         ] {
-            let messages = transcript_context(&history, &profile).into_messages();
-            assert!(messages.iter().any(|message| matches!(
-                message,
+            let original = transcript_context(&history, &profile).retained_instructions();
+            let delivered = original.clone().into_annotated_messages();
+            assert!(delivered.iter().any(|message| matches!(
+                &message.item,
                 codex_protocol::models::ResponseItem::Message { content, .. }
                     if content.contains(&expected)
             )));
+            // Rebuilding the same delivery from saved metadata preserves its identity.
+            let replay = sender_history(id, text);
+            let mut delta = transcript_context(&replay, &profile).retained_instructions();
+            delta.retain_new_instructions(&delivered);
+            if id.is_empty() || text.is_empty() {
+                // A warning or unidentified snapshot cannot establish delivery.
+                assert_eq!(delta.into_annotated_messages(), delivered);
+                continue;
+            }
+            assert!(delta.into_messages().is_empty());
+
+            let mut shortened = delivered.clone();
+            let metadata = shortened[0].metadata.as_mut().unwrap();
+            let sender = metadata.guardian_sender_source.as_deref().unwrap();
+            assert_eq!(sender.revision.as_str(), id);
+            metadata.mark_retained_sources_incomplete();
+            for surviving in [&shortened[..], &[]] {
+                let mut restored = original.clone();
+                restored.retain_new_instructions(surviving);
+                assert_eq!(restored.into_annotated_messages(), delivered);
+            }
+
+            // Identical text from a different delivery is still new evidence.
+            let next = sender_history("second", text);
+            let mut next = transcript_context(&next, &profile).retained_instructions();
+            next.retain_new_instructions(&delivered);
+            assert_eq!(next.into_messages(), original.into_messages());
         }
     }
+}
+
+fn sender_history(id: &str, text: &str) -> RetainedTranscript {
+    let mut retained = RetainedContext::default();
+    let metadata = codex_history::CodexHarnessMetadata {
+        sender_user_messages: Some(Box::new(codex_history::SenderUserMessages {
+            receiver_turn_id: "turn".to_owned(),
+            receiver_message_id: id.to_owned(),
+            text: text.to_owned(),
+        })),
+        ..Default::default()
+    };
+    assert!(retained.record_sender_user_messages(&metadata));
+    RetainedTranscript {
+        retained,
+        messages: Vec::new(),
+    }
+}
+
+#[test]
+fn fixed_recovery_keeps_the_instruction_limit_next_to_a_large_sender_snapshot() {
+    let limit =
+        codex_protocol::protocol::TruncationPolicy::Tokens(MAX_INSTRUCTION_TOKENS).byte_budget();
+    let text = "x".repeat(limit + 1);
+    let history = sender_history("delivery", &text);
+    let mut context =
+        transcript_context(&history, &crate::ContextProfile::synchronous()).retained_instructions();
+    assert!(!context.exceeds_fixed_recovery_limit());
+
+    context.sections.push(crate::composition::SectionOutput {
+        id: "retained_user_instructions",
+        delivery: SectionDelivery::user_content(vec![Budgeted::required(ContentItem::InputText {
+            text,
+        })]),
+    });
+    assert!(context.exceeds_fixed_recovery_limit());
+}
+
+#[test]
+fn capped_sender_copy_cannot_suppress_a_complete_snapshot() {
+    const ENTRY_TOKENS: usize = 128;
+    const REPEATS: usize = 256;
+    let history = sender_history("delivery", &"Staging only. ".repeat(REPEATS));
+    let original = transcript_context_with_budgeting(
+        &history,
+        &crate::ContextProfile::asynchronous(),
+        crate::ContextBudgeting::Elastic,
+    )
+    .retained_instructions();
+    let config = crate::budget::tests::complete_minimum_budget(crate::ElasticBudgetConfig {
+        sections: [(
+            crate::ElasticSection::SenderUserMessages,
+            crate::ElasticSectionLimits::new(ENTRY_TOKENS, ENTRY_TOKENS).unwrap(),
+        )]
+        .into(),
+        ..Default::default()
+    });
+    let prepared = original.clone().prepare_elastic_entries(&config).unwrap();
+    let capped = prepared.context.clone();
+    assert!(!capped.truncations.is_empty());
+    let mut retry = original.clone();
+    retry.retain_new_instructions(&capped.into_annotated_messages());
+    assert_eq!(
+        retry.into_annotated_messages(),
+        original.clone().into_annotated_messages()
+    );
+
+    // A surviving full copy covers even a newly capped candidate, including its framing.
+    let tokens = original.estimated_tokens();
+    let delivered = original.into_annotated_messages();
+    let deduplicated = prepared
+        .prepare_delivery(&delivered)
+        .unwrap()
+        .enforce_budget(
+            crate::RequestBudget {
+                max_input_tokens: tokens,
+                existing_context_tokens: tokens,
+            },
+            "omitted".to_owned(),
+        )
+        .unwrap();
+    assert!(deduplicated.truncations.is_empty());
+    assert_eq!(deduplicated.truncated, crate::TruncatedBytes::default());
+    assert!(deduplicated.into_messages().is_empty());
 }
 
 #[test]
@@ -839,7 +955,7 @@ fn transcript_original_requires_complete_source_proof_and_survives_budgeting() {
             .filter(|section| section.id == "conversation_transcript")
             .flat_map(|section| match &section.delivery {
                 SectionDelivery::UserContent(items) => items.as_slice(),
-                SectionDelivery::Message(_) => &[],
+                SectionDelivery::Message(_) | SectionDelivery::DeveloperEntries(_) => &[],
             })
             .filter_map(|item| item.source.as_ref().map(|source| &source.id))
             .collect::<Vec<_>>();
@@ -896,7 +1012,7 @@ fn coalesced_repl_text_cannot_attest_to_host_omission_delivery() {
             }),
             Budgeted::required(ContentItem::InputImage {
                 image: codex_protocol::models::ImageReference::Inline {
-                    image_url: "data:image/png;base64,AA==".to_owned(),
+                    image_url: Arc::from("data:image/png;base64,AA=="),
                 },
                 detail: None,
             }),

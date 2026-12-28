@@ -338,6 +338,9 @@ impl TranscriptView {
         {
             return;
         }
+        if let Some(mode) = &mut self.select_mode {
+            mode.cancel_pending();
+        }
         let table_cell = if self.select_mode.is_none()
             && matches!(clicks, 1 | 3)
             && let Some(cell) = layout.table_cell_at(
@@ -362,6 +365,8 @@ impl TranscriptView {
             }
             None => range,
         };
+        let painted = self.aligned_cells.clone();
+        let cells = painted.as_deref().unwrap_or(cells);
         let snapshot = self.capture_snapshot(cells);
         self.held_reading = None;
         let start = Anchor {
@@ -415,6 +420,7 @@ impl TranscriptView {
         }
         let empty = (selection.start.key, selection.start.offset)
             == (selection.end.key, selection.end.offset);
+        self.clamp_after_layout |= selection.snapshot.aligned_y.is_some();
         if empty && selection.resume_on_empty {
             self.position = Position::Latest;
             self.release_live_reading();
@@ -447,11 +453,22 @@ impl TranscriptView {
     }
 
     pub(super) fn extend_selection(&mut self, column: u16, row: u16) {
-        let Some(selection) = &self.selection else {
+        let Some(selection) = &mut self.selection else {
             return;
         };
-        let Some((end, layout, layout_row, range)) = self.hit_test(column, row, selection.unit)
-        else {
+        if selection.dragging && selection.pressed_link.is_some() {
+            // A same-cell motion report still needs a final hit test on release,
+            // but must not select a glyph or cancel the link until the pointer leaves.
+            if selection.pointer == Some(ScreenPosition::new(column, row)) {
+                selection.moved = true;
+                return;
+            }
+            selection.pressed_link = None;
+        }
+        // A real drag ends the click sequence even if it returns to the press cell.
+        self.last_click = None;
+        let unit = selection.unit;
+        let Some((end, layout, layout_row, range)) = self.hit_test(column, row, unit) else {
             return;
         };
         if self.has_dot_focus()
@@ -471,6 +488,7 @@ impl TranscriptView {
         if !selection.dragging {
             selection.clear_table_cell_scope();
             selection.pointer_origin_row = row;
+            selection.snapshot.aligned_y = self.aligned_cells.as_ref().map(|_| self.rows_area.y);
             selection.moved_vertically = false;
         }
         let cells = Arc::clone(&selection.snapshot.cells);
@@ -517,7 +535,7 @@ impl TranscriptView {
         selection.preferred_column = None;
         self.pin_selection_range(&cells, &mut selection);
         let bounds = (selection.start, selection.end);
-        if selection.table_cell.is_none() && selection.unit != SelectionUnit::Line {
+        if table_head(&selection).is_none() && selection.unit != SelectionUnit::Line {
             selection.include_swept_glyphs();
         }
         selection.mouse_endpoints =
@@ -995,7 +1013,7 @@ impl TranscriptView {
             };
             let area = Rect::new(
                 self.area.x,
-                self.area.y + y as u16,
+                self.rows_area.y + y as u16,
                 self.area.width,
                 /*height*/ 1,
             );
@@ -1049,7 +1067,12 @@ impl TranscriptView {
         row: u16,
         unit: SelectionUnit,
     ) -> Option<(Anchor, Arc<TextLayout>, usize, Range<usize>)> {
-        let row = row.saturating_sub(self.area.y) as usize;
+        let drag = self.selection.as_ref().filter(|s| s.dragging);
+        let top = drag
+            .filter(|s| !s.moved_vertically && s.pointer_origin_row == row)
+            .and_then(|s| s.snapshot.aligned_y)
+            .unwrap_or(self.rows_area.y);
+        let row = row.saturating_sub(top) as usize;
         let visible = self
             .visible
             .get(row.min(self.visible.len().saturating_sub(/*rhs*/ 1)))?;
@@ -1130,6 +1153,12 @@ impl TranscriptView {
                     .row_for_offset(offset)
                     .saturating_add_signed(end.row_bias.saturating_neg());
                 let target = self.move_rows(cells, index, row, direction);
+                // Hidden progress can leave a separator before the first visible row.
+                if let Some(first) = self.visible.first()
+                    && target <= (first.index, first.row)
+                {
+                    self.prefetch_on_scroll(direction);
+                }
                 if target == (index, row) {
                     return Some(end);
                 }

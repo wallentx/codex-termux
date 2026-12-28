@@ -8,6 +8,8 @@ use codex_install_context::StandalonePlatform;
 /// Update action the CLI should perform after the TUI exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateAction {
+    /// Update by replacing the current Termux binary from wallentx/codex-termux.
+    TermuxSelfUpdate,
     /// Replace the local daemon after restoring the terminal.
     Daemon(DaemonUpdateSource),
     /// Update via `npm install -g @openai/codex@latest`.
@@ -29,6 +31,10 @@ pub enum UpdateAction {
 impl UpdateAction {
     #[cfg(any(not(debug_assertions), test))]
     pub(crate) fn from_install_context(context: &InstallContext) -> Option<Self> {
+        if cfg!(target_os = "android") {
+            return Some(UpdateAction::TermuxSelfUpdate);
+        }
+
         match &context.method {
             InstallMethod::Npm => Some(UpdateAction::NpmGlobalLatest),
             InstallMethod::Bun => Some(UpdateAction::BunGlobalLatest),
@@ -46,6 +52,7 @@ impl UpdateAction {
     /// Returns the list of command-line arguments for invoking the update.
     pub fn command_args(self) -> (&'static str, &'static [&'static str]) {
         match self {
+            UpdateAction::TermuxSelfUpdate => ("codex", &["update"]),
             UpdateAction::Daemon(source) => ("codex", source.command_args()),
             UpdateAction::NpmGlobalLatest => ("npm", &["install", "-g", "@openai/codex"]),
             UpdateAction::BunGlobalLatest => ("bun", &["install", "-g", "@openai/codex"]),
@@ -77,6 +84,14 @@ impl UpdateAction {
         shlex::try_join(std::iter::once(command).chain(args.iter().copied()))
             .unwrap_or_else(|_| format!("{command} {}", args.join(" ")))
     }
+
+    pub fn release_notes_url(self) -> &'static str {
+        if self == UpdateAction::TermuxSelfUpdate {
+            crate::termux_update::TERMUX_RELEASES_URL
+        } else {
+            "https://github.com/openai/codex/releases/latest"
+        }
+    }
 }
 
 #[cfg(not(debug_assertions))]
@@ -100,6 +115,7 @@ mod tests {
             UpdateAction::from_install_context(&InstallContext {
                 method: InstallMethod::Other,
                 package_layout: None,
+                executable_stamp: None,
             }),
             None
         );
@@ -107,6 +123,7 @@ mod tests {
             UpdateAction::from_install_context(&InstallContext {
                 method: InstallMethod::Npm,
                 package_layout: None,
+                executable_stamp: None,
             }),
             Some(UpdateAction::NpmGlobalLatest)
         );
@@ -114,6 +131,7 @@ mod tests {
             UpdateAction::from_install_context(&InstallContext {
                 method: InstallMethod::Bun,
                 package_layout: None,
+                executable_stamp: None,
             }),
             Some(UpdateAction::BunGlobalLatest)
         );
@@ -121,6 +139,7 @@ mod tests {
             UpdateAction::from_install_context(&InstallContext {
                 method: InstallMethod::Pnpm,
                 package_layout: None,
+                executable_stamp: None,
             }),
             Some(UpdateAction::PnpmGlobalLatest)
         );
@@ -128,6 +147,7 @@ mod tests {
             UpdateAction::from_install_context(&InstallContext {
                 method: InstallMethod::Brew,
                 package_layout: None,
+                executable_stamp: None,
             }),
             Some(UpdateAction::BrewUpgrade)
         );
@@ -139,6 +159,7 @@ mod tests {
                     resources_dir: Some(native_release_dir.join("codex-resources")),
                 },
                 package_layout: None,
+                executable_stamp: None,
             }),
             Some(UpdateAction::StandaloneUnix)
         );
@@ -150,6 +171,7 @@ mod tests {
                     resources_dir: Some(native_release_dir.join("codex-resources")),
                 },
                 package_layout: None,
+                executable_stamp: None,
             }),
             Some(UpdateAction::StandaloneWindows)
         );
@@ -157,6 +179,10 @@ mod tests {
 
     #[test]
     fn standalone_windows_update_command_reruns_latest_installer() {
+        assert_eq!(
+            UpdateAction::TermuxSelfUpdate.command_args(),
+            ("codex", &["update"][..])
+        );
         assert_eq!(
             UpdateAction::StandaloneWindows.command_args(),
             (

@@ -16,9 +16,12 @@ use codex_protocol::turn_input::TurnInputRequest;
 use codex_protocol::user_input::UserInput;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
+use core_test_support::streaming_sse::StreamingSseChunk;
+use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
+use core_test_support::wait_for_event_match;
 use http::Method;
 use http::StatusCode;
 use pretty_assertions::assert_eq;
@@ -44,6 +47,51 @@ use wiremock::MockServer;
 use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
+
+#[tokio::test]
+async fn retry_after_partial_output_omits_unknown_predecessors() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let (streaming, _) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                responses::ev_response_created("resp_11111111111111111111111111111111"),
+                responses::ev_assistant_message("partial", "An unfinished response."),
+            ]),
+        }],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse_completed("resp_22222222222222222222222222222222"),
+        }],
+    ])
+    .await;
+    let server = responses::start_mock_server().await;
+    let base_url = format!("{}/v1", streaming.uri());
+    let test = test_codex()
+        .with_config(move |config| {
+            config.model_provider.base_url = Some(base_url);
+            config.model_provider.include_internal_metadata = true;
+            config.model_provider.stream_max_retries = Some(1);
+            config
+                .features
+                .disable(codex_features::Feature::EnableRequestCompression)
+                .expect("disable request compression for the mock server");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_turn("Respond.").await?;
+    let requests = streaming.requests().await;
+    assert_eq!(requests.len(), 2);
+    let retry: serde_json::Value = serde_json::from_slice(&requests[1])?;
+    assert!(
+        retry["input"]
+            .to_string()
+            .contains("An unfinished response.")
+    );
+    responses::assert_predecessors(&retry, /*expected*/ None)?;
+    streaming.shutdown().await;
+    Ok(())
+}
 
 const FIRST_RETRY_MIN_DELAY: Duration = Duration::from_millis(180);
 const FIRST_RETRY_MAX_DELAY: Duration = Duration::from_millis(220);
@@ -282,9 +330,13 @@ async fn responses_http_uses_retry_after() -> Result<()> {
 
     let mut telemetry = RetryTelemetryCapture::install();
     let server = responses::start_mock_server().await;
+    const PREVIOUS: &str = "resp_11111111111111111111111111111111";
+    let mut previous = responses::ev_completed(PREVIOUS);
+    previous["response"]["end_turn"] = json!(false);
     let response_mock = responses::mount_response_sequence(
         &server,
         vec![
+            responses::sse_response(responses::sse(vec![previous])),
             ResponseTemplate::new(503)
                 .insert_header("Retry-After", "1")
                 .set_body_json(json!({ "error": { "code": "server_is_overloaded" } })),
@@ -300,6 +352,7 @@ async fn responses_http_uses_retry_after() -> Result<()> {
     .await;
     let test = test_codex()
         .with_config(|config| {
+            config.model_provider.include_internal_metadata = true;
             config.model_provider.request_max_retries = Some(1);
             config.model_provider.stream_max_retries = Some(1);
         })
@@ -333,7 +386,22 @@ async fn responses_http_uses_retry_after() -> Result<()> {
     assert!(wait_for_retry(&mut telemetry, &retry).await >= Duration::from_secs(1));
     wait_for_turn_completion(&test).await;
 
-    assert_eq!(response_mock.requests().len(), 3);
+    let requests = response_mock.requests();
+    assert_eq!(requests.len(), 4);
+    let first = requests[1].body_json();
+    responses::assert_predecessors(&first, Some(&[PREVIOUS]))?;
+    assert_eq!(requests[2].body_json(), first);
+    responses::assert_predecessors(&requests[3].body_json(), Some(&[PREVIOUS]))?;
+    let first_id = responses::canonical_turn_metadata(&first)?["sampling_request_id"].clone();
+    assert!(first_id.is_string());
+    assert_eq!(
+        responses::canonical_turn_metadata(&requests[3].body_json())?["sampling_request_id"],
+        first_id
+    );
+    assert_ne!(
+        responses::canonical_turn_metadata(&requests[0].body_json())?["sampling_request_id"],
+        first_id
+    );
     assert_eq!(
         telemetry.events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -350,6 +418,9 @@ async fn responses_http_429_uses_retry_after(gateway_route_limit: bool) -> Resul
 
     let mut telemetry = RetryTelemetryCapture::install();
     let server = responses::start_mock_server().await;
+    const PREVIOUS: &str = "resp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut previous = responses::ev_completed(PREVIOUS);
+    previous["response"]["end_turn"] = json!(false);
     let body = if gateway_route_limit {
         json!({
             "detail": "Rate limit exceeded",
@@ -364,6 +435,7 @@ async fn responses_http_429_uses_retry_after(gateway_route_limit: bool) -> Resul
     let response_mock = responses::mount_response_sequence(
         &server,
         vec![
+            responses::sse_response(responses::sse(vec![previous])),
             rate_limit,
             responses::sse_response(responses::sse(vec![
                 responses::ev_response_created("recovered"),
@@ -374,6 +446,7 @@ async fn responses_http_429_uses_retry_after(gateway_route_limit: bool) -> Resul
     .await;
     let test = test_codex()
         .with_config(|config| {
+            config.model_provider.include_internal_metadata = true;
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(1);
         })
@@ -403,7 +476,13 @@ async fn responses_http_429_uses_retry_after(gateway_route_limit: bool) -> Resul
             _ => {}
         }
     }
-    assert_eq!(response_mock.requests().len(), 2);
+    let requests = response_mock.requests();
+    assert_eq!(requests.len(), 3);
+    let failed = responses::canonical_turn_metadata(&requests[1].body_json())?;
+    let retry = responses::canonical_turn_metadata(&requests[2].body_json())?;
+    assert!(failed["sampling_request_id"].is_string());
+    assert_eq!(failed["sampling_request_id"], retry["sampling_request_id"]);
+    assert_eq!(retry["predecessor_response_ids"], json!([PREVIOUS]));
     assert_eq!(
         telemetry.events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -1557,7 +1636,7 @@ async fn websocket_provider_errors_are_terminal(
                 config.model_provider.request_max_retries = Some(2);
                 config.model_provider.stream_max_retries = Some(2);
             })
-            .build_with_websocket_server(&server)
+            .build_with_prewarmed_websocket(&server)
             .await?;
 
         submit_user_input(&test, "surface the provider error").await?;
@@ -1597,7 +1676,7 @@ async fn websocket_usage_limit_with_malformed_nested_headers_is_terminal() -> Re
             config.model_provider.request_max_retries = Some(2);
             config.model_provider.stream_max_retries = Some(2);
         })
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await?;
 
     submit_user_input(&test, "surface the usage limit").await?;
@@ -1714,6 +1793,7 @@ async fn websocket_connection_limit_retries_with_local_backoff() -> Result<()> {
     .await;
     let test = test_codex()
         .with_config(|config| {
+            config.model_provider.include_internal_metadata = true;
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(1);
         })
@@ -1743,6 +1823,15 @@ async fn websocket_connection_limit_retries_with_local_backoff() -> Result<()> {
     assert_eq!(connections.len(), 2);
     let request_count: usize = connections.iter().map(Vec::len).sum();
     assert_eq!(request_count, 3);
+    responses::assert_predecessors(&connections[0][1].body_json(), Some(&[]))?;
+    responses::assert_predecessors(&connections[1][0].body_json(), Some(&[]))?;
+    let original = responses::canonical_turn_metadata(&connections[0][1].body_json())?;
+    let retry = responses::canonical_turn_metadata(&connections[1][0].body_json())?;
+    assert!(original["sampling_request_id"].is_string());
+    assert_eq!(
+        original["sampling_request_id"],
+        retry["sampling_request_id"]
+    );
     assert_eq!(
         telemetry.events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
@@ -1972,6 +2061,42 @@ async fn websocket_error_uses_nested_retry_after() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn terminal_http_429_includes_retry_advice() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    let earliest = chrono::Utc::now() + Duration::from_secs(60);
+    submit_user_input(&test, "surface the retry delay").await?;
+    let message = wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::Error(error) => Some(error.message.clone()),
+        _ => None,
+    })
+    .await;
+    let latest = chrono::Utc::now() + Duration::from_secs(61);
+    let (_, retry_at) = message
+        .split_once(". Try again at ")
+        .expect("retry deadline");
+    let deadline =
+        chrono::NaiveDateTime::parse_from_str(retry_at, "%Y-%m-%d %H:%M:%S UTC.")?.and_utc();
+    assert!((earliest..=latest).contains(&deadline));
+    Ok(())
+}
+
 /// Headerless websocket rate limits remain terminal.
 #[tokio::test(flavor = "current_thread")]
 async fn websocket_rate_limit_without_retry_after_is_terminal() -> Result<()> {
@@ -2014,6 +2139,7 @@ async fn websocket_rate_limit_without_retry_after_is_terminal() -> Result<()> {
         match wait_for_event(&test.codex, |_| true).await {
             EventMsg::Error(error) => {
                 error_events += 1;
+                insta::assert_snapshot!(error.message, @"exceeded retry limit, last status: 429 Too Many Requests. Try again later. If this keeps happening, check your provider's rate limits.");
                 assert_eq!(
                     error.codex_error_info,
                     Some(CodexErrorInfo::ResponseTooManyFailedAttempts {

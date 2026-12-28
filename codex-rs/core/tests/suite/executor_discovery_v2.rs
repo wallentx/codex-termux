@@ -1241,6 +1241,7 @@ pub(super) async fn check_discovery_readiness(failure: DiscoveryFailure) -> Resu
         )),
         |_config: &Config| SkillsExtensionConfig {
             include_instructions: true,
+            catalog_layout: Default::default(),
             catalog_deltas_enabled: false,
             omit_descriptions: false,
             max_context_tokens: None,
@@ -1256,6 +1257,12 @@ pub(super) async fn check_discovery_readiness(failure: DiscoveryFailure) -> Resu
             // Keep host-specific shell guidance out of this readiness snapshot.
             assert!(config.features.disable(Feature::ShellTool).is_ok());
             assert!(config.features.enable(Feature::DeferredExecutor).is_ok());
+            assert!(
+                config
+                    .features
+                    .enable(Feature::TruthfulEnvironmentStatus)
+                    .is_ok()
+            );
             assert!(
                 config
                     .features
@@ -1328,12 +1335,9 @@ pub(super) async fn check_discovery_readiness(failure: DiscoveryFailure) -> Resu
         .await
         .context("sampling must reach wait_for_environment while discovery is paused")??;
     let request = starting.single_request();
-    assert!(
-        request
-            .message_input_texts("user")
-            .join("\n")
-            .contains("starting")
-    );
+    let user_context = request.message_input_texts("user").join("\n");
+    assert!(user_context.contains(r#"<environment id="preparing-executor">"#));
+    assert!(!user_context.contains("<status>"));
     assert!(
         !request
             .message_input_texts("developer")
@@ -1756,6 +1760,7 @@ pub(super) async fn check_acquisition(enabled: bool, version: &'static str) -> R
         )),
         |config: &Config| codex_skills_extension::SkillsExtensionConfig {
             include_instructions: true,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
             omit_descriptions: false,
             max_context_tokens: config.skill_max_context_tokens,
@@ -2266,7 +2271,7 @@ async fn v2_discovery_cache_reuses_matching_requests_and_isolates_execution_cont
     let mut previous = reloaded;
     for (expected_calls, force_reload) in [(20, true), (21, false)] {
         if !force_reload {
-            cache.invalidate();
+            cache.invalidate_discovery(/*session*/ None);
             assert_eq!(executor.discovery_count().await, expected_calls - 1);
         }
         let refreshed = cache
@@ -2454,6 +2459,7 @@ async fn auth_rotation_refreshes_plugin_acceptance_before_merged_skills() -> Res
             )),
         |_config: &Config| SkillsExtensionConfig {
             include_instructions: true,
+            catalog_layout: Default::default(),
             catalog_deltas_enabled: false,
             omit_descriptions: false,
             max_context_tokens: None,

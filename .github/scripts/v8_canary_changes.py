@@ -20,9 +20,9 @@ ROOT = Path(__file__).resolve().parents[2]
 # workflow changes because they can alter whether the canary is invoked.
 CANARY_PATH_PATTERNS = {
     ".bazelrc",
-    ".github/actions/prepare-bazel-ci/**",
+    ".github/actions/setup-bazel-ci/**",
     ".github/actions/setup-ci/**",
-    ".github/scripts/run_bazel.py",
+    ".github/scripts/run_bazel_with_buildbuddy.py",
     ".github/scripts/rusty_v8_bazel.py",
     ".github/scripts/rusty_v8_module_bazel.py",
     ".github/scripts/setup-dev-drive.ps1",
@@ -33,7 +33,6 @@ CANARY_PATH_PATTERNS = {
     "MODULE.bazel",
     "MODULE.bazel.lock",
     "codex-rs/Cargo.toml",
-    "codex-rs/v8-poc/**",
     "patches/BUILD.bazel",
     "patches/llvm_*.patch",
     "patches/rules_cc_*.patch",
@@ -50,7 +49,6 @@ WINDOWS_SOURCE_BUILD_PATHS = {
     ".github/scripts/v8_canary_changes.py",
     ".github/workflows/rusty-v8-release.yml",
     ".github/workflows/v8-canary.yml",
-    "patches/v8_array_sort_elements_kind.patch",
 }
 
 
@@ -170,7 +168,9 @@ def main() -> None:
         canary = canary_required(files, base_version, head_version)
         windows_source = windows_source_required(files, base_version, head_version)
         if base_version != head_version:
-            canary_reason = f"v8 version changed from {base_version} to {head_version}"
+            canary_reason = (
+                f"v8 version changed from {base_version} to {head_version}"
+            )
             windows_source_reason = canary_reason
         else:
             canary_reason = (

@@ -63,11 +63,15 @@ async fn transcribe_audio_posts_multipart_file_and_returns_text() {
 #[tokio::test]
 async fn statsig_bootstrap_uses_chatgpt_auth_and_unwraps_evaluations() -> Result<()> {
     let server = MockServer::start().await;
+    let claims = r#"{"https://api.openai.com/auth":{"chatgpt_account_is_fedramp":true}}"#;
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+    let token = format!("e30.{encoded}.sig");
     let payload = r#"{"feature_gates":{}}"#;
     Mock::given(method("POST"))
         .and(path("/backend-api/wham/statsig/bootstrap"))
-        .and(header("authorization", "Bearer test-token"))
+        .and(header("authorization", format!("Bearer {token}")))
         .and(header("chatgpt-account-id", "test-account"))
+        .and(header("x-openai-fedramp", "true"))
         .and(body_json(serde_json::json!({
             "target_app": "PUBLIC-EVERYTHING-LEAKS-codex-cli",
             "stable_id": "test-install",
@@ -88,7 +92,7 @@ async fn statsig_bootstrap_uses_chatgpt_auth_and_unwraps_evaluations() -> Result
         format!("{}/backend-api", server.uri()),
         HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
     )
-    .with_bearer_token("test-token".into())?
+    .with_bearer_token(token)?
     .with_chatgpt_account_id("test-account");
     let values = client
         .statsig_bootstrap(&crate::StatsigBootstrapContext {
@@ -103,6 +107,66 @@ async fn statsig_bootstrap_uses_chatgpt_auth_and_unwraps_evaluations() -> Result
         })
         .await?;
     assert_eq!(values, payload);
+    let refreshed = client.with_bearer_token("test-token".into())?;
+    assert!(!refreshed.headers().await?.contains_key("x-openai-fedramp"));
+    Ok(())
+}
+
+#[test]
+fn only_chatgpt_requests_validate_fedramp_claims() {
+    let claims = r#"{"https://api.openai.com/auth":{"chatgpt_account_is_fedramp":"invalid"}}"#;
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+    let token = format!("e30.{encoded}.sig");
+    let http = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
+    let chatgpt = Client::new("https://chatgpt.com", http.clone());
+    let custom = Client::for_config_endpoint("https://config.example.com", http);
+    assert!(chatgpt.with_bearer_token(token.clone()).is_err());
+    assert!(custom.with_bearer_token(token).is_ok());
+}
+
+#[tokio::test]
+async fn thread_delete_request_requires_explicit_acknowledgment() -> Result<()> {
+    let thread_id = ThreadId::new();
+    for status in [204, 200, 307, 422, 503] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/backend-api/codex/analytics-events/events"))
+            .and(header("authorization", "Bearer test-token"))
+            .and(header("chatgpt-account-id", "test-account"))
+            .and(body_json(serde_json::json!({
+                "events": [{
+                    "event_type": "codex_local_thread_delete_event",
+                    "event_params": {
+                        "thread_id": thread_id.to_string(),
+                        "user_id": "user-test",
+                        "account_id": "test-account",
+                    }
+                }]
+            })))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = Client::new_without_redirects(
+            format!("{}/backend-api", server.uri()),
+            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        )
+        .with_bearer_token("test-token".into())?
+        .with_chatgpt_account_id("test-account");
+        let expected = match status {
+            204 => Ok(()),
+            other => Err(DeleteRequestError::UnexpectedStatus(StatusCode::from_u16(
+                other,
+            )?)),
+        };
+        assert_eq!(
+            client
+                .record_local_thread_delete_requests(&[thread_id], "user-test", "test-account")
+                .await,
+            expected,
+            "HTTP {status}"
+        );
+    }
     Ok(())
 }
 

@@ -7,6 +7,7 @@ use codex_otel::ADDITIONAL_CONTEXT_COUNT_METRIC;
 use codex_otel::ADDITIONAL_CONTEXT_VALUE_BYTES_METRIC;
 use codex_otel::MetricsClient;
 use codex_otel::MetricsConfig;
+use codex_otel::WORLD_STATE_BYTE_COUNT_METRIC;
 use codex_protocol::TranscriptFormat;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::error::CodexErrorDetails;
@@ -61,6 +62,10 @@ async fn additional_context_is_model_visible_but_not_a_user_message_item() -> Re
     )
     .await;
     let test = test_codex()
+        .with_pre_build_hook(|home| {
+            std::fs::write(home.join("AGENTS.md"), "Use concise answers.")
+                .expect("write global instructions");
+        })
         .with_config(|config| {
             config.update_plan_enabled = true;
             config.include_environment_context = false;
@@ -75,6 +80,13 @@ async fn additional_context_is_model_visible_but_not_a_user_message_item() -> Re
                 text_elements: Vec::new(),
             }])
             .with_additional_context(BTreeMap::from([
+                (
+                    "workspace_info".to_string(),
+                    AdditionalContextEntry::new(
+                        "project one".to_string(),
+                        AdditionalContextKind::Application,
+                    ),
+                ),
                 (
                     "browser_info".to_string(),
                     AdditionalContextEntry::new(
@@ -136,10 +148,19 @@ async fn additional_context_is_model_visible_but_not_a_user_message_item() -> Re
         developer_context_texts,
         vec!["<automation_info>run one</automation_info>"]
     );
-    assert_eq!(
-        request.message_input_texts("user"),
-        vec!["inspect the active tab"]
-    );
+    let user_texts = request.message_input_texts("user");
+    assert!(user_texts[0].contains("Use concise answers."));
+    assert_eq!(user_texts[1..], ["inspect the active tab"]);
+
+    // Check the durable transcript independently of any model-request projection.
+    let rollout = std::fs::read_to_string(test.codex.rollout_path().expect("rollout path"))?;
+    let context = rollout
+        .find("<workspace_info>project one</workspace_info>")
+        .expect("recorded developer context");
+    let instructions = rollout
+        .find("Use concise answers.")
+        .expect("recorded AGENTS.md");
+    assert!(context < instructions);
 
     Ok(())
 }
@@ -1191,8 +1212,25 @@ async fn additional_context_metrics_record_submitted_sizes_and_truncation(
     let snapshot = metrics.snapshot()?;
     let mut counts = BTreeMap::new();
     let mut sizes = BTreeMap::new();
+    let mut saw_section = false;
     for metric in snapshot.scope_metrics().flat_map(ScopeMetrics::metrics) {
         match metric.name() {
+            WORLD_STATE_BYTE_COUNT_METRIC => {
+                let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+                    panic!("world state size must be a histogram");
+                };
+                for point in histogram.data_points() {
+                    let tags = point
+                        .attributes()
+                        .filter_map(context_attribute)
+                        .collect::<BTreeMap<_, _>>();
+                    let key = &tags["key"];
+                    assert!(!values.contains_key(key));
+                    assert_eq!(tags["delivery"], "eager");
+                    assert!(point.count() > 0 && point.sum() > 0.0);
+                    saw_section = true;
+                }
+            }
             ADDITIONAL_CONTEXT_COUNT_METRIC => {
                 let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
                     panic!("additional context count must be a counter");
@@ -1224,6 +1262,7 @@ async fn additional_context_metrics_record_submitted_sizes_and_truncation(
             _ => {}
         }
     }
+    assert!(saw_section);
     let mut expected_counts = BTreeMap::new();
     let mut expected_sizes = BTreeMap::new();
     for (_, kind, name, value, truncated) in cases {

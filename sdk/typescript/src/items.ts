@@ -1,5 +1,8 @@
 // based on item types from codex-rs/exec/src/exec_events.rs
 
+import type { JsonValue } from "../../../codex-rs/app-server-protocol/schema/typescript/serde_json/JsonValue";
+import type { WebSearchAction } from "../../../codex-rs/app-server-protocol/schema/typescript/WebSearchAction";
+
 /** The status of a command execution. */
 export type CommandExecutionStatus = "in_progress" | "completed" | "failed";
 
@@ -11,7 +14,7 @@ export type CommandExecutionItem = {
   command: string;
   /** Aggregated stdout and stderr captured while the command was running. */
   aggregated_output: string;
-  /** Set when the command exits; omitted while still running. */
+  /** Exit code of the command, omitted when unavailable. */
   exit_code?: number;
   /** Current status of the command execution. */
   status: CommandExecutionStatus;
@@ -20,9 +23,12 @@ export type CommandExecutionItem = {
 /** Indicates the type of the file change. */
 export type PatchChangeKind = "add" | "delete" | "update";
 
-/** A set of file changes by the agent. */
+/** One changed file. Older servers may provide only the native path. */
 export type FileUpdateChange = {
   path: string;
+  /** Environment-qualified source and rename destination, when known. */
+  path_uri?: string;
+  move_path_uri?: string;
   kind: PatchChangeKind;
 };
 
@@ -97,18 +103,67 @@ export type McpToolCallItem = {
   tool: string;
   /** Arguments forwarded to the tool invocation. */
   arguments: unknown;
-  /** Result payload returned by the MCP server for successful calls. */
+  /** Latest task status message on `item.updated` events. */
+  progress?: string;
+  /** Result payload when the MCP server returns one, including tool errors. */
   result?: {
     content: McpContentBlock[];
     _meta?: unknown;
     structured_content: unknown;
   };
-  /** Error message reported for failed calls. */
+  /** Error details when the server reports a failure. */
   error?: {
     message: string;
   };
   /** Current status of the tool invocation. */
   status: McpToolCallStatus;
+};
+
+/** A tool attempt without a richer exec item. Inputs and outputs are omitted. */
+export type ToolCallItem = {
+  id: string;
+  type: "tool_call";
+  tool: string;
+};
+
+/** A tool call that coordinates agents across threads. */
+export type CollabToolCallItem = {
+  id: string;
+  type: "collab_tool_call";
+  tool:
+    | "spawn_agent"
+    | "send_input"
+    | "wait"
+    | "close_agent"
+    | "send_message"
+    | "followup_task"
+    | "interrupt_agent"
+    | "list_agents";
+  sender_thread_id: string;
+  receiver_thread_ids: string[];
+  prompt: string | null;
+  agents_states: Record<
+    string,
+    {
+      status:
+        | "pending_init"
+        | "running"
+        | "interrupted"
+        | "completed"
+        | "errored"
+        | "shutdown"
+        | "not_found";
+      message: string | null;
+    }
+  >;
+  status: "in_progress" | "completed" | "failed" | "interrupted";
+};
+
+/** A named result supplied to the thread, independent of a new tool invocation. */
+export type FunctionCallOutputItem = {
+  id: string;
+  type: "function_call_output";
+  name: string;
 };
 
 export type MessagePhase = "commentary" | "partial_answer" | "final_answer";
@@ -141,6 +196,10 @@ export type WebSearchItem = {
    */
   call_id?: string;
   query: string;
+  /** The operation Codex performed. Older CLIs may omit it. */
+  action?: WebSearchAction;
+  /** Raw JSON results when the search returns them. */
+  results?: JsonValue[];
 };
 
 /** Describes a non-fatal error surfaced as an item. */
@@ -148,6 +207,7 @@ export type ErrorItem = {
   id: string;
   type: "error";
   message: string;
+  severity?: "warning";
 };
 
 /** An item in the agent's to-do list. */
@@ -173,6 +233,18 @@ export type ThreadItem =
   | CommandExecutionItem
   | FileChangeItem
   | McpToolCallItem
+  | ToolCallItem
+  | CollabToolCallItem
+  | FunctionCallOutputItem
+  | { id: string; type: "hook_prompt" }
+  | {
+      id: string;
+      type: "sub_agent_activity";
+      /** The agent identified by the parent notification, when available. */
+      agent_thread_id?: string;
+      /** Spawns use collab_tool_call. A child can complete without a new tool call. */
+      kind: "interacted" | "interrupted" | "completed";
+    }
   | WebSearchItem
   | TodoListItem
   | ErrorItem;

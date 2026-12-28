@@ -1,3 +1,4 @@
+use crate::LocalMarketplaceProvider;
 use crate::PluginGitMode;
 use crate::app_mcp_routing::apply_app_mcp_routing_policy;
 use crate::app_mcp_routing::apps_route_available;
@@ -11,8 +12,6 @@ use crate::manifest::PluginManifestMcpServers;
 use crate::manifest::PluginManifestPaths;
 use crate::manifest::load_plugin_manifest_with_format;
 use crate::marketplace::MarketplacePluginSource;
-use crate::marketplace::find_marketplace_plugin;
-use crate::marketplace::list_marketplaces_with_home;
 use crate::marketplace::load_marketplace;
 use crate::marketplace_policy::configured_plugins_from_stack;
 use crate::npm_source::materialize_npm_plugin_source;
@@ -535,6 +534,7 @@ pub(crate) fn refresh_non_curated_plugin_cache(
     configured_plugin_keys: &[String],
 ) -> Result<bool, String> {
     collapse_non_curated_cache_refresh(refresh_non_curated_plugin_cache_with_mode(
+        LocalMarketplaceProvider,
         codex_home,
         additional_roots,
         configured_plugin_keys.iter().map(String::as_str),
@@ -544,6 +544,7 @@ pub(crate) fn refresh_non_curated_plugin_cache(
 }
 
 pub(crate) fn refresh_non_curated_plugin_cache_with_mode<'a>(
+    provider: LocalMarketplaceProvider,
     codex_home: &Path,
     additional_roots: &[AbsolutePathBuf],
     configured_plugin_keys: impl IntoIterator<Item = &'a str>,
@@ -580,60 +581,8 @@ pub(crate) fn refresh_non_curated_plugin_cache_with_mode<'a>(
         .collect::<HashSet<_>>();
 
     let store = PluginStore::try_new(codex_home.to_path_buf()).map_err(|err| err.to_string())?;
-    let marketplace_outcome = list_marketplaces_with_home(additional_roots, /*home_dir*/ None)
-        .map_err(|err| format!("failed to discover marketplaces for cache refresh: {err}"))?;
-    let mut plugin_sources = HashMap::<String, (MarketplacePluginSource, Option<String>)>::new();
-
-    for marketplace in marketplace_outcome.marketplaces {
-        if is_openai_curated_marketplace_name(&marketplace.name) {
-            continue;
-        }
-
-        for plugin in marketplace.plugins {
-            let plugin_id = match PluginId::new(plugin.name.clone(), marketplace.name.clone()) {
-                Ok(plugin_id) => plugin_id,
-                Err(PluginIdError::Invalid(message)) => {
-                    warn!(
-                        plugin = plugin.name,
-                        marketplace = marketplace.name,
-                        error = %message,
-                        "ignoring invalid plugin entry during cache refresh"
-                    );
-                    continue;
-                }
-            };
-            let plugin_key = plugin_id.as_key();
-            if !configured_non_curated_plugin_keys.contains(&plugin_key) {
-                continue;
-            }
-            if plugin_sources.contains_key(&plugin_key) {
-                warn!(
-                    plugin = plugin.name,
-                    marketplace = marketplace.name,
-                    "ignoring duplicate non-curated plugin entry during cache refresh"
-                );
-                continue;
-            }
-
-            let manifest_fallback = find_marketplace_plugin(&marketplace.path, &plugin.name)
-                .map(|resolved| {
-                    resolved
-                        .manifest_fallback
-                        .contents_if_has_metadata()
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|err| {
-                    warn!(
-                        plugin = plugin.name,
-                        marketplace = marketplace.name,
-                        error = %err,
-                        "failed to resolve marketplace plugin manifest fallback during cache refresh"
-                    );
-                    None
-                });
-            plugin_sources.insert(plugin_key, (plugin.source, manifest_fallback));
-        }
-    }
+    let plugin_sources =
+        provider.refresh_sources(additional_roots, &configured_non_curated_plugin_keys);
 
     let mut cache_refreshed = false;
     let mut refresh_errors = Vec::new();
@@ -904,13 +853,11 @@ async fn load_plugin(
         } => {
             loaded_plugin.manifest_name = Some(manifest.display_name().to_string());
             loaded_plugin.manifest_description = manifest.description.clone();
-            loaded_plugin.skill_roots =
-                plugin_skill_roots(&plugin_root, manifest_paths, loaded_manifest.format);
             let plugin_identity = PluginIdentity {
                 plugin_id: loaded_plugin_id.as_key(),
                 remote_plugin_id: loaded_plugin.remote_plugin_id.clone(),
             };
-            let resolved_skills = load_plugin_skill_inventory(
+            let mut inventory = load_plugin_skill_inventory(
                 &plugin_root,
                 &plugin_identity,
                 &manifest,
@@ -919,8 +866,9 @@ async fn load_plugin(
                 *plugin_skill_snapshots,
                 *skill_root_loader,
             )
-            .await
-            .resolve(skill_config_rules);
+            .await;
+            loaded_plugin.skill_roots = std::mem::take(&mut inventory.roots);
+            let resolved_skills = inventory.resolve(skill_config_rules);
             let has_enabled_skills = resolved_skills.has_enabled_skills();
             loaded_plugin.disabled_skill_paths = resolved_skills.disabled_skill_paths;
             loaded_plugin.has_enabled_skills = has_enabled_skills;
@@ -993,6 +941,7 @@ fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginM
 }
 
 pub(crate) struct PluginSkillInventory {
+    pub(crate) roots: Vec<AbsolutePathBuf>,
     skills: Vec<SkillMetadata>,
     had_errors: bool,
 }
@@ -1058,10 +1007,11 @@ pub(crate) async fn load_plugin_skill_inventory(
         PluginManifestFormat::Legacy => SkillDiscoveryMode::Recursive,
         PluginManifestFormat::AgentPlugin => SkillDiscoveryMode::DirectChildren,
     };
-    let roots = plugin_skill_roots(plugin_root, &manifest.paths, manifest_format)
-        .into_iter()
+    let roots = plugin_skill_roots(plugin_root, &manifest.paths, manifest_format);
+    let skill_roots = roots
+        .iter()
         .map(|path| PluginSkillRoot {
-            path,
+            path: path.clone(),
             plugin_identity: plugin_identity.clone(),
             plugin_namespace: manifest.name.clone(),
             plugin_root: plugin_root.clone(),
@@ -1070,13 +1020,14 @@ pub(crate) async fn load_plugin_skill_inventory(
         .collect();
     let outcome = skill_root_loader
         .load_roots(SkillRootLoadRequest {
-            roots,
+            roots: skill_roots,
             restriction_product,
             snapshots: plugin_skill_snapshots.cloned(),
         })
         .await;
 
     PluginSkillInventory {
+        roots,
         skills: outcome.skills,
         had_errors: !outcome.errors.is_empty(),
     }

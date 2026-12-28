@@ -409,12 +409,14 @@ async fn delegate_isolation_does_not_depend_on_attribution() {
         );
         let expected_roots = match isolation {
             codex_extension_api::SessionIsolation::Inherit => vec![root.clone()],
-            codex_extension_api::SessionIsolation::Isolated => Vec::new(),
+            codex_extension_api::SessionIsolation::Isolated
+            | codex_extension_api::SessionIsolation::Explicit => Vec::new(),
         };
         assert_eq!(session.services.selected_capability_roots, expected_roots);
         let expected_disabled_plugins = match isolation {
             codex_extension_api::SessionIsolation::Inherit => vec!["parent-root".to_string()],
-            codex_extension_api::SessionIsolation::Isolated => Vec::new(),
+            codex_extension_api::SessionIsolation::Isolated
+            | codex_extension_api::SessionIsolation::Explicit => Vec::new(),
         };
         assert_eq!(
             session.thread_settings_snapshot().await.disabled_plugin_ids,
@@ -468,6 +470,50 @@ async fn run_codex_thread_interactive_rejects_approval_policy_that_can_prompt() 
                     if message == "Codex delegates require approval policy `never`"
             )
     ));
+}
+
+#[tokio::test]
+async fn delegate_inherits_remaining_websocket_cooldown() {
+    let (parent, context, _events) =
+        crate::session::tests::make_session_and_context_with_rx().await;
+    let parent_client = &parent.services.model_client;
+    assert!(
+        parent_client
+            .new_session()
+            .try_switch_fallback_transport(&context.session_telemetry, &CodexErr::Timeout)
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(2)).await;
+    tokio::time::resume();
+
+    let mut config = context.config.as_ref().clone();
+    config.permissions.approval_policy = Constrained::allow_only(AskForApproval::Never);
+    let (child, io) = run_codex_thread_interactive(
+        config,
+        Arc::clone(&parent.services.auth_manager),
+        Arc::clone(&parent.services.models_manager),
+        Arc::clone(&parent),
+        Arc::clone(&context),
+        context.initial_environments.clone(),
+        CancellationToken::new(),
+        SubAgentSource::Review,
+        codex_extension_api::SessionIsolation::Inherit,
+        /*initial_history*/ None,
+        crate::session::GitEnrichmentPolicy::Fresh,
+        codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
+    )
+    .await
+    .expect("start delegate during fallback");
+    let child_client = &child.services.model_client;
+    child_client.retry_websocket_at_request_start();
+    assert!(!child_client.responses_websocket_enabled());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(3)).await;
+    tokio::time::resume();
+    child_client.retry_websocket_at_request_start();
+    assert!(child_client.responses_websocket_enabled());
+    assert!(!parent_client.responses_websocket_enabled());
+    io.shutdown_and_wait().await.expect("shut down delegate");
 }
 
 /// Private delegates participate in tree shutdown even though they are not manager-visible.

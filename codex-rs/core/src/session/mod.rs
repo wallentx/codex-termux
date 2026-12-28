@@ -4,6 +4,7 @@ use crate::McpRefreshReason;
 use crate::PromptCacheKey;
 use crate::WithTurnExtensionData;
 use crate::runtime_auth::RuntimeAuthSlot;
+use crate::state::ActiveTurn;
 use codex_login::AuthOwner;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -12,6 +13,7 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -35,12 +37,14 @@ use crate::context::ModelSwitchInstructions;
 use crate::context::MultiAgentRoleInstructions;
 use crate::context::NetworkRuleSaved;
 use crate::context::RecommendedPluginsInstructions;
+use crate::context::TokenBudgetContext;
 use crate::context::world_state::Placement;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context::world_state::WorldStateUpdate;
 use crate::context::world_state::split_prefix_updates;
 use crate::current_time::TimeProvider;
+use crate::environment_selection::EnvironmentStatusMode;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::exec_policy::BANNED_PREFIX_SUGGESTIONS;
 use crate::exec_policy::ExecPolicyManager;
@@ -76,8 +80,10 @@ use codex_attachment_store::AttachmentStore;
 use codex_attachment_store::InlineAttachmentStore;
 use codex_connectors::connector_runtime_context_key;
 use codex_context_fragments::RenderedFragment;
+use codex_environment_id::EnvironmentNames;
 use codex_exec_server::EnvironmentManager;
 use codex_execpolicy::prefix_rule_migration;
+use codex_extension_api::AgentMessageRenderer;
 use codex_extension_api::ConversationHistorySnapshot;
 use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::PromptSlot;
@@ -128,6 +134,7 @@ use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::dynamic_tools::DynamicToolCallResult;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::items::EnteredReviewModeItem;
+use codex_protocol::items::MessageFileEnvironment;
 use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
@@ -145,6 +152,7 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::SandboxEnforcement;
 use codex_protocol::openai_models::CatalogModel;
 use codex_protocol::openai_models::ModelInfo;
+use codex_protocol::openai_models::ModelMessages;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSandboxPolicyContext;
@@ -266,7 +274,7 @@ mod daemon_recovery;
 mod environment;
 mod environment_attach;
 mod executor_discovery;
-pub(crate) use executor_discovery::ExecutorDiscovery;
+pub(crate) use executor_discovery::ExecutorDiscoveryPrewarm;
 pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
 mod extension_interruption;
 pub(crate) mod extension_metrics;
@@ -279,6 +287,11 @@ pub(crate) use reasoning_effort::RequestEffortUsage;
 pub(crate) use submission::Submission;
 use submission::SubmissionOp;
 mod cloud_plugins;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the sampling loop lands separately")
+)]
+pub(crate) mod cyber_fallback;
 mod input_origin;
 mod input_queue;
 mod mcp;
@@ -312,12 +325,14 @@ mod token_budget;
 pub(crate) mod turn;
 pub(crate) mod turn_context;
 mod turn_input;
+pub(crate) mod turn_recording;
 mod turn_suspension;
 mod world_state;
 use self::code_mode_warning::unsupported_code_mode_warning;
 use self::compaction_replacement::CompactedHistoryReplacement;
 pub(crate) use self::compaction_replacement::PrefixCompactionInstallation;
 pub(crate) use self::environment::ThreadEnvironmentDefaults;
+use self::handlers::StandaloneCompaction;
 #[cfg(test)]
 use self::handlers::submission_dispatch_span;
 use self::handlers::submission_loop;
@@ -338,12 +353,14 @@ use self::session::SessionSettingsCommit;
 pub(crate) use self::session::SessionSettingsUpdate;
 pub(crate) use self::step_activation::LiveTurn;
 pub(crate) use self::step_activation::ProposedSettings;
+pub(crate) use self::step_activation::SettingsDestination;
 pub(crate) use self::step_activation::SettingsOutcome;
+pub use self::step_activation::ThreadSettingsPersistence;
+pub(crate) use self::step_activation::await_settings_host;
 #[cfg(test)]
 use self::turn::AssistantMessageStreamParsers;
 use self::turn::PreparedToolRecommendations;
 use self::turn::RealtimeEventText;
-use self::turn::agent_message_text;
 #[cfg(test)]
 use self::turn::collect_explicit_app_ids_from_skill_items;
 use self::turn::realtime_text_for_event;
@@ -361,17 +378,15 @@ use crate::rollout::map_session_init_error;
 use crate::session::startup_prewarm::SessionStartupPrewarmHandle;
 use crate::shell;
 use crate::state::AutoCompactWindowIds;
-use crate::state::AutoCompactWindowSnapshot;
 use crate::state::PendingApproval;
 use crate::state::ReasoningEffortPin;
 use crate::state::SessionServices;
 use crate::state::SessionState;
-use crate::state::TaskKind;
+use crate::state::TurnKind;
 #[cfg(test)]
 use crate::stream_events_utils::HandleOutputCtx;
 #[cfg(test)]
 use crate::stream_events_utils::handle_output_item_done;
-use crate::tasks::ReviewTask;
 use crate::tools::ApprovalContext;
 use crate::tools::handlers::PreparedPermissionRequest;
 use crate::tools::network_approval::NetworkApprovalService;
@@ -387,6 +402,7 @@ use crate::turn_timing::record_turn_ttfm_metric;
 use crate::unified_exec::UnifiedExecProcessManager;
 use crate::windows_sandbox::WindowsSandboxLevelExt;
 use crate::windows_sandbox::local_binding_policy_for_sandbox;
+use codex_context_fragments::AnnotatedContent;
 use codex_core_plugins::PluginCommandAttribution;
 use codex_core_plugins::PluginsManager;
 use codex_git_utils::get_git_repo_root;
@@ -419,6 +435,7 @@ use codex_protocol::protocol::ApplyPatchApprovalRequestEvent;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::DeprecationNoticeEvent;
+use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
@@ -481,9 +498,9 @@ enum HistorySource<'a> {
     Tool(&'a CancellationToken),
 }
 
-enum RealtimeRecord<'a> {
-    Handoff(&'a crate::realtime_history::handoff::PreparedRealtimeInput),
-    Chunk,
+enum DurableRecord<'a> {
+    RealtimeHandoff(&'a crate::realtime_history::handoff::PreparedRealtimeInput),
+    RealtimeChunk,
 }
 
 /// Queue and lifecycle endpoints for a running [`Session`].
@@ -534,12 +551,37 @@ pub(crate) struct CompactionPrefix {
     pub(crate) auth_owner: Option<AuthOwner>,
 }
 
+/// Collect note contents asynchronously, then render the hint with the installed window ID.
+pub(crate) struct PreparedInitialContext {
+    prefix: Vec<ResponseItem>,
+    items: Vec<ResponseItem>,
+    window_hint: Option<PreparedWindowHint>,
+}
+
+struct PreparedWindowHint {
+    index: usize,
+    hints: Vec<AnnotatedContent>,
+}
+
+impl PreparedInitialContext {
+    pub(crate) fn render(
+        mut self,
+        step: &StepContext,
+        ids: AutoCompactWindowIds,
+    ) -> (Vec<ResponseItem>, Vec<ResponseItem>) {
+        if let Some(PreparedWindowHint { index, hints }) = self.window_hint {
+            let hint = TokenBudgetContext::render_for_step(step, ids, hints);
+            self.items.insert(index, hint);
+        }
+        (self.prefix, self.items)
+    }
+}
+
 pub(crate) enum CompactedHistoryInstallation<'a> {
     /// Install a local audio-only checkpoint if this exact history is still current.
     AudioBudget {
         snapshot: &'a ContextManager,
-        turn_context: &'a TurnContext,
-        started_item: &'a TurnItem,
+        step: &'a StepContext,
     },
     Complete(
         CompactedHistoryMetadata,
@@ -640,8 +682,56 @@ pub(crate) fn resolve_multi_agent_version(
         })
 }
 
+// A resumed thread can reuse an internal turn ID. Identify each capture independently.
+struct PreparationId(Uuid);
+
+impl PreparationId {
+    fn reserve(turn: &TurnContext) -> Option<Uuid> {
+        // Startup and restore prewarm have a separate startup phase and no response turn.
+        (turn.sub_id != INITIAL_SUBMIT_ID).then(Uuid::now_v7)
+    }
+}
+
+// Attach the slot before timing selection so an extension-store lock wait counts as preparation.
+type PendingPreparation = std::sync::OnceLock<DeferredPreparation>;
+
+struct DeferredPreparation {
+    id: Uuid,
+    timing: StepPreparationTiming,
+    available: Instant,
+}
+
+impl DeferredPreparation {
+    fn summary(&self, selected: Instant, finished: Instant) -> (u64, [u64; 4]) {
+        // Include the same retention work as a regular capture, excluding only
+        // the interval during which the prepared candidate was awaiting selection.
+        let deferred = selected.duration_since(self.available);
+        (
+            deferred.as_micros() as u64,
+            self.timing.offsets(finished - deferred),
+        )
+    }
+}
+
+// The two branches overlap. All offsets share one monotonic origin.
+struct StepPreparationTiming {
+    started: Instant,
+    instructions: Instant,
+    tools: Instant,
+    joined: Instant,
+}
+
+impl StepPreparationTiming {
+    fn offsets(&self, end: Instant) -> [u64; 4] {
+        [self.instructions, self.tools, self.joined, end]
+            .map(|at| at.duration_since(self.started).as_micros() as u64)
+    }
+}
+
 pub(crate) const INITIAL_SUBMIT_ID: &str = "";
 pub(crate) const SUBMISSION_CHANNEL_CAPACITY: usize = 512;
+// Allow short bursts, but avoid queuing a large status on every poll for a stalled client.
+const MCP_PROGRESS_BACKLOG_LIMIT: usize = 8;
 const CYBER_VERIFY_URL: &str = "https://chatgpt.com/cyber";
 const CYBER_SAFETY_URL: &str = "https://developers.openai.com/codex/concepts/cyber-safety";
 
@@ -653,6 +743,23 @@ pub(crate) fn assign_missing_item_id(
         && let Some(prefix) = item.id_prefix()
     {
         item.set_id(Some(context_ids.next_item(prefix)));
+    }
+}
+
+fn apply_mcp_argument_policy(
+    features: &ManagedFeatures,
+    event: &EventMsg,
+    metadata: &mut Option<RolloutEventMetadata>,
+) {
+    if let EventMsg::ItemCompleted(ItemCompletedEvent {
+        item: TurnItem::McpToolCall(_),
+        ..
+    }) = event
+    {
+        let preserve = !features.enabled(Feature::TruncateMcpArguments);
+        if preserve || metadata.is_some() {
+            metadata.get_or_insert_default().persist_full_mcp_arguments = preserve;
+        }
     }
 }
 
@@ -860,7 +967,7 @@ impl Session {
         let environment_selections =
             TurnEnvironmentSelection::select_all(environment_requests, &selected_capability_roots);
         // Enforce snapshot-only instructions for both managed and inline isolated sessions.
-        let instructions = if isolation == codex_extension_api::SessionIsolation::Isolated {
+        let instructions = if isolation != codex_extension_api::SessionIsolation::Inherit {
             SessionInstructions {
                 user: instructions.user,
                 thread: instructions.thread,
@@ -870,7 +977,7 @@ impl Session {
         } else {
             instructions
         };
-        let exec_policy = if isolation == codex_extension_api::SessionIsolation::Isolated {
+        let exec_policy = if isolation != codex_extension_api::SessionIsolation::Inherit {
             let source_requirements = config
                 .config_layer_stack
                 .requirements()
@@ -927,6 +1034,32 @@ impl Session {
             allow_provider_model_fallback,
         )
         .await?;
+        // A side fork can inherit Persistent from either the parent or the server config.
+        // Leave the effort unset so the resolved model supplies its default, if any.
+        if matches!(&conversation_history, InitialHistory::Forked(_))
+            && thread_source.as_ref().map(ThreadSource::as_str) == Some(ThreadSource::TUI_SIDE_CHAT)
+            && matches!(
+                config.model_reasoning_effort,
+                None | Some(ReasoningEffortConfig::Persistent)
+            )
+        {
+            let config = Arc::make_mut(&mut config);
+            config.model_reasoning_effort = None;
+            if model_info.default_reasoning_level == Some(ReasoningEffortConfig::Persistent) {
+                // Prefer Medium when available, otherwise follow the catalog's order.
+                let alternative = model_info
+                    .supported_reasoning_levels
+                    .iter()
+                    .filter(|preset| preset.effort != ReasoningEffortConfig::Persistent)
+                    .min_by_key(|preset| preset.effort != ReasoningEffortConfig::Medium)
+                    .ok_or_else(|| {
+                        CodexErr::InvalidRequest(format!(
+                            "Model {model} has no non-persistent reasoning effort for side chats."
+                        ))
+                    })?;
+                config.model_reasoning_effort = Some(alternative.effort.clone());
+            }
+        }
         let requested_approvals_reviewer = config
             .requested_approvals_reviewer
             .unwrap_or(config.approvals_reviewer);
@@ -984,28 +1117,24 @@ impl Session {
         }
 
         let auth = auth_manager.auth_cached();
-        // Forked subagents keep their parent's activation with the copied history.
-        // Fresh children restore configured preferences before applying startup defaults.
-        let inherits_token_budget = matches!(&conversation_history, InitialHistory::Forked(_))
-            && config.token_budget_startup_config.is_some();
-        if !inherits_token_budget {
-            Arc::make_mut(&mut config)
-                .prepare_token_budget_for_startup()
-                .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
-            // Resolve activation for this runtime, including when resuming saved history.
-            token_budget::apply_experimental_context(
-                Arc::make_mut(&mut config),
-                auth.as_ref(),
-                &model_info,
-            )?;
-            token_budget::apply_model_defaults(Arc::make_mut(&mut config), &model_info);
+        let startup_config = Arc::make_mut(&mut config);
+        startup_config
+            .prepare_token_budget_for_startup()
+            .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
+        token_budget::apply_experimental_context(startup_config, auth.as_ref(), &model_info)?;
+        // Keep the starting model's defaults out of the configuration used to build later turns.
+        let turn_defaults = Arc::clone(&config);
+        if let Some(budget) = token_budget::model_defaults(&config, &model_info) {
+            token_budget::apply_model_defaults(Arc::make_mut(&mut config), budget);
         }
         let configured_config = Arc::clone(&config);
         let inherited =
             resolve_multi_agent_version(&conversation_history, inherited_multi_agent_version);
         // The feature selects the shared runtime. A fresh root's first turn selects
         // its tool version, which may differ from the startup model's preference.
-        let multi_agent_version = if inherited.is_none()
+        let multi_agent_version = if isolation == codex_extension_api::SessionIsolation::Explicit {
+            Some(MultiAgentVersion::Disabled)
+        } else if inherited.is_none()
             && !session_source.is_non_root_agent()
             && config.features.enabled(Feature::MultiAgentV2)
         {
@@ -1133,7 +1262,7 @@ impl Session {
                 "host-selected Guardian inference context is not initialized".to_string(),
             ));
         }
-        let session_configuration = SessionConfiguration {
+        let mut session_configuration = SessionConfiguration {
             turn_extension_init,
             provider: provider_auth.model_provider(config.model_provider.clone()),
             step_settings: Arc::new(StepSettings {
@@ -1147,7 +1276,7 @@ impl Session {
                 approval_policy: config.permissions.approval_policy.clone(),
                 approvals_reviewer: config.approvals_reviewer,
             }),
-            environments: environment_selections.clone(),
+            environments: environment_selections,
             model_info_overrides: config.to_models_manager_config().into(),
             developer_instructions: config.developer_instructions.clone(),
             base_instructions,
@@ -1163,7 +1292,7 @@ impl Session {
             thread_name: None,
             disabled_plugin_ids,
             guardian_retention: config.guardian_retention_policy(),
-            original_config_do_not_use: Arc::clone(&config),
+            original_config_do_not_use: turn_defaults,
             metrics_service_name,
             app_server_client_name: None,
             app_server_client_version: None,
@@ -1178,6 +1307,25 @@ impl Session {
             dynamic_tools: Arc::from(dynamic_tools),
             user_shell_override,
         };
+        if matches!(conversation_history, InitialHistory::Resumed(_))
+            && let Some(captured) = &inherited_environments
+        {
+            // A reloaded worker can keep FromThread only if it still infers the saved grant.
+            let defaults = session_configuration.environment_defaults();
+            for slot in &mut session_configuration.environments {
+                if slot.config == EnvironmentConfigState::FromThread
+                    && let Some(bound) = captured.get(&slot.environment_id)
+                    && bound.inherited_offline()
+                    && bound.selection().config
+                        != EnvironmentConfigState::Ready(defaults.for_selection(slot))
+                {
+                    slot.config = EnvironmentConfigState::Failed(
+                        "Resumed thread defaults differ from the verified grant.".into(),
+                    );
+                }
+            }
+        }
+        let environment_selections = session_configuration.environments.clone();
         session_configuration
             .validate(&environment_selections)
             .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
@@ -1273,7 +1421,7 @@ impl Session {
 
         if let Some(startup) = startup {
             let _ = startup.io.set(io.clone());
-            startup.persistence.lock().await.commit();
+            startup.take_persistence().await.commit();
         }
         // A required MCP server must not block startup waiting for form input.
         if enable_full_access_form_input {
@@ -1820,14 +1968,11 @@ impl Session {
         state.get_total_token_usage()
     }
 
-    pub(crate) async fn auto_compact_window_snapshot(&self) -> AutoCompactWindowSnapshot {
-        let state = self.state.lock().await;
-        state.auto_compact_window_snapshot()
-    }
-
     pub(crate) async fn estimated_tokens_since_last_usage(&self) -> i64 {
         let state = self.state.lock().await;
-        state.history.estimated_tokens_since_last_usage()
+        state
+            .history
+            .estimated_tokens_since_last_usage(/*use_file_image_dimensions*/ false)
     }
 
     pub(crate) async fn total_token_usage(&self) -> Option<TokenUsage> {
@@ -1863,6 +2008,18 @@ impl Session {
         BaseInstructions {
             text: state.session_configuration.base_instructions.clone(),
             provenance: state.base_instructions_provenance.clone(),
+        }
+    }
+
+    /// Incremental windows carry both instructions and tool declarations in history.
+    pub(crate) async fn top_level_instructions(
+        &self,
+        step: &StepContext,
+    ) -> Option<BaseInstructions> {
+        if self.current_window_uses_incremental_tools(step).await {
+            None
+        } else {
+            Some(self.get_prompt_base_instructions().await)
         }
     }
 
@@ -2196,6 +2353,15 @@ impl Session {
                 HistoryReplacement::Reset,
             );
             state.history.restored_through_sequence = state.history.input_sequence();
+            if !self.services.executed_tool_calls.captures_result_bodies() {
+                // Partial output advances the history checkpoint even if the sample failed.
+                let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
+                let recipient =
+                    (!hosted).then_some(turn_context.turn_metadata_state.agent_name.as_str());
+                let mut pending = Arc::<crate::turn_metadata::PendingReports>::default();
+                pending.record_unknown(state.history.annotated_items(), recipient);
+                state.pending_reports = pending;
+            }
             state
                 .history
                 .restore_rejected_audio_file_ids(rejected_audio_file_ids);
@@ -2331,18 +2497,13 @@ impl Session {
             credential_masking_warning,
         ) = {
             let mut state = self.state.lock().await;
-            let mut updated =
-                match self.apply_session_settings(&state.session_configuration, &updates) {
-                    Ok(updated) => updated,
-                    Err(err) => {
-                        warn!("rejected session settings update: {err}");
-                        return Err(err);
-                    }
-                };
-
-            if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
-                model_catalog_settings::normalize(&mut updated.step_settings, &catalog);
-            }
+            let updated = match self.prepare_settings(&state.session_configuration, &updates) {
+                Ok(updated) => updated,
+                Err(err) => {
+                    warn!("rejected session settings update: {err}");
+                    return Err(err);
+                }
+            };
 
             if !should_commit(&state.session_configuration, &updated) {
                 return Ok(None);
@@ -2459,17 +2620,27 @@ impl Session {
         Ok(Some(commit))
     }
 
+    fn prepare_settings(
+        &self,
+        current: &SessionConfiguration,
+        updates: &SessionSettingsUpdate,
+    ) -> ConstraintResult<SessionConfiguration> {
+        let mut candidate = self.apply_session_settings(current, updates)?;
+        if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
+            model_catalog_settings::normalize(&mut candidate.step_settings, &catalog);
+        }
+        Ok(candidate)
+    }
+
     pub(crate) async fn preview_settings(
         &self,
         updates: &SessionSettingsUpdate,
     ) -> ConstraintResult<ThreadConfigSnapshot> {
         let configuration = {
             let state = self.state.lock().await;
-            self.apply_session_settings(&state.session_configuration, updates)?
+            self.prepare_settings(&state.session_configuration, updates)?
         };
-        Ok(self
-            .effective_thread_config_snapshot(&configuration, configuration.environments.clone())
-            .await)
+        Ok(configuration.thread_config_snapshot(configuration.environments.clone()))
     }
 
     pub(crate) async fn selected_model_info(&self) -> Arc<ModelInfo> {
@@ -2699,11 +2870,16 @@ impl Session {
     }
 
     pub(crate) async fn refresh_hooks(&self, mut config: Arc<Config>) {
+        // Explicit sessions keep the managed hooks admitted at startup until shutdown.
+        if self.isolation == codex_extension_api::SessionIsolation::Explicit {
+            return;
+        }
         loop {
             let disabled_plugin_ids = self.state.lock().await.active_disabled_plugin_ids.clone();
             let environments = self.services.turn_environments.snapshot().await;
             let hooks_config = build_hooks_config(
                 config.as_ref(),
+                self.isolation,
                 self.services.plugins_manager.as_ref(),
                 environments.single_local_environment(),
                 &disabled_plugin_ids,
@@ -2871,16 +3047,9 @@ impl Session {
             .trusted_guardian_reviewer
     }
 
-    pub(crate) async fn emit_turn_started(&self, turn_context: &TurnContext, task_kind: TaskKind) {
-        if turn_context
-            .extension_data
-            .get::<crate::tasks::HostTurnStarted>()
-            .is_some()
-        {
-            return;
-        }
+    pub(crate) async fn emit_turn_started(&self, turn_context: &TurnContext, turn_kind: TurnKind) {
         let event = TurnStartedEvent {
-            turn_attribution: (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
+            turn_attribution: (turn_kind == TurnKind::Regular).then(|| turn_context.attribution()),
             turn_id: turn_context.sub_id.clone(),
             client_turn_id: turn_context.client_turn_id.clone(),
             root_turn_id: Some(turn_context.root_turn_id()),
@@ -2893,8 +3062,22 @@ impl Session {
             .await;
     }
 
-    /// Persist the event to rollout and send it to clients.
+    /// Persist durable events to rollout and send events to clients.
     pub(crate) async fn send_event(&self, turn_context: &TurnContext, msg: EventMsg) {
+        if let EventMsg::McpToolCallProgress(mut progress) = msg {
+            if self.tx_event.len() >= MCP_PROGRESS_BACKLOG_LIMIT {
+                return;
+            }
+            // Progress is transient. Polling must not wait on history writes.
+            // Inline review forwards the delegate's tool items under the parent turn.
+            progress.turn_id.clone_from(&turn_context.sub_id);
+            self.deliver_event_raw(Event {
+                id: turn_context.sub_id.clone(),
+                msg: EventMsg::McpToolCallProgress(progress),
+            })
+            .await;
+            return;
+        }
         crate::agent::turn_metrics::record_terminal_event(turn_context, &msg);
         if let Some((item_id, started_at_ms)) = msg.guardian_command_start() {
             // The client can see the command before execution. Keep its first start
@@ -2904,7 +3087,7 @@ impl Session {
                 .record_item_started(item_id.to_owned(), started_at_ms)
                 .await;
         }
-        let metadata = if let EventMsg::TurnComplete(completed) = &msg
+        let mut metadata = if let EventMsg::TurnComplete(completed) = &msg
             && completed.error.is_some()
             && let Some(rejected) = turn_context.extension_data.remove::<RejectedAudioFileIds>()
         {
@@ -2916,10 +3099,12 @@ impl Session {
                 .extend_rejected_audio_file_ids(file_ids.iter().cloned());
             Some(RolloutEventMetadata {
                 rejected_audio_file_ids: file_ids,
+                ..Default::default()
             })
         } else {
             None
         };
+        apply_mcp_argument_policy(&turn_context.config.features, &msg, &mut metadata);
         if let EventMsg::Error(error) = &msg
             && error
                 .codex_error_info
@@ -3068,6 +3253,15 @@ impl Session {
         if !is_final(&status) {
             return;
         }
+        // A standalone compaction completes a turn without answering the parent.
+        if matches!(status, AgentStatus::Completed(_))
+            && turn_context
+                .extension_data
+                .get::<StandaloneCompaction>()
+                .is_some()
+        {
+            return;
+        }
 
         let outcome = AgentTurnOutcome {
             thread_id: self.thread_id,
@@ -3083,11 +3277,19 @@ impl Session {
         };
         let host_outcome = if notify_native_parent {
             let host_outcome = reporter.is_some().then(|| outcome.clone());
+            let sampling = &turn_context.turn_metadata_state.sampling;
+            let completed_response_id = match (&outcome.status, turn_context.multi_agent_version) {
+                (AgentStatus::Completed(_), MultiAgentVersion::V2) => {
+                    sampling.completed_response_id()
+                }
+                _ => None,
+            };
             self.services
                 .agent_control
                 .turn_finished(
                     outcome,
                     turn_context.multi_agent_version,
+                    completed_response_id,
                     &self.services.rollout_thread_trace,
                 )
                 .await;
@@ -3111,7 +3313,7 @@ impl Session {
                         .register_handoff_stream_item(
                             item.id.clone(),
                             item.phase.clone(),
-                            agent_message_text(item),
+                            item.source_text(),
                         )
                         .await;
                 }
@@ -3192,9 +3394,14 @@ impl Session {
         metadata: Option<RolloutEventMetadata>,
         at_publication: impl FnOnce() -> T,
     ) -> T {
-        let flush_guardian_completion = persist
-            && matches!(event.msg, EventMsg::TurnComplete(_))
-            && self.is_private_guardian_reviewer().await;
+        let private_completion = match &event.msg {
+            EventMsg::TurnComplete(completion)
+                if persist && self.is_private_guardian_reviewer().await =>
+            {
+                Some(completion)
+            }
+            _ => None,
+        };
         // Keep realtime reduction, canonical append, and delivery in the same order.
         // This lock must not acquire SessionState or ActiveTurn: event producers can
         // already hold those locks. Host presentation policies are synchronous.
@@ -3222,13 +3429,13 @@ impl Session {
             warn!("failed to persist realtime history: {error}");
         }
         // Persist the event into rollout storage; the store applies its persistence policy.
-        if persist {
-            let rollout_items = vec![RolloutItem::EventMsg {
-                event: event.msg.clone(),
-                metadata,
-            }];
-            self.persist_rollout_items(&rollout_items).await;
-        }
+        let appended = persist
+            && self
+                .persist_rollout_items(&[RolloutItem::EventMsg {
+                    event: event.msg.clone(),
+                    metadata,
+                }])
+                .await;
         self.services
             .rollout_thread_trace
             .record_protocol_event(&event.msg);
@@ -3237,10 +3444,47 @@ impl Session {
         {
             warn!("failed to persist realtime history: {error}");
         }
-        // Save the completed review and its terminal event together before the parent sees
-        // the decision. Turn completion skips its separate before/after barriers for this case.
-        if flush_guardian_completion && let Err(err) = self.flush_rollout().await {
-            warn!("failed to flush completed Guardian review: {err}");
+        if let Some(completion) = private_completion
+            && let Some(thread) = self.live_thread()
+        {
+            let started = std::time::Instant::now();
+            // Bound the wait for queue space, including any deferred metadata. Dropping
+            // the request before flushing leaves accepted writes with the ordered writer.
+            const ADMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+            let (accepted, path) = if appended
+                && completion.error.is_none()
+                && !self.services.thread_store.as_any().is::<LocalThreadStore>()
+            {
+                match tokio::time::timeout(
+                    ADMISSION_TIMEOUT,
+                    thread.persist(PersistContext::PrivateGuardianCompletion),
+                )
+                .await
+                {
+                    Ok(Ok(())) => (true, "background_request_accepted"),
+                    Ok(Err(err)) => {
+                        warn!("failed to checkpoint completed Guardian review: {err}");
+                        (false, "fallback_flush")
+                    }
+                    Err(_) => (false, "timeout_flush"),
+                }
+            } else {
+                // A full local flush also applies deferred SQLite metadata on NFS.
+                (false, "flush")
+            };
+            if !accepted && let Err(err) = thread.flush().await {
+                warn!("failed to flush completed Guardian review: {err}");
+            }
+            let elapsed = started.elapsed();
+            tracing::Span::current().record("codex.turn.guardian_completion", path);
+            if let Some(metrics) = codex_otel::global() {
+                let _ = metrics.record_duration_seconds_with_description(
+                    "codex.guardian.completion_wait_seconds",
+                    "Time waiting for a private Guardian checkpoint or flush before delivery.",
+                    elapsed,
+                    &[("path", path)],
+                );
+            }
         }
         // Freeze timing after awaited preparation. Host predicates and observers
         // run in the caller, outside both the history and timing locks.
@@ -3319,6 +3563,7 @@ impl Session {
             item,
             /*content_token_count*/ None,
             /*user_input_extension_data*/ None,
+            /*rendering*/ None,
         )
         .await;
     }
@@ -3329,8 +3574,9 @@ impl Session {
         item: TurnItem,
         content_token_count: Option<u64>,
         user_input_extension_data: Option<&BTreeMap<String, Value>>,
+        rendering: Option<(&AgentMessageRenderer, &CancellationToken)>,
     ) {
-        let event = self
+        let mut event = self
             .prepare_item_completed(
                 turn_context,
                 item,
@@ -3338,6 +3584,15 @@ impl Session {
                 user_input_extension_data,
             )
             .await;
+        if let TurnItem::AgentMessage(message) = &mut event.item
+            && let Some((renderer, cancellation)) = rendering
+        {
+            message.rendering = cancellation
+                .run_until_cancelled((renderer.render)(message))
+                .await
+                .flatten()
+                .map(Arc::new);
+        }
         self.send_event(turn_context, EventMsg::ItemCompleted(event))
             .await;
     }
@@ -3411,19 +3666,19 @@ impl Session {
         let active = self.active_turn.lock().await;
         active
             .as_ref()
-            .and_then(|turn| turn.task.as_ref())
-            .filter(|task| task.turn_context.sub_id == sub_id)
-            .map(|task| Arc::clone(&task.turn_context))
+            .and_then(ActiveTurn::running)
+            .filter(|running| running.turn_context.sub_id == sub_id)
+            .map(|running| Arc::clone(&running.turn_context))
     }
 
     async fn active_turn_context_and_cancellation_token(
         &self,
     ) -> Option<(Arc<TurnContext>, CancellationToken)> {
         let active = self.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let running = active.as_ref()?.running()?;
         Some((
-            Arc::clone(&task.turn_context),
-            task.cancellation_token.child_token(),
+            Arc::clone(&running.turn_context),
+            running.cancellation_token.child_token(),
         ))
     }
 
@@ -3588,8 +3843,8 @@ impl Session {
         // throughout the request. A proposed command only needs the prompt's pause.
         let proposing_command = command_approval.is_some();
         let _execution_pause = (!proposing_command).then(pause_timeouts);
-        //  command-level approvals use `call_id`.
-        // `approval_id` identifies subcommand callbacks and stdin writes.
+        // Retries, managed approvals, subcommands and stdin writes use a
+        // separate callback ID while retaining the command's call ID.
         let effective_approval_id = approval_id.clone().unwrap_or_else(|| call_id.clone());
         let parsed_cmd = parse_command(&command);
         let proposed_network_policy_amendments = network_approval_context.as_ref().map(|context| {
@@ -3683,10 +3938,10 @@ impl Session {
             if let Some(binding) = turn_binding
                 && active
                     .as_ref()
-                    .and_then(|turn| turn.task.as_ref())
-                    .is_none_or(|task| {
+                    .and_then(ActiveTurn::running)
+                    .is_none_or(|running| {
                         binding == NetworkApprovalTurn::Originating
-                            && task.turn_context.sub_id != turn_context.sub_id
+                            && !running.turn_context.same_execution(turn_context)
                     })
             {
                 return ReviewDecision::Abort;
@@ -3704,6 +3959,7 @@ impl Session {
                             sender: tx_approve,
                             kind,
                             turn_id: turn_context.sub_id.clone(),
+                            execution: Arc::downgrade(&turn_context.extension_data),
                             command,
                         },
                         proposing_command.then(pause_timeouts),
@@ -3747,7 +4003,8 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         call_id: String,
-        changes: HashMap<PathBuf, FileChange>,
+        changes: HashMap<String, FileChange>,
+        environment_cwd: Option<codex_utils_path_uri::RegisteredPath>,
         reason: Option<String>,
         grant_root: Option<PathBuf>,
     ) -> ReviewDecision {
@@ -3767,6 +4024,7 @@ impl Session {
                             sender: tx_approve,
                             kind: ExecApprovalKind::Command,
                             turn_id: turn_context.sub_id.clone(),
+                            execution: Arc::downgrade(&turn_context.extension_data),
                             command: Default::default(),
                         },
                         /*timeout_pause*/ None,
@@ -3784,6 +4042,7 @@ impl Session {
             turn_id: turn_context.sub_id.clone(),
             started_at_ms: now_unix_timestamp_ms(),
             changes,
+            environment_cwd,
             reason,
             grant_root,
         });
@@ -4125,9 +4384,9 @@ impl Session {
     )> {
         let active = self.active_turn.lock().await;
         let active = active.as_ref()?;
-        let task = active.task.as_ref()?;
-        let turn_context = Arc::clone(&task.turn_context);
-        let settings = turn_context.next_step_settings.load_full();
+        let running = active.running()?;
+        let turn_context = Arc::clone(&running.turn_context);
+        let settings = turn_context.next_step_settings();
         let strict_auto_review = turn_context.strict_auto_review_enabled();
         let environments = self.services.turn_environments.snapshot_now();
         Some((turn_context, settings, environments, strict_auto_review))
@@ -4170,15 +4429,17 @@ impl Session {
         &self,
         approval_id: &str,
         expected_turn_id: Option<&str>,
-    ) -> Option<(PendingApproval, Option<String>)> {
+    ) -> Option<(PendingApproval, Option<Arc<TurnContext>>)> {
         let active = self.active_turn.lock().await;
         let turn = active.as_ref()?;
-        // A live Cancel interrupts the turn servicing the prompt, which can differ from its origin.
-        let turn_id = turn.task.as_ref().map(|task| &task.turn_context.sub_id);
         let pending = turn
             .take_pending_approval(approval_id, expected_turn_id)
             .await?;
-        Some((pending, turn_id.cloned()))
+        // A live Cancel interrupts the turn servicing the prompt, which can differ from its origin.
+        let serving = turn
+            .running()
+            .map(|running| Arc::clone(&running.turn_context));
+        Some((pending, serving))
     }
 
     pub async fn notify_approval(&self, approval_id: &str, decision: ReviewDecision) {
@@ -4287,38 +4548,22 @@ impl Session {
     fn response_item_from_user_input_with_image_positions(
         input: &[ResolvedUserInput],
     ) -> (ResponseItem, HashMap<usize, usize>) {
-        let (message, image_positions) =
+        let (message, mapping) =
             ResolvedUserInput::into_message(input, LocalImagePreparation::Defer);
         let mut item = ResponseItem::from(message);
         if let ResponseItem::Message {
-            content,
             internal_chat_message_metadata_passthrough,
             ..
         } = &mut item
         {
-            let content_item_kinds = content
-                .iter()
-                .map(|content| {
-                    ContentItemKind(
-                        match content {
-                            ContentItem::InputText { .. } | ContentItem::OutputText { .. } => {
-                                "user.text"
-                            }
-                            ContentItem::InputImage { .. } => "user.image",
-                            ContentItem::InputAudio { .. } => "user.audio",
-                        }
-                        .to_string(),
-                    )
-                })
-                .collect();
             *internal_chat_message_metadata_passthrough =
                 Some(InternalChatMessageMetadataPassthrough {
-                    content_item_kinds: Some(content_item_kinds),
-                    content_item_metadata: Some(vec![ContentItemMetadata::user(); content.len()]),
+                    content_item_kinds: Some(mapping.kinds),
+                    content_item_metadata: Some(mapping.sources),
                     ..Default::default()
                 });
         }
-        (item, image_positions)
+        (item, mapping.image_positions)
     }
 
     /// Appends to history, persists the prepared items, then notifies raw-item observers.
@@ -4354,7 +4599,7 @@ impl Session {
             model_info,
             items,
             image_preparations,
-            /*realtime*/ None,
+            /*durable*/ None,
             /*origin*/ None,
         )
         .await
@@ -4371,7 +4616,7 @@ impl Session {
         model_info: &ModelInfo,
         mut items: Vec<ResponseItemEnvelope>,
         image_preparations: Vec<ImagePreparationMetadata>,
-        realtime: Option<RealtimeRecord<'_>>,
+        durable: Option<DurableRecord<'_>>,
         origin: Option<InputOrigin>,
     ) -> std::io::Result<u64> {
         // Save the originating history budget for replay.
@@ -4395,7 +4640,7 @@ impl Session {
             .any(|envelope| crate::context_manager::is_user_turn_boundary(&envelope.item));
         // Prepare settings before publishing review evidence so there is no await
         // between recording the revision and handing the append to the session.
-        let prepare_before_recording = realtime.is_some() || self.preserve_review_writes;
+        let prepare_before_recording = durable.is_some() || self.preserve_review_writes;
         let mut early_guard = if prepare_before_recording
             && has_user_turn_boundary
             && self.reference_context_item().await.is_none()
@@ -4417,6 +4662,7 @@ impl Session {
             .map(|envelope| envelope.item.clone())
             .collect::<Vec<_>>();
         let mut review_write = None;
+        let mut pending_handoff = None;
         {
             let mut state = self.state.lock().await;
             let pending_orders = turn_context
@@ -4452,7 +4698,7 @@ impl Session {
                         });
                 }
             }
-            if let Some(RealtimeRecord::Handoff(prepared)) = &realtime {
+            if let Some(DurableRecord::RealtimeHandoff(prepared)) = durable {
                 let envelope = if let Some(cached) = &prepared.cached_envelope {
                     cached.clone()
                 } else {
@@ -4463,7 +4709,7 @@ impl Session {
                     };
                     envelope.clone()
                 };
-                let envelope = self
+                let (envelope, guard) = self
                     .record_realtime_handoff_input(
                         &mut state,
                         &turn_context.sub_id,
@@ -4473,9 +4719,10 @@ impl Session {
                         policy,
                     )
                     .await?;
+                pending_handoff = Some((prepared, guard));
                 response_items = vec![envelope.item.clone()];
                 items = vec![envelope];
-            } else if matches!(&realtime, Some(RealtimeRecord::Chunk)) {
+            } else if matches!(&durable, Some(DurableRecord::RealtimeChunk)) {
                 let [envelope] = items.as_slice() else {
                     return Err(std::io::Error::other(
                         "realtime chunk must contain one input",
@@ -4497,6 +4744,15 @@ impl Session {
                 let ((), token) = self.record_review_evidence(&mut state.history, |history| {
                     history.record_annotated_items(&mut items, policy);
                 });
+                // Injected mail bypasses native delivery, so it has no source response ID.
+                let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
+                if (hosted || turn_context.multi_agent_version.uses_v2_runtime())
+                    && !self.services.executed_tool_calls.captures_result_bodies()
+                {
+                    let recipient =
+                        (!hosted).then_some(turn_context.turn_metadata_state.agent_name.as_str());
+                    state.pending_reports.record_unknown(&items, recipient);
+                }
                 review_write = token;
             }
             if let Some(origin) = origin {
@@ -4522,9 +4778,10 @@ impl Session {
                     metadata: image,
                 });
         }
-        if let Some(RealtimeRecord::Handoff(prepared)) = &realtime {
-            self.finish_realtime_handoff(prepared, &items[0]).await;
-        } else if !matches!(&realtime, Some(RealtimeRecord::Chunk)) {
+        if let Some((prepared, guard)) = pending_handoff {
+            self.finish_realtime_handoff(prepared, &items[0], guard)
+                .await;
+        } else if !matches!(&durable, Some(DurableRecord::RealtimeChunk)) {
             let settings_guard = if !prepare_before_recording
                 && has_user_turn_boundary
                 && self.reference_context_item().await.is_none()
@@ -4594,7 +4851,7 @@ impl Session {
 
         self.commit_world_state(world_state_snapshot, world_state_item)
             .await;
-        Ok(Arc::new(world_state))
+        Ok(Self::share_step_context(step_context, world_state))
     }
 
     async fn commit_world_state(
@@ -4614,21 +4871,47 @@ impl Session {
         }
     }
 
-    /// Retains the step captured for execution.
+    /// Retains a selected candidate for the matching active turn, if any.
     pub(crate) async fn set_last_known_step_context(&self, step_context: &Arc<StepContext>) {
-        let turn_state = {
-            let active_turn = self.active_turn.lock().await;
-            active_turn.as_ref().and_then(|active_turn| {
-                active_turn
-                    .task
-                    .as_ref()
-                    .filter(|task| task.turn_context.sub_id == step_context.turn.sub_id)
-                    .map(|_| Arc::clone(&active_turn.turn_state))
-            })
-        };
+        self.retain_step_context(step_context, /*immediate*/ None)
+            .await;
+    }
+
+    async fn retain_step_context(
+        &self,
+        step_context: &Arc<StepContext>,
+        immediate: Option<(Uuid, &StepPreparationTiming)>,
+    ) {
+        let selected = Instant::now();
+        let turn_state = self.turn_state_for(&step_context.turn).await;
+        let retained = turn_state.is_some();
         if let Some(turn_state) = turn_state {
             turn_state.lock().await.last_known_step_context = Some(Arc::clone(step_context));
         }
+        let finished = Instant::now();
+        let (preparation_id, deferred_us, offsets) = if let Some((id, timing)) = immediate {
+            (id, None, timing.offsets(finished))
+        } else if let Some(slot) = step_context.extension_data.remove::<PendingPreparation>()
+            && let Some(pending) = slot.get()
+        {
+            let (delay, offsets) = pending.summary(selected, finished);
+            (pending.id, Some(delay), offsets)
+        } else {
+            return;
+        };
+        let [instructions_us, tools_us, joined_us, resumed_us] = offsets;
+        info!(
+            thread_id = %self.thread_id,
+            turn_id = %step_context.turn.sub_id,
+            %preparation_id,
+            retained,
+            instructions_us,
+            tools_us,
+            joined_us,
+            resumed_us,
+            deferred_us,
+            "step_preparation_us"
+        );
     }
 
     /// Captures one request-scoped view of dynamic state and retains it for the active turn.
@@ -4658,15 +4941,18 @@ impl Session {
         required_servers: &[String],
         required_plugins: &HashSet<String>,
     ) -> CodexResult<Arc<StepContext>> {
-        let step_context = self
+        let preparation_id = PreparationId::reserve(&turn_context);
+        let (step_context, timing) = self
             .capture_step_context_inner(
                 turn_context,
                 cancellation_token,
                 required_servers,
                 required_plugins,
+                preparation_id,
             )
             .await?;
-        self.set_last_known_step_context(&step_context).await;
+        self.retain_step_context(&step_context, preparation_id.map(|id| (id, &timing)))
+            .await;
         Ok(step_context)
     }
 
@@ -4677,13 +4963,55 @@ impl Session {
         turn_context: Arc<TurnContext>,
         cancellation_token: &CancellationToken,
     ) -> CodexResult<Arc<StepContext>> {
-        self.capture_step_context_inner(
+        self.capture_speculative_step_context_with_required_mcp_servers(
             turn_context,
             cancellation_token,
             /*required_servers*/ &[],
             /*required_plugins*/ &HashSet::new(),
         )
         .await
+    }
+
+    async fn capture_speculative_step_context_with_required_mcp_servers(
+        self: &Arc<Self>,
+        turn_context: Arc<TurnContext>,
+        cancellation_token: &CancellationToken,
+        required_servers: &[String],
+        required_plugins: &HashSet<String>,
+    ) -> CodexResult<Arc<StepContext>> {
+        let preparation_id = PreparationId::reserve(&turn_context);
+        let (step, timing) = self
+            .capture_step_context_inner(
+                turn_context,
+                cancellation_token,
+                required_servers,
+                required_plugins,
+                preparation_id,
+            )
+            .await?;
+        if let Some(id) = preparation_id {
+            // A window reset can use the candidate without retaining it for a model request.
+            let slot = step.extension_data.get_or_init(PendingPreparation::new);
+            let [instructions_us, tools_us, joined_us, prepared_us] =
+                timing.offsets(Instant::now());
+            info!(
+                thread_id = %self.thread_id,
+                turn_id = %step.turn.sub_id,
+                preparation_id = %id,
+                instructions_us,
+                tools_us,
+                joined_us,
+                prepared_us,
+                "candidate_preparation_us"
+            );
+            slot.get_or_init(|| DeferredPreparation {
+                id,
+                timing,
+                // A synchronous log write is still preparation, not selection delay.
+                available: Instant::now(),
+            });
+        }
+        Ok(step)
     }
 
     fn inherits_root_service_tier(&self, turn_context: &TurnContext) -> bool {
@@ -4705,29 +5033,33 @@ impl Session {
         }
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "step settings and environments require active_turn then state; cloud snapshots require the catalog publication lock"
+    #[tracing::instrument(
+        name = "step_context.capture",
+        level = "info",
+        skip_all,
+        fields(
+            thread_id = %self.thread_id,
+            turn_id = %turn_context.sub_id,
+            preparation_id = preparation_id.map(tracing::field::display)
+        )
     )]
-    #[tracing::instrument(name = "step_context.capture", level = "info", skip_all)]
     async fn capture_step_context_inner(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
         cancellation_token: &CancellationToken,
         required_servers: &[String],
         required_plugins: &HashSet<String>,
-    ) -> CodexResult<Arc<StepContext>> {
+        preparation_id: Option<Uuid>,
+    ) -> CodexResult<(Arc<StepContext>, StepPreparationTiming)> {
         // Read the step's model and record its environments together so an update cannot split them.
         // Match apply_turn_settings and activate_turn_environments: active_turn before state.
         // Wait for executor startup below, after releasing both locks.
         let (mut settings, active_collaboration_mode, environments, inherited_environments) = {
-            let _active = self
-                .active_turn
-                .lock()
+            let (_active, state) = self
+                .lock_active_with(&self.state)
                 .or_cancel(cancellation_token)
                 .await?;
-            let state = self.state.lock().or_cancel(cancellation_token).await?;
-            let settings = turn_context.next_step_settings.load_full();
+            let settings = turn_context.next_step_settings();
             let active_collaboration_mode =
                 settings.active_collaboration_mode(state.history.reference_context_item_ref());
             (
@@ -4758,6 +5090,20 @@ impl Session {
                 settings = Arc::new(inherited_settings);
             }
         }
+        if self.isolation == codex_extension_api::SessionIsolation::Explicit {
+            // Drop catalog prompts on the captured step without changing shared model or approval policy.
+            let step = Arc::make_mut(&mut settings);
+            let model = Arc::make_mut(&mut step.model_info);
+            model.model_messages = Some(ModelMessages {
+                instructions_template: turn_context
+                    .config
+                    .base_instructions
+                    .as_deref()
+                    .map(Into::into),
+                persistent_instructions: Some("".into()),
+                ..Default::default()
+            });
+        }
         let dynamic_tools = self.dynamic_tools().await;
         let token_budget = token_budget::resolve_token_budget(
             turn_context.configured_token_budget.as_ref(),
@@ -4765,9 +5111,36 @@ impl Session {
             settings.model_info.as_ref(),
         );
         let session_telemetry = settings.telemetry(&turn_context.session_telemetry);
-        let environments = environments.or_cancel(cancellation_token).await?;
-        let inherited_environments = inherited_environments.unwrap_or_else(|| environments.clone());
+        // Use one policy for the prompt, tool descriptions and calls made by this step.
+        let mut environments = environments.or_cancel(cancellation_token).await?;
+        environments.status_mode = if turn_context
+            .config
+            .features
+            .enabled(Feature::TruthfulEnvironmentStatus)
+        {
+            EnvironmentStatusMode::OnUse
+        } else {
+            EnvironmentStatusMode::Inline
+        };
+        let mapping = &self.services.model_id_mapping;
+        let parent_names = environments
+            .environment_names(mapping)
+            .or_cancel(cancellation_token)
+            .await??;
+        let child_only = if parent_names.is_assigned()
+            && let Some(child) = &inherited_environments
+        {
+            let mut pairs = child
+                .environment_ids(mapping)
+                .or_cancel(cancellation_token)
+                .await??;
+            pairs.retain(|pair| !parent_names.can_name(pair.registered().as_str()));
+            pairs
+        } else {
+            Vec::new()
+        };
         // Keep both preparation futures off caller stacks while they are live together.
+        let started = Instant::now();
         let load_agents_md = Box::pin(async {
             let (loaded_agents_md, warnings) = self
                 .services
@@ -4776,7 +5149,7 @@ impl Session {
                 .or_cancel(cancellation_token)
                 .await?;
             self.emit_instruction_warnings(warnings).await;
-            loaded_agents_md
+            loaded_agents_md.map(|docs| (docs, Instant::now()))
         });
         let prepare_tools = Box::pin(async {
             let selected_capability_roots = self
@@ -4812,28 +5185,41 @@ impl Session {
             }
             let extension_data =
                 codex_extension_api::ExtensionData::new(turn_context.sub_id.clone());
-            extension_data.insert(extension_metrics::from_session_telemetry(
-                session_telemetry.clone(),
-            ));
+            if turn_context.config.include_environment_context
+                && let Some(local) = environments.local()
+            {
+                extension_data.insert(codex_extension_api::LocalEnvironmentName(
+                    local.selection.environment_id.clone(),
+                ));
+            }
+            if session_telemetry.metrics_enabled() {
+                extension_data.insert(extension_metrics::from_session_telemetry(
+                    session_telemetry.clone(),
+                ));
+            }
             extension_data.insert_arc(Arc::clone(&settings.model_info.model));
+            extension_data.insert_arc(Arc::clone(&turn_context.config));
             extension_data.insert(Arc::clone(&dynamic_tools));
             // Standalone and hosted search must use the same turn-scoped permission mode.
             extension_data.insert(turn_context.config.web_search_mode.value());
-            if turn_context.config.use_search_mcp == Some(true) {
-                extension_data.insert(codex_api::SearchMcpSettings {
-                    allowed_domains: turn_context
-                        .config
-                        .web_search_config
-                        .as_ref()
-                        .and_then(|search| search.filters.as_ref())
-                        .and_then(|filters| filters.allowed_domains.clone()),
-                    ephemeral: turn_context.config.ephemeral,
-                });
+            if let Some(catalog) = turn_context
+                .extension_data
+                .get::<codex_utils_plugins::PluginIndex>()
+            {
+                extension_data.insert_arc(catalog);
             }
             extension_data.insert_arc(
                 self.host_skills_for_step(&turn_context, &environments)
                     .await,
             );
+            if crate::skills::pathless_host_skills_enabled(&turn_context, &settings.model_info)
+                || turn_context
+                    .config
+                    .features
+                    .enabled(Feature::HostSkillsRead)
+            {
+                extension_data.insert(self.host_skill_reads(&turn_context, &environments));
+            }
             if settings.model_info.compress_skill_paths.unwrap_or_else(|| {
                 turn_context
                     .config
@@ -4850,6 +5236,9 @@ impl Session {
                         .config
                         .features
                         .enabled(Feature::SkillCatalogDeltas)
+                        || turn_context
+                            .config
+                            .uses_grouped_skill_catalog(&settings.model_info)
                     {
                         extension_data.insert(grants);
                     }
@@ -4890,6 +5279,14 @@ impl Session {
                 extension_data.insert(messages.clone());
             }
             let captured_executor_discovery_v2 = executor_capability_discovery_v2.as_deref();
+            // Let Apps list skills and plugins during warmup without serializing
+            // the parallel read of project instructions behind the first tool list.
+            if turn_context.sub_id == INITIAL_SUBMIT_ID {
+                self.services
+                    .mcp_runtime
+                    .wait_for_initial_apps_inventory()
+                    .await;
+            }
             let catalogs = self.lock_cloud_catalogs().await;
             let (mcp, prepared_recommendations) = tokio::join!(
                 // MCP refresh can be large; keep it off the sampling request's stack.
@@ -4902,7 +5299,9 @@ impl Session {
                     required_plugins,
                 )),
                 async {
-                    if tool_suggest_enabled(&turn_context) {
+                    if self.isolation != codex_extension_api::SessionIsolation::Explicit
+                        && tool_suggest_enabled(&turn_context)
+                    {
                         Some(PreparedToolRecommendations::load(self, &turn_context).await)
                     } else {
                         None
@@ -4914,7 +5313,7 @@ impl Session {
             let mut plugin_config = turn_context.config.as_ref().clone();
             plugin_config.plugins = mcp.config().plugins.clone();
             plugin_config.config_layer_stack = mcp.config().config_layer_stack.clone();
-            extension_data.insert(selected_capability_roots);
+            let file_systems = crate::mcp::selected_root_file_systems(&selected_capability_roots);
             let selected_environments = environments.all_selections();
             let select_plugins = |discovery, discovery_v2| {
                 self.services.mcp_manager.selected_plugins_for_step(
@@ -4927,6 +5326,7 @@ impl Session {
                         discovery,
                         discovery_v2,
                     )
+                    .with_selected_root_file_systems(&file_systems)
                     .with_session_source(&turn_context.session_source)
                     .with_selected_environments(&selected_environments),
                     &mcp.config().plugins,
@@ -4956,6 +5356,7 @@ impl Session {
                 } else {
                     None
                 };
+            extension_data.insert(selected_capability_roots);
             let executor_hook_sources = crate::hook_runtime::prepare_executor_hook_sources(
                 &mcp,
                 session_plugins.as_ref().unwrap_or(&selected_plugins),
@@ -5012,23 +5413,39 @@ impl Session {
                 &dynamic_tools,
             )
             .await?;
-            Ok::<_, CodexErr>((executor_hook_sources, mcp, tool_router, extension_data))
+            Ok::<_, CodexErr>((
+                executor_hook_sources,
+                mcp,
+                tool_router,
+                extension_data,
+                Instant::now(),
+            ))
         });
         // Tool discovery can stall behind the same instruction read. Only instruction errors
         // can short-circuit so tool failures and cancellation still allow warnings to be delivered.
-        let (loaded_agents_md, prepared_tools) = tokio::try_join!(
+        let ((loaded_agents_md, instructions), prepared_tools) = tokio::try_join!(
             load_agents_md,
             prepare_tools.or_cancel(cancellation_token).map(Ok),
         )?;
+        let joined = Instant::now();
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
         }
-        let (executor_hook_sources, mcp, tool_router, extension_data) = prepared_tools??;
-        Ok(Arc::new(StepContext {
+        let (executor_hook_sources, mcp, tool_router, extension_data, tools) = prepared_tools??;
+        // Tool preparation sees only the parent. A spawn can also name child-only bindings.
+        let environment_names = match parent_names {
+            EnvironmentNames::Assigned(parent) if !child_only.is_empty() => {
+                EnvironmentNames::Assigned(parent.iter().cloned().chain(child_only).collect())
+            }
+            names => names,
+        };
+        let inherited_environments = inherited_environments.unwrap_or_else(|| environments.clone());
+        let step = Arc::new(StepContext {
             active_collaboration_mode,
             sampled_through_sequence: None,
             native_realtime_origin: Default::default(),
             worker_self_stop: None,
+            source_response_id: Default::default(),
             serving_assessment: None,
             guardian_probe: None,
             hook_rewrote_input: false,
@@ -5045,12 +5462,24 @@ impl Session {
             turn: turn_context,
             extension_data: Arc::new(extension_data),
             environments,
+            environment_names,
             inherited_environments,
             executor_hook_sources,
             mcp,
             tool_router,
             loaded_agents_md,
-        }))
+            renderer: None,
+        });
+        if let Some(id) = preparation_id {
+            step.extension_data.insert(PreparationId(id));
+        }
+        let timing = StepPreparationTiming {
+            started,
+            instructions,
+            tools,
+            joined,
+        };
+        Ok((step, timing))
     }
 
     /// Builds the same history item whether the recipient is live or has been evicted.
@@ -5058,7 +5487,13 @@ impl Session {
         communication: &crate::PendingAgentMessage,
         config: &Config,
     ) -> ResponseItem {
-        let mut response_item = communication.to_model_input_item();
+        Self::annotate_agent_message(communication.to_model_input_item(), config)
+    }
+
+    pub(crate) fn annotate_agent_message(
+        mut response_item: ResponseItem,
+        config: &Config,
+    ) -> ResponseItem {
         if let ResponseItem::AgentMessage {
             content,
             internal_chat_message_metadata_passthrough,
@@ -5135,6 +5570,12 @@ impl Session {
                 std::slice::from_mut(&mut response_item),
                 model_info.truncation_policy.into(),
             );
+            if !self.services.executed_tool_calls.captures_result_bodies()
+                && let Some(source) = &communication.predecessor
+            {
+                let sequence = state.history.input_sequence();
+                Arc::make_mut(&mut state.pending_reports).record(sequence, source.0.as_deref());
+            }
             // Both queued and batched agent mail can add instructions to a voice turn.
             InputOrigin::UNKNOWN.record(turn_context);
             // Record the item and its sender at the history write, before shutdown can cancel persistence.
@@ -5290,15 +5731,23 @@ impl Session {
             let complete_replacement =
                 matches!(&installation, CompactedHistoryInstallation::Complete(..));
             let replacement = match installation {
-                CompactedHistoryInstallation::AudioBudget {
-                    snapshot,
-                    turn_context,
-                    started_item,
-                } => {
+                CompactedHistoryInstallation::AudioBudget { snapshot, step } => {
                     if !state.history.same_audio_input(snapshot) {
                         return false;
                     }
                     let (window_number, window_ids) = state.advance_auto_compact_window();
+                    // Audio eviction retains the prompt, including its old window identity.
+                    if step.turn.config.history_notes().enabled() {
+                        items.retain(|entry| !TokenBudgetContext::is_window_hint(&entry.item));
+                        items.push(
+                            TokenBudgetContext::render_for_step(
+                                step,
+                                window_ids.clone(),
+                                Vec::new(),
+                            )
+                            .into(),
+                        );
+                    }
                     CompactedHistoryReplacement {
                         items,
                         world_state_baseline,
@@ -5311,7 +5760,7 @@ impl Session {
                             compaction_model_hash: None,
                             reviewer_compaction_hash: None,
                         },
-                        started_item: Some((turn_context, started_item)),
+                        started_item: None,
                     }
                 }
                 CompactedHistoryInstallation::Complete(metadata, _) => {
@@ -5391,7 +5840,7 @@ impl Session {
                     reviewer_compaction_hash: metadata.reviewer_compaction_hash,
                 },
             );
-            state.reasoning_effort_pin = ReasoningEffortPin::Compacted;
+            state.reasoning_effort_pin = ReasoningEffortPin::UseFirstRequest;
             state
                 .history
                 .set_world_state_baseline(world_state_baseline.clone());
@@ -5550,29 +5999,32 @@ impl Session {
         step_context: &StepContext,
         world_state: &WorldState,
     ) -> (Vec<WorldStateUpdate>, WorldStateSnapshot) {
-        let rendered = world_state.render_full_with_host_roster().await;
-        self.assemble_initial_context(step_context, rendered).await
+        let (prepared, snapshot) = self
+            .prepare_initial_context(step_context, world_state)
+            .await;
+        let ids = self.state.lock().await.auto_compact_window_ids().clone();
+        let (prefix, items) = prepared.render(step_context, ids);
+        let updates = prefix
+            .into_iter()
+            .map(WorldStateUpdate::prefix_item)
+            .chain(items.into_iter().map(WorldStateUpdate::item))
+            .collect();
+        (updates, snapshot)
     }
 
-    pub(crate) async fn assemble_initial_context(
+    pub(crate) async fn prepare_initial_context(
         &self,
         step_context: &StepContext,
-        (snapshot, updates): (WorldStateSnapshot, Vec<WorldStateUpdate>),
-    ) -> (Vec<WorldStateUpdate>, WorldStateSnapshot) {
+        world_state: &WorldState,
+    ) -> (PreparedInitialContext, WorldStateSnapshot) {
+        let (snapshot, updates) = world_state.render_full_with_host_roster().await;
         let turn_context = step_context.turn.as_ref();
         let mut developer_sections = Vec::<RenderedFragment>::with_capacity(8);
         let mut contextual_user_sections = Vec::<RenderedFragment>::with_capacity(2);
         let mut standalone_items = Vec::<ResponseItem>::new();
         let mut context_window_hints = Vec::new();
-        let (session_source, auto_compact_window_ids) = {
-            let state = self.state.lock().await;
-            (
-                state.session_configuration.session_source.clone(),
-                state.auto_compact_window_ids().clone(),
-            )
-        };
         let separate_guardian_developer_message =
-            crate::guardian::is_basic_session_source(&session_source);
+            crate::guardian::is_basic_session_source(&turn_context.session_source);
         // Keep the guardian policy prompt out of the aggregated developer bundle so it
         // stays isolated as its own top-level developer message for guardian subagents.
         if !separate_guardian_developer_message
@@ -5584,7 +6036,9 @@ impl Session {
         }
         let step_candidates = step_context.extension_data.get::<ToolSuggestCandidates>();
         // Prompt-only recommendations have no install handler to capture candidates for the step.
-        let prompt_only_candidates = if !tool_suggest_enabled(turn_context)
+        let prompt_only_candidates = if self.isolation
+            != codex_extension_api::SessionIsolation::Explicit
+            && !tool_suggest_enabled(turn_context)
             && turn_context
                 .config
                 .features
@@ -5614,6 +6068,7 @@ impl Session {
                 .contribute_thread_context(
                     &self.services.session_extension_data,
                     &self.services.thread_extension_data,
+                    &step_context.extension_data,
                 )
                 .await
             {
@@ -5643,20 +6098,12 @@ impl Session {
             }
         }
         // This is full-context metadata. Steady-state context diffs should not re-emit it.
-        if turn_context.config.features.enabled(Feature::TokenBudget)
-            && step_context
-                .settings
-                .model_info
-                .resolved_context_window()
-                .is_some()
-        {
-            // Keep the legacy bridge hint when native Notes is disabled. A failed
-            // native request must not fall back to the bridge.
-            if !turn_context
-                .config
-                .token_budget
-                .as_ref()
-                .is_some_and(|config| config.use_history_notes_extension)
+        let mut hints = if step_context.needs_window_identity() {
+            // Only legacy configurations use MCP hints. A failed native fetch never falls back.
+            let config = &turn_context.config;
+            if step_context.token_budget_enabled()
+                && !config.history_notes().notes
+                && config.tool_registry.notes == Default::default()
                 && let Some((text, source_tool_namespace)) = self
                     .services
                     .mcp_runtime
@@ -5687,23 +6134,17 @@ impl Session {
                         (!text.is_empty()).then_some((text, call.source_tool_namespace))
                     })
             {
-                context_window_hints.push(codex_context_fragments::AnnotatedContent::text(
+                context_window_hints.push(AnnotatedContent::text(
                     text,
                     ContentItemKind("notes.thread_hint".to_string()),
                     ContentItemMetadata::tool(source_tool_namespace.map(Into::into)),
                 ));
             }
-            standalone_items.push(
-                crate::context::TokenBudgetContext::new(
-                    session_source
-                        .get_agent_path()
-                        .unwrap_or_else(codex_protocol::AgentPath::root),
-                    auto_compact_window_ids,
-                    step_context.token_budget.as_ref(),
-                )
-                .render_with_hints(context_window_hints),
-            );
-        }
+            Some(context_window_hints)
+        } else {
+            None
+        };
+        let mut window_hint = None;
         let (mut prefix, context) = split_prefix_updates(updates);
         let mut items = Vec::with_capacity(4);
         let mut context = context.into_iter();
@@ -5772,6 +6213,13 @@ impl Session {
             ) {
                 items.push(developer_message);
             }
+            // The window hint is the first standalone item in the first fragment run.
+            if let Some(hints) = hints.take() {
+                window_hint = Some(PreparedWindowHint {
+                    index: items.len(),
+                    hints,
+                });
+            }
             items.append(&mut standalone_items);
             if let Some(initial_multi_agent_mode) = initial_multi_agent_mode
                 && let Some(message) =
@@ -5820,12 +6268,12 @@ impl Session {
         for item in prefix.iter_mut().chain(&mut items) {
             item.set_turn_id_if_missing(&turn_context.sub_id);
         }
-        let updates = prefix
-            .into_iter()
-            .map(WorldStateUpdate::prefix_item)
-            .chain(items.into_iter().map(WorldStateUpdate::item))
-            .collect();
-        (updates, snapshot)
+        let context = PreparedInitialContext {
+            prefix,
+            items,
+            window_hint,
+        };
+        (context, snapshot)
     }
 
     pub(crate) async fn persist_rollout_items(&self, items: &[RolloutItem]) -> bool {
@@ -5920,16 +6368,6 @@ impl Session {
             .is_none()
     }
 
-    pub(crate) async fn request_new_context_window(&self) {
-        let mut state = self.state.lock().await;
-        state.request_new_context_window();
-    }
-
-    pub(crate) async fn take_new_context_window_request(&self) -> bool {
-        let mut state = self.state.lock().await;
-        state.take_new_context_window_request()
-    }
-
     pub(crate) async fn start_new_context_window(
         &self,
         step_context: &StepContext,
@@ -5947,17 +6385,17 @@ impl Session {
         );
         crate::context::world_state::ActiveInputContext::from_history(&history)
             .retain(history.annotated_items(), &mut retained_client_items);
-        // Resolve the roster before allocating a new context window.
-        let rendered = world_state.render_full_with_host_roster().await;
+        let (prepared, world_state_snapshot) = self
+            .prepare_initial_context(step_context, &world_state)
+            .await;
         let (window_number, window_ids) = self.state.lock().await.start_new_context_window();
-        let (context_updates, world_state_snapshot) =
-            self.assemble_initial_context(step_context, rendered).await;
-        let context_items =
-            crate::context_manager::updates::merge_world_state_updates(context_updates)
-                .into_iter()
-                .map(ResponseItemEnvelope::new)
-                .chain(retained_client_items.into_values())
-                .collect();
+        let (prefix, context) = prepared.render(step_context, window_ids.clone());
+        let context_items = prefix
+            .into_iter()
+            .chain(context)
+            .map(ResponseItemEnvelope::new)
+            .chain(retained_client_items.into_values())
+            .collect();
         let turn_context_item = step_context.to_turn_context_item();
         self.replace_compacted_history(
             context_items,
@@ -5999,23 +6437,31 @@ impl Session {
     /// Compaction also establishes that reference when it installs full initial context
     /// into replacement history. Live world-state changes may
     /// independently advance their in-memory baseline within a turn.
+    ///
+    /// With `with_input`, record AGENTS.md and its grouped environment context
+    /// after the accepted submission's additional context.
     #[instrument(level = "trace", skip_all)]
-    pub(crate) async fn record_context_updates_and_set_reference_context_item(
+    pub(crate) async fn record_step_context(
         &self,
         step_context: &StepContext,
+        with_input: bool,
     ) -> CodexResult<Arc<WorldState>> {
         let previous = loop {
             if let Some(previous) = self.reference_context_item().await {
                 break previous;
             }
-            if let Some(world_state) = self.try_publish_initial_context(step_context).await? {
+            if let Some(world_state) = self
+                .try_publish_initial_context(step_context, with_input)
+                .await?
+            {
                 return Ok(world_state);
             }
             // Another publisher installed the prefix. Render this turn against its baseline.
         };
-        let world_state = self
+        let mut world_state = self
             .build_world_state_for_step(step_context, /*new_window*/ false)
             .await?;
+        world_state.with_input = with_input;
         let (snapshot, mut fragments, world_state_item) = self
             .state
             .lock()
@@ -6023,7 +6469,9 @@ impl Session {
             .history
             .render_step_world_state(&world_state);
         world_state.resolve_host_roster(&mut fragments).await;
+        world_state.prepare_input_roster().await;
         let items = crate::context_manager::updates::merge_world_state_updates(fragments);
+        let world_state = Self::share_step_context(step_context, world_state);
         self.state
             .lock()
             .await
@@ -6031,7 +6479,7 @@ impl Session {
             .set_world_state_baseline(snapshot);
         self.publish_step_context(step_context, items, world_state_item, Some(&previous))
             .await;
-        Ok(Arc::new(world_state))
+        Ok(world_state)
     }
 
     /// Render before acquiring the publication permit so extension and host reads can progress concurrently.
@@ -6039,13 +6487,16 @@ impl Session {
     async fn try_publish_initial_context(
         &self,
         step_context: &StepContext,
+        with_input: bool,
     ) -> CodexResult<Option<Arc<WorldState>>> {
-        let world_state = self
+        let mut world_state = self
             .build_world_state_for_step(step_context, /*new_window*/ true)
             .await?;
+        world_state.with_input = with_input;
         let (updates, snapshot) = self
             .build_initial_context_with_world_state(step_context, &world_state)
             .await;
+        world_state.prepare_input_roster().await;
         let _permit = self
             .initial_context_publication
             .acquire()
@@ -6054,6 +6505,7 @@ impl Session {
         if self.reference_context_item().await.is_some() {
             return Ok(None);
         }
+        let world_state = Self::share_step_context(step_context, world_state);
         let mut items = crate::context_manager::updates::merge_world_state_updates(updates);
         {
             let mut state = self.state.lock().await;
@@ -6070,7 +6522,19 @@ impl Session {
             /*previous*/ None,
         )
         .await;
-        Ok(Some(Arc::new(world_state)))
+        Ok(Some(world_state))
+    }
+
+    fn share_step_context(step: &StepContext, mut state: WorldState) -> Arc<WorldState> {
+        let with_input = std::mem::take(&mut state.with_input);
+        if let Some(deferred) = state.deferred.take() {
+            step.turn.extension_data.insert(deferred);
+        }
+        let state = Arc::new(state);
+        if with_input {
+            step.turn.extension_data.insert_arc(Arc::clone(&state));
+        }
+        state
     }
 
     async fn publish_step_context(
@@ -6232,6 +6696,7 @@ impl Session {
         let Some(usage) = usage else {
             return;
         };
+        time_reminder::record_cost_usage(turn_context, sampling_settings, usage);
         let record = self.state.lock().await.record_token_usage(
             self.thread_id,
             turn_context,
@@ -6331,10 +6796,7 @@ impl Session {
                     }
                 }
             };
-            let turn_state = self
-                .input_queue
-                .turn_state_for_sub_id(&self.active_turn, &turn_context.sub_id)
-                .await;
+            let turn_state = self.turn_state_for(turn_context).await;
             if let Some(turn_state) = turn_state {
                 turn_state.lock().await.token_usage_by_model.record(
                     settings.selected_collaboration_mode().model(),
@@ -6460,6 +6922,7 @@ impl Session {
         turn_context: &TurnContext,
         model_info: &ModelInfo,
         mut response_item: ResponseItem,
+        file_environment: Option<MessageFileEnvironment>,
     ) {
         self.assign_missing_response_item_id(&mut response_item);
         // Add to conversation history and persist response item to rollout.
@@ -6471,7 +6934,10 @@ impl Session {
         .await;
 
         // Derive a turn item and emit lifecycle events if applicable.
-        if let Some(item) = parse_turn_item(&response_item) {
+        if let Some(mut item) = parse_turn_item(&response_item) {
+            if let TurnItem::AgentMessage(message) = &mut item {
+                message.file_environment = file_environment;
+            }
             self.emit_turn_item_started(turn_context, &item).await;
             self.emit_turn_item_completed(turn_context, item).await;
         }
@@ -6494,13 +6960,26 @@ impl Session {
             .iter()
             .map(ResolvedUserInput::to_user_input)
             .collect::<Vec<_>>();
-        let mut user_message_item = UserMessageItem::new(&display_input);
         // Emit full prompt telemetry only for inputs selected for recording.
         turn_context.session_telemetry.user_prompt(&display_input);
+        let mut user_message_item = UserMessageItem {
+            id: metadata
+                .user_item_uuid
+                .unwrap_or_else(|| self.context_ids.next_turn_item_id())
+                .to_string(),
+            client_id,
+            content: display_input,
+        };
         let (mut response_item, user_image_content_indices) =
             Self::response_item_from_user_input_with_image_positions(input);
-        if let Some(uuid) = metadata.response_item_uuid {
-            response_item.set_id(Some(ResponseItemId::for_admitted_user_input(uuid)));
+        if let Some(uuid) = metadata.user_item_uuid {
+            // Realtime already advertised this exact Responses ID in its handoff receipt.
+            let id = if metadata.realtime_handoff_id.is_some() {
+                Some(ResponseItemId::for_admitted_user_input(uuid))
+            } else {
+                self.context_ids.user_input_response_id(uuid)
+            };
+            response_item.set_id(id);
         }
         if metadata.origin == codex_history::UserInputOrigin::Heartbeat
             && let ResponseItem::Message {
@@ -6535,7 +7014,7 @@ impl Session {
                 model_info,
                 items,
                 images,
-                realtime.as_ref().map(RealtimeRecord::Handoff),
+                realtime.as_ref().map(DurableRecord::RealtimeHandoff),
                 (!input.is_empty())
                     .then_some(InputOrigin::Accepted(metadata.native_realtime_origin)),
             )
@@ -6555,7 +7034,6 @@ impl Session {
         }
         // Existing clients use this accepted input item to identify delegated turns.
         // The realtime receipt adds provenance without changing that live contract.
-        user_message_item.client_id = client_id;
         let turn_item = TurnItem::UserMessage(user_message_item);
         self.emit_turn_item_started(turn_context, &turn_item).await;
         self.emit_turn_item_completed_with_metadata(
@@ -6563,6 +7041,7 @@ impl Session {
             turn_item,
             /*content_token_count*/ None,
             Some(&metadata.extension_data),
+            /*rendering*/ None,
         )
         .await;
         self.ensure_rollout_materialized(persist_context).await;
@@ -6585,17 +7064,6 @@ impl Session {
             additional_details: Some(additional_details),
         });
         self.send_event(turn_context, event).await;
-    }
-
-    pub(crate) async fn record_memory_citation_for_turn(&self, sub_id: &str) {
-        let turn_state = self
-            .input_queue
-            .turn_state_for_sub_id(&self.active_turn, sub_id)
-            .await;
-        let Some(turn_state) = turn_state else {
-            return;
-        };
-        turn_state.lock().await.has_memory_citation = true;
     }
 
     pub(crate) fn hooks(&self) -> Arc<Hooks> {
@@ -6729,9 +7197,34 @@ pub(crate) fn emit_subagent_session_started(
     analytics_events_client.track_subagent_thread_started(input);
 }
 
+fn validate_hooks_for_fixed_tools(
+    hooks: &Hooks,
+    policy: &codex_extension_api::ToolPolicy,
+    tools: &[DynamicToolSpec],
+) -> anyhow::Result<()> {
+    let mut names = Vec::new();
+    for tool in tools {
+        let DynamicToolSpec::Function(tool) = tool else {
+            anyhow::bail!("a fixed dynamic tool catalog requires standalone functions");
+        };
+        let name = ToolName::plain(&tool.name);
+        if policy.allows(&name) {
+            names.push(crate::tools::registry::function_hook_tool_name(&name));
+        }
+    }
+    let inputs = names
+        .iter()
+        .flat_map(|name| {
+            std::iter::once(name.name()).chain(name.matcher_aliases().iter().map(String::as_str))
+        })
+        .collect::<Vec<_>>();
+    hooks.validate_explicit_session(Some(&inputs))
+}
+
 /// Builds hook configuration for one config snapshot, including any enabled plugin hooks.
 async fn build_hooks_config(
     config: &Config,
+    isolation: codex_extension_api::SessionIsolation,
     plugins_manager: &PluginsManager,
     environment: Option<&TurnEnvironment>,
     disabled_plugin_ids: &[String],
@@ -6746,23 +7239,26 @@ async fn build_hooks_config(
             (Some(program), argv)
         })
         .unwrap_or_default();
-    let plugins_input = config.plugins_config_input();
-    let plugin_outcome = plugins_manager
-        .plugins_for_config(&plugins_input)
-        .await
-        .without_plugins(disabled_plugin_ids);
-    let plugin_hook_sources = plugin_outcome.effective_plugin_hook_sources();
-    let plugin_hook_load_warnings = plugin_outcome.effective_plugin_hook_warnings();
-    HooksConfig {
-        legacy_notify_argv: config.notify.clone(),
+    let mut hooks = HooksConfig {
+        managed_only: isolation == codex_extension_api::SessionIsolation::Explicit,
         feature_enabled: config.features.enabled(Feature::CodexHooks),
         bypass_hook_trust: config.bypass_hook_trust,
         config_layer_stack: Some(config.config_layer_stack.clone()),
-        plugin_hook_sources,
-        plugin_hook_load_warnings,
         shell_program: hook_shell_program,
         shell_args: hook_shell_argv,
+        ..Default::default()
+    };
+    if !hooks.managed_only {
+        let plugins_input = config.plugins_config_input();
+        let plugin_outcome = plugins_manager
+            .plugins_for_config(&plugins_input)
+            .await
+            .without_plugins(disabled_plugin_ids);
+        hooks.legacy_notify_argv = config.notify.clone();
+        hooks.plugin_hook_sources = plugin_outcome.effective_plugin_hook_sources();
+        hooks.plugin_hook_load_warnings = plugin_outcome.effective_plugin_hook_warnings();
     }
+    hooks
 }
 
 #[cfg(test)]

@@ -10,7 +10,6 @@ use crate::config::DEFAULT_AGENT_MAX_DEPTH;
 use crate::config::PermissionProfileSnapshot;
 use crate::environment_selection::EnvironmentAttachment;
 use crate::environment_selection::EnvironmentConfigOrigin;
-use crate::environment_selection::TurnEnvironmentState;
 use crate::function_tool::FunctionCallError;
 use crate::init_state_db;
 use crate::local_agent_graph_store_from_state_db;
@@ -32,6 +31,7 @@ use crate::tools::handlers::multi_agents_v2::SpawnAgentHandler as SpawnAgentHand
 use crate::tools::handlers::multi_agents_v2::WaitAgentHandler as WaitAgentHandlerV2;
 use crate::turn_diff_tracker::TurnDiffTracker;
 use codex_code_mode::CodeModeToolResult;
+use codex_core_plugins::CompositePluginProvider;
 use codex_extension_api::empty_extension_registry;
 use codex_features::Feature;
 use codex_history::InitialHistory;
@@ -118,7 +118,6 @@ fn invocation(
     ToolInvocation {
         session,
         step_context,
-        turn,
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(Mutex::new(TurnDiffTracker::default())),
         call_id: "call-1".into(),
@@ -286,6 +285,34 @@ async fn spawn_agent_rejects_empty_message() {
     assert_eq!(
         err,
         FunctionCallError::RespondToModel("Empty message can't be sent to an agent".to_string())
+    );
+}
+
+#[tokio::test]
+async fn spawn_agent_rejects_local_attachments_with_multiple_selected_environments() {
+    let (session, mut turn) = make_session_and_context().await;
+    let mut selection = turn
+        .initial_environments
+        .resolve_env(/*target*/ None)
+        .unwrap()
+        .selection
+        .clone();
+    selection.environment_id = "other".to_string();
+    turn.initial_environments.push_failed(selection, "offline");
+    let invocation = invocation(
+        Arc::new(session),
+        Arc::new(turn),
+        "spawn_agent",
+        function_payload(json!({"items": [{"type": "local_audio", "path": "clip.wav"}]})),
+    );
+    let Err(err) = SpawnAgentHandler::default().handle(invocation).await else {
+        panic!("ambiguous attachment should be rejected");
+    };
+    assert_eq!(
+        err,
+        FunctionCallError::RespondToModel(
+            "Local attachments require exactly one selected environment.".to_string()
+        )
     );
 }
 
@@ -955,6 +982,51 @@ async fn multi_agent_v2_full_history_fork_inherits_root_service_tier() {
         snapshot.service_tier,
         Some(ServiceTier::Fast.request_value().to_string())
     );
+}
+
+#[tokio::test]
+async fn spawn_agent_keeps_the_registered_id_for_an_assigned_name() -> anyhow::Result<()> {
+    let (mut session, mut turn) = make_session_and_context().await;
+    let manager = thread_manager();
+    let config = Arc::make_mut(&mut turn.config);
+    config.features.enable(Feature::MultiAgentV2)?;
+    config.multi_agent_v2.expose_spawn_agent_environment_ids = true;
+    let root = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await?;
+    bind_session_to_thread(&mut session, &root.thread);
+    turn.multi_agent_version = codex_protocol::protocol::MultiAgentVersion::V2;
+    let pairs = turn
+        .initial_environments
+        .environment_ids(&session.services.model_id_mapping)
+        .await?;
+    let registered = pairs[0].registered().to_string();
+    let mut call = invocation(
+        Arc::new(session),
+        Arc::new(turn),
+        "spawn_agent",
+        function_payload(json!({
+            "message": "inspect this repo",
+            "task_name": "worker",
+            "fork_turns": "none",
+            "environment_ids": [pairs[0].model().to_string()],
+        })),
+    );
+    Arc::make_mut(&mut call.step_context).environment_names =
+        codex_environment_id::EnvironmentNames::Assigned(pairs.into());
+    SpawnAgentHandlerV2::default().handle(call).await?;
+    let child_id = manager
+        .captured_ops()
+        .into_iter()
+        .map(|(id, _)| id)
+        .find(|id| *id != root.thread_id)
+        .expect("spawned worker");
+    let child = manager.get_thread(child_id).await?;
+    assert_eq!(
+        child.thread_settings_snapshot().await.spawn_environment_ids,
+        Some(vec![registered])
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -2353,14 +2425,7 @@ async fn spawn_agent_reapplies_runtime_sandbox_after_role_config() {
     crate::agent::role::apply_role_to_config(&mut role_config, Some(role_name.as_str()))
         .await
         .expect("non-empty role config should apply");
-    let TurnEnvironmentState::Ready(environment) = turn
-        .initial_environments
-        .environments
-        .first_mut()
-        .expect("parent environment should exist")
-    else {
-        panic!("parent environment should be ready");
-    };
+    let environment = turn.initial_environments.ready_mut(/*index*/ 0);
     let (attachment, _guard, _) = EnvironmentAttachment::new(
         &environment.selection.environment_id,
         environment_manager
@@ -3060,20 +3125,17 @@ async fn multi_agent_v2_wait_agent_accepts_timeout_only_argument() {
     });
     tokio::task::yield_now().await;
 
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                worker_path,
-                AgentPath::root(),
-                Vec::new(),
-                "hello from worker".to_string(),
-                /*trigger_turn*/ false,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            worker_path,
+            AgentPath::root(),
+            Vec::new(),
+            "hello from worker".to_string(),
+            /*trigger_turn*/ false,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     let output = wait_task
         .await
@@ -3578,20 +3640,17 @@ async fn multi_agent_v2_wait_agent_returns_summary_for_mailbox_activity() {
     });
     tokio::task::yield_now().await;
 
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                worker_path,
-                AgentPath::root(),
-                Vec::new(),
-                "completed".to_string(),
-                /*trigger_turn*/ false,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            worker_path,
+            AgentPath::root(),
+            Vec::new(),
+            "completed".to_string(),
+            /*trigger_turn*/ false,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     let wait_output = wait_task
         .await
@@ -3655,20 +3714,17 @@ async fn multi_agent_v2_wait_agent_returns_for_already_queued_mail() {
         .agent_path
         .expect("worker path");
 
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                worker_path,
-                AgentPath::root(),
-                Vec::new(),
-                "already queued".to_string(),
-                /*trigger_turn*/ false,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            worker_path,
+            AgentPath::root(),
+            Vec::new(),
+            "already queued".to_string(),
+            /*trigger_turn*/ false,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     let output = timeout(
         Duration::from_millis(500),
@@ -3758,20 +3814,17 @@ async fn multi_agent_v2_wait_agent_wakes_on_any_mailbox_notification() {
     });
     tokio::task::yield_now().await;
 
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                worker_b_path,
-                AgentPath::root(),
-                Vec::new(),
-                "from worker b".to_string(),
-                /*trigger_turn*/ false,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            worker_b_path,
+            AgentPath::root(),
+            Vec::new(),
+            "from worker b".to_string(),
+            /*trigger_turn*/ false,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     let output = wait_task
         .await
@@ -3850,20 +3903,17 @@ async fn multi_agent_v2_wait_agent_does_not_return_completed_content() {
     });
     tokio::task::yield_now().await;
 
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                worker_path,
-                AgentPath::root(),
-                Vec::new(),
-                "sensitive child output".to_string(),
-                /*trigger_turn*/ false,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            worker_path,
+            AgentPath::root(),
+            Vec::new(),
+            "sensitive child output".to_string(),
+            /*trigger_turn*/ false,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     let output = wait_task
         .await
@@ -4442,6 +4492,7 @@ async fn tool_handlers_cascade_close_and_resume_and_keep_explicitly_closed_subtr
             Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
         ),
         crate::CodexAppsToolsCache::default(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
         SessionSource::Exec,
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
         empty_extension_registry(),
@@ -4713,7 +4764,7 @@ async fn build_agent_spawn_config_uses_captured_step_settings_and_turn_context_v
                 .is_ok()
     })
     .unwrap_or(base_profile);
-    turn.initial_environments.environments.clear();
+    turn.initial_environments = Default::default();
     Arc::make_mut(&mut turn.config)
         .permissions
         .set_permission_profile(permission_profile)
@@ -4835,14 +4886,7 @@ async fn build_agent_resume_config_clears_base_instructions() {
         } else {
             PermissionProfile::read_only()
         };
-    let TurnEnvironmentState::Ready(environment) = turn
-        .initial_environments
-        .environments
-        .first_mut()
-        .expect("parent environment should exist")
-    else {
-        panic!("parent environment should be ready");
-    };
+    let environment = turn.initial_environments.ready_mut(/*index*/ 0);
     environment.config_mut().permission_profile =
         PermissionProfileSnapshot::legacy(environment_permission_profile);
 

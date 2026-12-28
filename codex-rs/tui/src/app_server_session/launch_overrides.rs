@@ -108,6 +108,16 @@ impl LaunchOverrides {
         }
     }
 
+    // Only fresh threads opt out. Resuming or forking must preserve existing goals.
+    pub(super) fn disable_goals(&mut self) {
+        // A new features table would replace unrelated server-side feature overrides.
+        if let Some(features) = self.overrides.get_mut("features") {
+            features["goals"] = false.into();
+        } else {
+            self.overrides.insert("features.goals".into(), false.into());
+        }
+    }
+
     pub(super) fn into_request(mut self) -> Option<HashMap<String, serde_json::Value>> {
         if let Some(effort) = self.effort {
             self.overrides
@@ -123,11 +133,29 @@ impl LaunchOverrides {
         bypass_hook_trust: bool,
         choices: &super::StartupLaunchChoices,
     ) -> Self {
+        let mut launch = Self::capture(layers, features, mode, bypass_hook_trust);
+        // Keep path-bearing rules from the normalized session layer. Selector flags
+        // come from the invocation. The server resolves precedence with managed settings.
+        launch.overrides.remove("default_permissions");
+        launch.overrides.extend(choices.permission_flags.clone());
+        if !matches!(choices.sandbox, super::StartupSandbox::Server) {
+            launch.overrides.remove("default_permissions");
+            launch.overrides.remove("sandbox_mode");
+        }
+        if !matches!(
+            choices.approvals_reviewer,
+            super::StartupApprovalsReviewer::Invocation(None)
+        ) {
+            launch.overrides.remove("approvals_reviewer");
+        }
+        if let super::StartupApprovalPolicy::ConfigOverride(policy) = &choices.approval_policy {
+            launch.overrides.extend(policy.clone());
+        }
         Self {
             model: choices.model.clone(),
             effort: choices.effort.clone(),
             service_tier: choices.service_tier.clone(),
-            ..Self::capture(layers, features, mode, bypass_hook_trust)
+            ..launch
         }
     }
 

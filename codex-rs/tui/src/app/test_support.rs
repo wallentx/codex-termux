@@ -5,6 +5,7 @@
 //! app-owned behavior.
 //! Return the large fixture on the heap so async scenarios do not embed it in their stack frames.
 
+pub(crate) use super::dots::connect_with_stable_fixture_login;
 use super::owned_transcript::tests::buffer_text;
 use super::*;
 use crate::chatwidget::tests::make_chatwidget_manual_with_sender;
@@ -68,6 +69,36 @@ impl App {
             self.bind_thread_view(Some(thread_id));
             self.thread_views.detach();
         }
+    }
+
+    pub(super) fn visible_sidebar_tab(&self) -> Option<crate::sidebar_tab_strip::SidebarTab> {
+        self.sidebar()?.visible_content()?.tab()
+    }
+
+    pub(super) async fn open_preview(
+        &mut self,
+        tui: &mut tui::Tui,
+        server: &mut AppServerSession,
+        name: &str,
+    ) -> Result<crate::sidebar_tab_strip::SidebarTab> {
+        let source = self
+            .current_displayed_thread_id()
+            .expect("displayed thread");
+        let original = codex_app_server_client::AppServerPath::from_app_server(name);
+        let cwd = codex_utils_path_uri::PathUri::from_abs_path(&self.config.cwd);
+        let path = crate::app_server_session::fs::resolve_preview_path(&original, &cwd)?;
+        let target = crate::markdown_render::FileLink {
+            path: name.into(),
+            location: None,
+            environment: None,
+        }
+        .target();
+        let path = path.into();
+        boxed_future!(self.open_resolved_document(
+            tui, server, source, original, path, target, /*focus*/ true,
+        ))
+        .await?;
+        Ok(self.visible_sidebar_tab().expect("focused document"))
     }
 
     pub(super) fn configure_test_thread(&mut self, thread_id: ThreadId) {
@@ -138,11 +169,12 @@ pub(crate) async fn make_test_app() -> Box<App> {
         config_notification_test_pending: None,
         model_catalog: chat_widget.model_catalog(),
         session_telemetry,
-        terminal_size_tags: Vec::new(),
+        terminal_size_tags: Default::default(),
         backend_event_generations: HashMap::new(),
         backend_registry: Default::default(),
         local_settings: chat_widget.local_settings.clone(),
         app_event_tx,
+        model_offers: Default::default(),
         thread_views: ThreadViews::new(Default::default(), chat_widget),
         workspace_command_runner: None,
         backend_preference_context: backend_selection::BackendPreferenceContext::new(
@@ -152,7 +184,6 @@ pub(crate) async fn make_test_app() -> Box<App> {
         launch_cwd: config.cwd.to_path_buf(),
         runtime_working_directory_override: None,
         config,
-        state_db: None,
         realtime_call_client: Arc::default(),
         cli_kv_overrides: Vec::new(),
         harness_overrides: ConfigOverrides::default(),
@@ -173,6 +204,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         routed_key_activation: None,
         status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
         terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
+        tui_log_dir: Default::default(),
         feedback: codex_feedback::CodexFeedback::new(),
         feedback_audience: FeedbackAudience::External,
         environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
@@ -194,6 +226,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         threads: Default::default(),
         background_voice: None,
         cloud_title_shutdown: Default::default(),
+        navigation: Default::default(),
         agents_overview: Default::default(),
         saved_openings: Default::default(),
         model_preview_load: None,
@@ -203,10 +236,6 @@ pub(crate) async fn make_test_app() -> Box<App> {
         pane_resize: None,
         passive_link_drag: None,
         sidebar_press: None,
-        primary_thread_id: None,
-        last_subagent_backfill_attempt: None,
-        primary_session_configured: None,
-        pending_primary_events: VecDeque::new(),
         dynamic_tool_status_updates: tokio::sync::broadcast::channel(/*capacity*/ 64).0,
         pending_startup_thread_start: false,
         pending_server_version_notice: None,
@@ -224,8 +253,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         rate_limit_refresh_state: Default::default(),
         pending_mcp_login_start: None,
         active_mcp_login_ids: HashMap::new(),
-        pending_plugin_enabled_writes: HashMap::new(),
-        pending_hook_enabled_writes: HashMap::new(),
+        pending_toggles: Default::default(),
         _test_codex_home: test_codex_home,
     })
 }

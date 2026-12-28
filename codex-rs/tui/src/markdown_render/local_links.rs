@@ -80,15 +80,44 @@ impl SourceLocation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileLink {
     pub(crate) path: String,
     pub(crate) location: Option<SourceLocation>,
+    /// Provided by the source message, never extracted from Markdown.
+    pub(crate) environment: Option<crate::terminal_hyperlinks::FileEnvironment>,
+}
+
+/// Keep the link's intent even when path resolution removes trailing separators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewTarget {
+    Unknown,
+    Folder,
+    File(Option<SourceLocation>),
+}
+
+impl PreviewTarget {
+    pub(crate) fn location(self) -> Option<SourceLocation> {
+        match self {
+            Self::File(location) => location,
+            Self::Folder | Self::Unknown => None,
+        }
+    }
 }
 
 impl FileLink {
+    pub(crate) fn target(&self) -> PreviewTarget {
+        if self.path.ends_with('/') {
+            PreviewTarget::Folder
+        } else if self.location.is_some() {
+            PreviewTarget::File(self.location)
+        } else {
+            PreviewTarget::Unknown
+        }
+    }
+
     pub(crate) fn is_image(&self) -> bool {
-        self.location.is_none() && crate::sidebar_image::supports_path(&self.path)
+        self.target() == PreviewTarget::Unknown && crate::sidebar_image::supports_path(&self.path)
     }
 }
 
@@ -104,7 +133,9 @@ pub(super) fn local_image_path(
 ) -> Option<std::path::PathBuf> {
     let link = sidebar_file_link(destination)?;
     let path = Path::new(&link.path);
-    if link.location.is_some() || is_absolute_local_link_path(&link.path) != path.is_absolute() {
+    if link.target() != PreviewTarget::Unknown
+        || is_absolute_local_link_path(&link.path) != path.is_absolute()
+    {
         return None;
     }
     let resolved = cwd.unwrap_or_else(|| Path::new("")).join(path);
@@ -125,7 +156,9 @@ pub(crate) fn sidebar_file_link(destination: &str) -> Option<FileLink> {
         return None;
     }
     let (path, location) = parse_local_link_target(destination, /*for_navigation*/ true)?;
-    if destination.contains('#') && location.is_none() {
+    if (destination.contains('#') && location.is_none())
+        || (path.ends_with('/') && location.is_some())
+    {
         return None;
     }
     let location = match location {
@@ -133,13 +166,16 @@ pub(crate) fn sidebar_file_link(destination: &str) -> Option<FileLink> {
         None => None,
     };
     (!path.is_empty()
-        && !path.ends_with('/')
         && path.len() <= 4096
         && !path.starts_with('~')
         && !path.starts_with("//")
         && !path.chars().any(char::is_control)
         && (is_absolute_local_link_path(&path) || Url::parse(&path).is_err()))
-    .then_some(FileLink { path, location })
+    .then_some(FileLink {
+        path,
+        location,
+        environment: None,
+    })
 }
 
 /// Recognize complete, path-shaped range tokens in prose. Explicit Markdown links also
@@ -348,7 +384,7 @@ fn is_absolute_local_link_path(path_text: &str) -> bool {
 ///
 /// Roots like `/`, `//`, and `C:/` stay intact so callers can still distinguish "the root itself"
 /// from "a path under the root".
-fn trim_trailing_local_path_separator(path_text: &str) -> &str {
+pub(crate) fn trim_trailing_local_path_separator(path_text: &str) -> &str {
     if path_text == "/" || path_text == "//" {
         return path_text;
     }

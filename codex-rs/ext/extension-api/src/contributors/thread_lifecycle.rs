@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::ExtensionData;
+use crate::ExtensionDataInit;
 use crate::ExtensionMetrics;
 use codex_history::HistoryInitialization;
 use codex_mcp::McpResourceClient;
@@ -58,6 +59,16 @@ pub struct ThreadResumeInput<'a> {
     pub session_store: &'a ExtensionData,
     /// Store scoped to this thread runtime.
     pub thread_store: &'a ExtensionData,
+}
+
+/// Input supplied when the host requests history prewarm for an already-loaded thread.
+pub struct ThreadReattachInput<'a> {
+    /// Store scoped to the host session runtime.
+    pub session_store: &'a ExtensionData,
+    /// Store scoped to this thread runtime.
+    pub thread_store: &'a ExtensionData,
+    /// Host-supplied attachments scoped to this reattach call.
+    pub reattach_data: &'a ExtensionDataInit,
 }
 
 /// Why a thread has no immediately pending work.

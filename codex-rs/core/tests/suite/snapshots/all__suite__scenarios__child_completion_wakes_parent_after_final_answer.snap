@@ -16,15 +16,15 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=9206703d606fd6c9):
-        - namespace/functions; hash=53a1496b8cb346ba
+00:additional_tools/developer (3; hash=4c16c43fd9239b73):
+        - namespace/functions; hash=7fe02d17aaa79e0c
           - custom/exec
           - function/wait
           - function/request_user_input_async
           - function/list_agent_models
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0fedd908bc854590
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0f3e3d0abe142b30
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -45,26 +45,25 @@ Settings:
     <MULTI_AGENT_MODE>
 05:message/user:
     Ask a worker to check the release, then finish your turn.
-06:configuration_update:reasoning={"effort":"medium"}
 -- request 2 (turn) --
-07:function_call/collaboration.spawn_agent:{"fork_turns":"none","message":"Check whether the release is ready.","task_name":"worker"}
-08:function_call_output:{"task_name":"/root/worker"}
+06:function_call/collaboration.spawn_agent:{"fork_turns":"none","message":"Check whether the release is ready.","task_name":"worker"}
+07:function_call_output:{"task_name":"/root/worker"}
 -- request 3 (turn) --
-09:message/assistant:
+08:message/assistant:
     I have delegated the release check.
-10:agent_message
+09:agent_message
 
 ## Window 2 (after request 3: input diverged at item 00)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (3; hash=ef5c95aeb6799fba):
-        - namespace/functions; hash=b734d9ddd4d3e8ed
+00:additional_tools/developer (3; hash=96aa7d11e84c729e):
+        - namespace/functions; hash=83f82954ca367353
           - custom/exec
           - function/wait
           - function/list_agent_models
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0fedd908bc854590
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0f3e3d0abe142b30
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -84,10 +83,9 @@ Settings: same as window 1
 04:message/developer:
     <MULTI_AGENT_MODE>
 05:agent_message
-06:configuration_update:reasoning={"effort":"medium"}
 -- request 5 (turn) --
-07:function_call/check_release:{}
-08:function_call_output:All release checks passed.
+06:function_call/check_release:{}
+07:function_call_output:All release checks passed.
 
 Woken parent mailbox:
 [

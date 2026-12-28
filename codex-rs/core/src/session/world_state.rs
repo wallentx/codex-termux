@@ -1,3 +1,4 @@
+use std::cell::LazyCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -8,18 +9,19 @@ use crate::agent::host::AgentRuntimeServices;
 use crate::agent::host::AgentSessionReader;
 use crate::connectors;
 use crate::context::TokenBudgetContext;
-use crate::context::world_state::AdditionalContextState;
 use crate::context::world_state::AgentsMdState;
 use crate::context::world_state::AppsInstructionsState;
 use crate::context::world_state::CollaborationModeState;
 use crate::context::world_state::CompactPermissionsState;
 use crate::context::world_state::ContextWindowGuidanceState;
+use crate::context::world_state::DeferredWorldStateKeys;
 use crate::context::world_state::EnvironmentContextMode;
 use crate::context::world_state::EnvironmentsInstructionsState;
 use crate::context::world_state::EnvironmentsState;
 use crate::context::world_state::ManagedDeveloperInstructionsState;
 use crate::context::world_state::ModelCatalogChange;
 use crate::context::world_state::ModelCatalogState;
+use crate::context::world_state::ModelIds;
 use crate::context::world_state::ModelInstructionsState;
 use crate::context::world_state::MultiAgentModeState;
 use crate::context::world_state::MultiAgentUsageHintState;
@@ -35,6 +37,7 @@ use crate::context::world_state::TopLevelToolsState;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSection;
 use crate::context::world_state::format_agent_paths;
+use crate::tools::handlers::WAIT_FOR_ENVIRONMENT_TOOL_NAME;
 use crate::tools::handlers::list_agent_models::agent_model_listing;
 use crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE;
 use codex_connectors::AppToolPolicyEvaluator;
@@ -54,21 +57,36 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_tools::ToolName;
-use codex_tools::ToolSpec;
 
 impl Session {
+    pub(super) async fn record_submission_context(
+        &self,
+        turn_context: &TurnContext,
+        model_info: &ModelInfo,
+        input: Option<WorldState>,
+    ) {
+        let step = turn_context.extension_data.remove::<WorldState>();
+        if step.is_none() && input.is_none() {
+            return;
+        }
+        let input = input.unwrap_or_default().with_input_step(step);
+        self.record_input_world_state(turn_context, model_info, input)
+            .await;
+    }
+
     pub(super) async fn record_input_world_state(
         &self,
         turn_context: &TurnContext,
         model_info: &ModelInfo,
-        section: AdditionalContextState,
+        input: WorldState,
     ) {
-        let (snapshot, updates, patch) = self
+        let (snapshot, mut updates, patch) = self
             .state
             .lock()
             .await
             .history
-            .render_input_world_state(section);
+            .render_input_world_state(&input, self.thread_id(), turn_context);
+        input.resolve_host_roster(&mut updates).await;
         let items = crate::context_manager::updates::merge_world_state_updates(updates)
             .into_iter()
             .map(|item| {
@@ -117,7 +135,17 @@ impl Session {
         state.history.has_tool_declarations()
     }
 
-    #[tracing::instrument(name = "world_state.build", level = "info", skip_all)]
+    #[tracing::instrument(
+        name = "world_state.build",
+        level = "info",
+        skip_all,
+        fields(
+            thread_id = %self.thread_id,
+            turn_id = %step_context.turn.sub_id,
+            preparation_id = step_context.extension_data.get::<super::PreparationId>()
+                .map(|id| tracing::field::display(id.0))
+        )
+    )]
     pub(crate) async fn build_world_state_for_step(
         &self,
         step_context: &StepContext,
@@ -218,6 +246,15 @@ impl Session {
             String::new()
         };
         let mut world_state = WorldState::default();
+        if let codex_environment_id::EnvironmentNames::Assigned(pairs) =
+            &step_context.environment_names
+        {
+            let state = self.state.lock().await;
+            world_state.model_ids = Some(ModelIds::for_step(
+                pairs,
+                state.history.world_state_baseline(),
+            )?);
+        }
         let sessions = if turn_context
             .config
             .features
@@ -242,45 +279,51 @@ impl Session {
         let preserve_parent_tool_declarations =
             !new_window && self.preserve_parent_tool_declarations();
         if incremental_tools && !preserve_parent_tool_declarations {
-            let specs = step_context.tool_router.model_visible_specs();
-            let definitions = codex_tools::create_tools_json_for_responses_lite(
-                specs
-                    .iter()
-                    .filter(|tool| !matches!(tool, ToolSpec::WebSearch { .. })),
-            )?;
-            let mut top_level = TopLevelToolsState::new(
+            let mut top_level = TopLevelToolsState::for_router(
                 model_messages.incremental_tools(),
-                definitions,
-                Some(Arc::clone(&extension_metrics)),
+                Arc::clone(&step_context.tool_router),
+                turn_context.code_mode_available,
+                &turn_context.extension_data,
+                Arc::clone(&extension_metrics),
             )?;
-            if let Some(entries) = step_context.tool_router.exec_definitions() {
-                top_level = top_level.with_incremental_exec_tools(Some(entries));
+            if turn_context
+                .config
+                .features
+                .enabled(Feature::DirectToolNamespaceUpdates)
+                && model_info
+                    .model_messages
+                    .as_ref()
+                    .and_then(|messages| messages.tools.as_ref())
+                    .and_then(|tools| tools.incremental_tools.as_ref())
+                    .is_none_or(|messages| messages.removed_namespaces_header.is_none())
+            {
+                let state = self.state.lock().await;
+                // A pending compaction may discard the declaration but keep the update.
+                let baseline = if new_window || state.async_compaction.is_pending() {
+                    None
+                } else {
+                    state.history.world_state_baseline()
+                };
+                top_level
+                    .prepare_direct_tool_namespace_updates(baseline, state.history.raw_items());
             }
             world_state.add_section(top_level);
         }
         world_state.add_section(model_state);
-        let token_budget_enabled = turn_context.config.features.enabled(Feature::TokenBudget)
-            && step_context
-                .settings
-                .model_info
-                .resolved_context_window()
-                .is_some();
-        if token_budget_enabled {
+        if step_context.needs_window_identity() {
             let window_ids = self.state.lock().await.auto_compact_window_ids().clone();
-            world_state.add_section(TokenBudgetContext::new(
-                turn_context
-                    .session_source
-                    .get_agent_path()
-                    .unwrap_or_else(codex_protocol::AgentPath::root),
-                window_ids,
-                step_context.token_budget.as_ref(),
-            ));
+            world_state.add_section(TokenBudgetContext::new(step_context, window_ids));
         }
         let guidance = step_context
             .token_budget
             .as_ref()
             .and_then(|config| config.guidance_message.as_deref())
-            .filter(|_| token_budget_enabled);
+            .filter(|_| step_context.token_budget_enabled())
+            // Catalog recovery instructions assume History access. Keep custom prompts intact.
+            .filter(|_| {
+                !turn_context.use_model_token_budget_defaults
+                    || turn_context.config.tool_registry.history != Some(false)
+            });
         world_state.add_section(ContextWindowGuidanceState::new(guidance));
         let realtime = &step_context.realtime;
         world_state.add_section(RealtimeState::new(
@@ -288,11 +331,11 @@ impl Session {
             realtime
                 .mode_instructions
                 .as_ref()
-                .and_then(|instructions| instructions.start.as_deref())
-                .or(turn_context
-                    .config
-                    .experimental_realtime_start_instructions
-                    .as_deref()),
+                .and_then(|instructions| instructions.start.as_deref()),
+            turn_context
+                .config
+                .experimental_realtime_start_instructions
+                .as_deref(),
             realtime
                 .mode_instructions
                 .as_ref()
@@ -427,11 +470,7 @@ impl Session {
         }
         if turn_context.config.include_environment_context {
             world_state.host_roster_reader = self.host_roster_reader(turn_context).cloned();
-            let mode = if turn_context
-                .config
-                .features
-                .enabled(Feature::DeferEnvironmentContext)
-            {
+            let mode = if step_context.settings.model_info.defer_environment_context {
                 EnvironmentContextMode::Roster
             } else {
                 EnvironmentContextMode::Inline
@@ -470,26 +509,35 @@ impl Session {
                 .with_subagents(environment_subagents),
             );
         }
+        let wait_available = step_context
+            .tool_router
+            .exposes_tool(&ToolName::plain(WAIT_FOR_ENVIRONMENT_TOOL_NAME));
         world_state.add_section(EnvironmentsInstructionsState::new(
             turn_context.config.include_environment_context
                 && turn_context
                     .config
                     .features
                     .enabled(Feature::DeferredExecutor),
+            step_context.environments.status_mode,
+            wait_available,
         ));
-        let apps_available =
-            if turn_context.config.include_apps_instructions && turn_context.apps_enabled() {
-                AppToolPolicyEvaluator::new(&turn_context.config.config_layer_stack)
-                    .apply_app_enabled_state(connectors::accessible_connectors_from_mcp_tools(
-                        step_context.mcp.tools(),
-                    ))
-                    .into_iter()
-                    .any(|connector| connector.is_accessible && connector.is_enabled)
-            } else {
-                false
+        // Guidance only needs one enabled app. Avoid constructing and sorting the
+        // full display catalog on every sampling step.
+        let apps_usage_instructions_available = model_info.include_apps_usage_instructions
+            && turn_context.config.include_apps_instructions
+            && turn_context.apps_enabled()
+            && {
+                // Skip merging config layers when no Apps tool has a connector ID.
+                let policy = LazyCell::new(|| {
+                    AppToolPolicyEvaluator::new(&turn_context.config.config_layer_stack)
+                });
+                step_context
+                    .mcp
+                    .tools()
+                    .iter()
+                    .filter_map(connectors::accessible_connector_id)
+                    .any(|id| policy.app_enabled(id))
             };
-        let apps_usage_instructions_available =
-            apps_available && model_info.include_apps_usage_instructions;
         let apps_messages = if turn_context
             .config
             .features
@@ -571,10 +619,7 @@ impl Session {
             super::multi_agents::effective_multi_agent_mode(step_context),
         )
         .with_namespace(v2_namespace.clone());
-        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(
-            step_context,
-            self.services.local_agent_runtime.subagent_limit_override(),
-        ) {
+        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(self, step_context) {
             let usage_hint =
                 MultiAgentUsageHintState::new(usage_hint_text).with_namespace(v2_namespace.clone());
             multi_agent_mode = multi_agent_mode.with_usage_hint(&usage_hint);
@@ -656,6 +701,8 @@ impl Session {
                 world_state.add_section(PersistentTurnBudgetState::default());
             }
         }
+        world_state.add_section(DeferredWorldStateKeys::Unchanged);
+        world_state.defer_unlisted(turn_context, model_info).await;
         Ok(world_state)
     }
 }

@@ -5,6 +5,8 @@
 
 use super::*;
 use crate::app_event::ConsolidationScrollbackReflow;
+use crate::inline_visualization::InlineVisualizationContext;
+use crate::inline_visualization::MessageVisualizations;
 use crate::markdown_render::ListSpacing;
 
 fn streamed_message_matches_completed(streamed: &str, completed: &str) -> bool {
@@ -12,6 +14,10 @@ fn streamed_message_matches_completed(streamed: &str, completed: &str) -> bool {
 }
 
 impl ChatWidget {
+    fn visualizations(&self) -> MessageVisualizations<'_> {
+        MessageVisualizations::new(Some(&self.config), self.thread_id)
+    }
+
     /// Finish the visible line and remember the latest one for the next sample.
     fn refresh_reasoning_heading(&mut self) -> bool {
         let item_id = self.status_state.reasoning_item_id.as_deref();
@@ -105,7 +111,9 @@ impl ChatWidget {
             let mut interrupted_source = None;
             if let Some((turn, item)) = &interrupted_item {
                 self.transcript.last_flushed_agent_message = interrupted_item.clone();
-                if let Some(seen) = &mut self.transcript.replayed_cloud_text {
+                if self.uses_cloud_stream_keys() {
+                    // A fresh Cloud thread can interleave replies before its first history page.
+                    let seen = self.transcript.replayed_cloud_text.get_or_insert_default();
                     let source = interrupted_source.insert(controller.source_snapshot());
                     self.transcript.response_order += 1;
                     let (partial, _) = seen
@@ -143,11 +151,6 @@ impl ChatWidget {
             } else {
                 ConsolidationScrollbackReflow::IfResizeReflowRan
             };
-            // Match newline-committed streaming behavior: once assistant output is ready to be
-            // committed into history, hide the inline status row so transcript content replaces it.
-            if cell.is_some() {
-                self.bottom_pane.hide_status_indicator();
-            }
             let deferred_history_cell = match scrollback_reflow {
                 ConsolidationScrollbackReflow::Required
                 | ConsolidationScrollbackReflow::VerifyTableRows => cell,
@@ -168,18 +171,14 @@ impl ChatWidget {
             // Keep the raw cloud fragment for later joins, without a finalizer-added newline.
             let copy_source = interrupted_source.or(copy_source);
             if let Some(source) = source {
-                let inline_visualization_context = self.thread_id.and_then(|thread_id| {
-                    crate::inline_visualization::InlineVisualizationContext::from_config(
-                        &self.config,
-                        thread_id,
-                    )
-                });
+                let inline_visualization_context = self.visualizations().for_message(&source, &[]);
                 self.note_stream_consolidation_queued();
                 self.app_event_tx.send(AppEvent::ConsolidateAgentMessage {
                     emitted_cells: controller.emitted_cells(),
                     phase,
                     interrupted_item,
                     completed_item_id,
+                    file_environment: controller.file_environment,
                     source,
                     copy_source,
                     cwd: self.config.cwd.to_path_buf(),
@@ -190,16 +189,20 @@ impl ChatWidget {
             }
         }
         self.adaptive_chunking.reset();
-        if had_stream_controller && self.stream_controllers_idle() {
-            self.app_event_tx.send(AppEvent::StopCommitAnimation);
-        }
         if had_stream_controller {
-            self.request_pending_usage_output_insertion_after_stream_shutdown();
+            self.finish_answer_stream();
         }
         if completed_message.is_some() {
             self.transcript.active_streamed_agent_message = None;
             self.transcript.last_flushed_agent_message = None;
         }
+    }
+
+    pub(super) fn finish_answer_stream(&mut self) {
+        if self.stream_controllers_idle() {
+            self.app_event_tx.send(AppEvent::StopCommitAnimation);
+        }
+        self.request_pending_usage_output_insertion_after_stream_shutdown();
     }
 
     pub(crate) fn streamed_answers(&self) -> std::collections::HashMap<String, (String, String)> {
@@ -247,9 +250,8 @@ impl ChatWidget {
     /// Restore the status indicator only after message completion is pending,
     /// the turn is still running, and all stream queues have drained.
     ///
-    /// This gate prevents flicker while normal output is still actively
-    /// streaming, but still restores a visible "working" affordance when a
-    /// message ends before the turn itself has completed.
+    /// Plan output and replay can suppress the row. Live assistant text normally
+    /// leaves it visible, but recovery can still require restoring its header.
     pub(super) fn maybe_restore_status_indicator_after_stream_idle(&mut self) {
         if !self.status_state.pending_status_indicator_restore
             || !self.bottom_pane.is_task_running()
@@ -582,6 +584,11 @@ impl ChatWidget {
             return;
         }
         let key = (turn_id.to_owned(), item.id.clone());
+        let file_environment = (self.thread_params_mode == crate::ThreadParamsMode::Cloud)
+            .then(|| self.transcript.file_environment(key.clone()));
+        if let (Some(binding), Some(environment)) = (&file_environment, item.file_environment) {
+            binding.get_or_init(|| environment);
+        }
         let mut message = String::new();
         for content in &item.content {
             match content {
@@ -627,16 +634,14 @@ impl ChatWidget {
             return;
         }
         let owns_stream = self.transcript.active_streamed_agent_message.as_ref() == Some(&key);
-        let unrelated_stream = cloud
+        let unrelated_stream = self.uses_cloud_stream_keys()
             && self.stream_controller.is_some()
             && self.transcript.active_streamed_agent_message.is_some()
             && !owns_stream;
+        let current_turn = self.last_turn_id().is_none_or(|active| active == turn_id);
         let unrelated_activity = unrelated_stream
             || (cloud && order < 0 && !owns_stream)
-            || (cloud
-                && correcting
-                && self.is_agent_turn_running()
-                && self.last_turn_id().is_some_and(|active| active != turn_id));
+            || (cloud && correcting && self.is_agent_turn_running() && !current_turn);
         let latest_copy_order = self
             .transcript
             .last_agent_copy_item
@@ -649,7 +654,9 @@ impl ChatWidget {
                     .map(|(position, _)| *position)
             })
             .or(self.transcript.historical_copy_order);
+        // A later item may contain only a hidden directive. Use the latest visible reply's order.
         let current_copy = (!correcting
+            || (cloud && !from_replay && current_turn)
             || (cloud
                 && order < 0
                 && (self.transcript.last_agent_copy_item.is_some()
@@ -685,22 +692,24 @@ impl ChatWidget {
             if !unrelated_activity {
                 self.prepare_assistant_message();
                 self.mark_safety_buffering_agent_message_started();
-                self.bottom_pane.hide_status_indicator();
+                // A running Cloud turn replays its answer prefix before live deltas resume.
+                // Only historical messages should replace the activity row.
+                let active_answer =
+                    cloud && self.is_agent_turn_running() && self.last_turn_id() == Some(turn_id);
+                if from_replay && !active_answer {
+                    self.bottom_pane.hide_status_indicator();
+                }
             }
-            let context = self.thread_id.and_then(|thread_id| {
-                crate::inline_visualization::InlineVisualizationContext::from_config(
-                    &self.config,
-                    thread_id,
-                )
-            });
             let mut cell = history_cell::AgentMarkdownCell::from_parsed_message(
                 parsed.visible_markdown.clone(),
                 message.clone(),
                 self.config.cwd.as_path(),
-                context,
+                self.visualizations()
+                    .for_message(&parsed.visible_markdown, questions),
                 questions,
             )
             .with_phase(item.phase.clone());
+            cell.file_environment = file_environment;
             if parsed.visible_markdown.is_empty() {
                 cell = cell.with_copy_source(/*source*/ None);
             }
@@ -725,10 +734,13 @@ impl ChatWidget {
             }
             self.request_redraw();
         } else if !unrelated_activity {
-            if cloud {
+            if self.uses_cloud_stream_keys() {
                 self.transcript.active_streamed_agent_message = Some(key.clone());
             }
             self.finalize_completed_assistant_message(&message, item.phase.clone());
+        }
+        if completing {
+            self.transcript.file_environments.remove(&key);
         }
         if self.transcript.last_flushed_agent_message.as_ref() == Some(&key) {
             self.transcript.last_flushed_agent_message = None;
@@ -739,15 +751,12 @@ impl ChatWidget {
                 .record_agent_markdown(parsed.visible_markdown.clone(), message);
             self.transcript.last_agent_copy_item = Some(key);
         }
-        let newer = committed_response
-            .as_ref()
-            .is_none_or(|(previous, _)| order >= *previous);
         self.transcript.committed_turn_response = if completing
             && !parsed.visible_markdown.is_empty()
-            && newer
-            && self
-                .last_turn_id()
-                .is_none_or(|active_turn| active_turn == turn_id)
+            && current_turn
+            && committed_response
+                .as_ref()
+                .is_none_or(|(previous, _)| order >= *previous)
         {
             Some((
                 order,
@@ -810,9 +819,8 @@ impl ChatWidget {
 
     /// Runs a commit tick for the current stream queue snapshot.
     ///
-    /// `scope` selects paced, catch-up, or replay draining. While lines are actively streaming
-    /// we hide the status row to avoid duplicate "in progress" affordances. We only re-show
-    /// the row after message completion once stream queues are idle.
+    /// `scope` selects paced, catch-up, or replay draining. Only proposed plans
+    /// replace the status row. Live answers keep it until the turn ends.
     pub(crate) fn run_commit_tick_with_scope(&mut self, scope: CommitTickScope) {
         let now = Instant::now();
         let outcome = run_commit_tick(
@@ -823,7 +831,9 @@ impl ChatWidget {
             now,
         );
         for cell in outcome.cells {
-            self.bottom_pane.hide_status_indicator();
+            if cell.as_any().is::<history_cell::ProposedPlanStreamCell>() {
+                self.bottom_pane.hide_status_indicator();
+            }
             self.add_boxed_history(cell);
         }
         if scope == CommitTickScope::AnyMode || outcome.has_controller {
@@ -886,13 +896,11 @@ impl ChatWidget {
         }
         if self.stream_controller.is_none() {
             self.prepare_assistant_message();
-            let inline_visualization_context = self.thread_id.and_then(|thread_id| {
-                crate::inline_visualization::InlineVisualizationContext::from_config(
-                    &self.config,
-                    thread_id,
-                )
-            });
-            self.stream_controller = Some(
+            // A directive may span deltas or arrive later in the stream.
+            let inline_visualization_context = self
+                .thread_id
+                .and_then(|id| InlineVisualizationContext::from_config(&self.config, id));
+            let controller = self.stream_controller.insert(
                 StreamController::new_with_inline_visualizations(
                     self.current_stream_width(/*reserved_cols*/ 2),
                     &self.config.cwd,
@@ -907,6 +915,11 @@ impl ChatWidget {
                     },
                 ),
             );
+            if self.thread_params_mode == crate::ThreadParamsMode::Cloud
+                && let Some(key) = self.transcript.active_streamed_agent_message.clone()
+            {
+                controller.file_environment = Some(self.transcript.file_environment(key));
+            }
         }
         let changed = self
             .stream_controller
@@ -940,7 +953,6 @@ impl ChatWidget {
                 return self.clear_active_stream_tail();
             }
 
-            self.bottom_pane.hide_status_indicator();
             let cell = history_cell::StreamingAgentTailCell::new(
                 tail_lines,
                 controller.tail_starts_stream(),
@@ -986,6 +998,15 @@ impl ChatWidget {
                 .is_some_and(|active| active == &cell)
             {
                 return false;
+            }
+            // A tool may have started between plan deltas. Retain its row for completion.
+            if self
+                .transcript
+                .active_cell
+                .as_ref()
+                .is_some_and(|cell| cell.as_any().is::<ActiveMcpCalls>())
+            {
+                self.flush_active_cell();
             }
             self.transcript.active_cell = Some(Box::new(cell));
             self.bump_active_cell_revision();

@@ -2,7 +2,7 @@
 //!
 //! This module owns task start/completion state, runtime metrics, plan updates,
 //! and completion metadata rendering.
-//! Terminal errors retain live question drafts across queued input delivery.
+//! Terminal errors retire unfinished questions independently of queued input delivery.
 
 use super::*;
 
@@ -11,7 +11,7 @@ const LEGACY_SAFETY_ACCESS_BLOCK_PREFIX: &str =
 const BIO_POLICY_SAFETY_ACCESS_BLOCK_PREFIX: &str =
     "This content was flagged for possible biological risk.";
 
-pub(super) fn is_bio_policy_error(message: &str) -> bool {
+pub(crate) fn is_bio_policy_error(message: &str) -> bool {
     is_safety_access_block_message(message)
         || serde_json::from_str::<serde_json::Value>(message).is_ok_and(|response| {
             response["error"]["code"].as_str() == Some("bio_policy")
@@ -52,6 +52,8 @@ impl ChatWidget {
     /// The bottom pane only has one running flag, but this module treats it as a derived state of
     /// both the agent turn lifecycle and MCP startup lifecycle.
     pub(super) fn update_task_running_state(&mut self) {
+        self.bottom_pane
+            .set_persistent_turn(self.turn_lifecycle.is_persistent_turn());
         self.bottom_pane.set_task_running(
             self.turn_lifecycle.is_running_or_admitted()
                 || self.review.is_review_mode
@@ -95,10 +97,15 @@ impl ChatWidget {
     // Raw reasoning uses the same flow as summarized reasoning
 
     pub(super) fn on_task_started(&mut self) {
+        self.retire_year_recap();
         self.status_state.program_status_after_turn =
             crate::terminal_program_status::ProgramStatus::Idle;
         self.bottom_pane.dismiss_composer_sparkle();
         self.clear_context_compaction();
+        if !self.input_queue.user_turn_pending_start {
+            self.turn_lifecycle.persistent_turn =
+                self.accepted_reasoning_effort() == Some(ReasoningEffortConfig::Persistent);
+        }
         self.input_queue.user_turn_pending_start = false;
         self.reset_safety_buffering_for_turn_start();
         self.turn_lifecycle.start(Instant::now());
@@ -171,7 +178,7 @@ impl ChatWidget {
         // If a stream is currently active, finalize it.
         self.flush_answer_and_plan_streams();
         self.flush_interrupt_activity();
-        self.finish_dynamic_activity();
+        self.finish_pending_tools();
         self.flush_unified_exec_wait_streak();
         self.flush_completed_tool_activity();
         if !from_replay {
@@ -364,7 +371,7 @@ impl ChatWidget {
     pub(super) fn finalize_turn(&mut self) {
         self.flush_answer_and_plan_streams();
         self.flush_interrupt_activity();
-        self.finish_dynamic_activity();
+        self.finish_pending_tools();
         if self.status_state.reasoning_resume_turn_id.is_some() {
             self.on_agent_reasoning_final();
         }
@@ -453,42 +460,79 @@ impl ChatWidget {
         true
     }
 
-    pub(super) fn cyber_policy_notice(&self) -> crate::daybreak::Notice {
-        let can_enable_daybreak =
-            self.daybreak_account_eligible() && !self.side_conversation_active();
-        let (model, _) = self.selected_model_and_effort();
+    pub(crate) fn cyber_policy_notice(&self) -> crate::daybreak::Notice {
+        if !self.daybreak_account_eligible() || self.side_conversation_active() {
+            return crate::daybreak::Notice::Apply;
+        }
+        let can_switch_model = !self.model_catalog.provider_may_have_changed()
+            && !self.restrict_model_picker_to_luna_reserve();
+        let model = self.selected_model();
         crate::daybreak::notice_for_setting(
             self.model_catalog.models(),
             &model,
-            self.daybreak_enabled_for_model(&model) && can_enable_daybreak,
-            can_enable_daybreak,
+            self.daybreak_enabled_for_model(&model),
+            can_switch_model,
         )
+    }
+
+    pub(super) fn daybreak_refusal_action(
+        &self,
+        notice: &crate::daybreak::Notice,
+    ) -> Option<SelectionItem> {
+        use crate::daybreak::Notice;
+        let thread_id = self.thread_id?;
+        let (name, action): (String, SelectionAction) = match notice {
+            Notice::Disabled => (
+                "Enable Daybreak".into(),
+                Box::new(move |tx| {
+                    tx.send(AppEvent::PersistDaybreakSelection {
+                        thread_id,
+                        enabled: true,
+                    })
+                }),
+            ),
+            Notice::SwitchModel(model) => {
+                let name = self.model_catalog.display_name(model);
+                let model = model.clone();
+                (
+                    format!("Switch to {name} and enable Daybreak"),
+                    Box::new(move |tx| {
+                        tx.send(AppEvent::SwitchToDaybreakModel {
+                            thread_id,
+                            model: model.clone(),
+                        })
+                    }),
+                )
+            }
+            Notice::Apply | Notice::Astra | Notice::Enabled => return None,
+        };
+        Some(SelectionItem {
+            name,
+            actions: vec![action],
+            dismiss_on_select: true,
+            ..Default::default()
+        })
     }
 
     pub(super) fn on_cyber_policy_error(&mut self) {
         let notice = self.cyber_policy_notice();
+        let action = self.daybreak_refusal_action(&notice);
+        let title = if matches!(notice, crate::daybreak::Notice::SwitchModel(_)) {
+            safety_recourse::SWITCH_MODEL_TITLE
+        } else {
+            "Turn on Daybreak for your next request?"
+        };
         self.input_queue.submit_pending_steers_after_interrupt = false;
         self.finalize_turn();
         self.add_to_history(history_cell::new_cyber_policy_error_event(notice));
-        if notice == crate::daybreak::Notice::Disabled
-            && !self.thread_usage.replaying_turn_completion
+        if !self.thread_usage.replaying_turn_completion
             && !self.blocks_direct_input
-            && let Some(thread_id) = self.thread_id
+            && let Some(action) = action
         {
             self.bottom_pane.show_selection_view(SelectionViewParams {
-                title: Some("Turn on Daybreak for your next request?".into()),
+                title: Some(title.into()),
                 items: vec![
-                    SelectionItem {
-                        name: "Enable Daybreak".into(),
-                        actions: vec![Box::new(move |tx| {
-                            tx.send(AppEvent::PersistDaybreakSelection {
-                                thread_id,
-                                enabled: true,
-                            })
-                        })],
-                        dismiss_on_select: true,
-                        ..Default::default()
-                    },
+                    action,
                     SelectionItem {
                         name: "Not now".into(),
                         dismiss_on_select: true,
@@ -571,11 +615,6 @@ impl ChatWidget {
         {
             return;
         }
-        let question_drafts = if self.thread_usage.replaying_turn_completion {
-            None
-        } else {
-            self.take_question_drafts()
-        };
         if codex_error_info == Some(AppServerCodexErrorInfo::MisalignmentPolicyViolation) {
             self.on_misalignment_policy_violation();
         } else if codex_error_info
@@ -601,13 +640,6 @@ impl ChatWidget {
             }
         } else {
             self.on_error(message);
-        }
-        if let Some(drafts) = question_drafts
-            && !self.has_misalignment_policy_violation()
-        {
-            self.bottom_pane.append_question_drafts(&drafts);
-            self.refresh_pending_input_preview();
-            self.request_redraw();
         }
     }
 

@@ -19,6 +19,14 @@ pub struct ModelProviderCapabilities {
     pub external_web_access: Option<bool>,
     /// Remote context-compaction protocol; omission preserves provider defaults.
     pub remote_compaction: Option<RemoteCompactionSupport>,
+    /// A trusted host can opt its Codex endpoint into tool search on a catalog miss.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub tool_search_fallback: bool,
+    /// The host vouches for this provider's route to the first-party Guardian catalog.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub trusted_guardian_catalog: bool,
 }
 
 /// Remote context-compaction protocols supported by a model provider.

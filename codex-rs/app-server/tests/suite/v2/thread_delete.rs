@@ -1,10 +1,12 @@
 use anyhow::Result;
+use app_test_support::ChatGptAuthFixture;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::create_fake_paginated_rollout;
 use app_test_support::create_fake_rollout;
 use app_test_support::create_mock_responses_server_repeating_assistant;
 use app_test_support::create_mock_responses_server_sequence;
+use app_test_support::write_chatgpt_auth;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::JSONRPCError;
 use codex_app_server_protocol::RequestId;
@@ -22,16 +24,21 @@ use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
+use codex_config::types::AuthCredentialsStoreMode;
 use codex_core::find_thread_path_by_id_str;
 use codex_features::Feature;
 use codex_guardian_v3::local_board_options as guardian_board_options;
 use codex_message_board::LocalBoardOptions;
 use codex_message_board::configure_local_board;
+use codex_model_provider::DEFAULT_CHATGPT_BASE_URL;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HistoryPosition;
+use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::ThreadSource;
 use codex_state::DirectionalThreadSpawnEdgeStatus;
 use codex_state::SqliteConfig;
 use codex_state::StateRuntime;
+use codex_state::ThreadMetadataBuilder;
 use codex_utils_absolute_path::test_support::PathExt;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
@@ -74,17 +81,7 @@ async fn thread_delete_rejects_paginated_writer_owned_by_another_process() -> Re
         .with_codex_home(codex_home.path())
         .build_initialized()
         .await?;
-    let request_id = other
-        .send_thread_delete_request(ThreadDeleteParams {
-            thread_id: thread_id.clone(),
-            saved_side_chat_ids: None,
-        })
-        .await?;
-    let error: JSONRPCError = timeout(
-        DEFAULT_READ_TIMEOUT,
-        other.read_stream_until_error_message(RequestId::Integer(request_id)),
-    )
-    .await??;
+    let error = delete_error(&mut other, delete_params(&thread_id)).await?;
     assert_eq!(error.error.code, -32600);
     assert_eq!(
         error.error.message,
@@ -100,6 +97,364 @@ async fn thread_delete_rejects_paginated_writer_owned_by_another_process() -> Re
             },
         })
         .await?;
+    Ok(())
+}
+
+const RECEIPT_ERROR: &str =
+    "-32603: Could not record the deletion with ChatGPT. Reconnect and try deleting again.";
+const ENABLE_RECEIPTS: &str = "features.backend_first_thread_delete = true";
+const DELETE_USER: &str = "user-delete-fixture";
+const DELETE_ACCOUNT: &str = "eb8d010d-1f8a-40ab-9f4a-e57332893795";
+
+fn configure_delete(home: &Path, features: &str) -> Result<()> {
+    use base64::Engine;
+    let claims = json!({
+        "exp": chrono::Utc::now().timestamp() + 3600,
+        "session_id": "session-a", "iss": "https://auth.openai.com",
+        "https://api.openai.com/auth": {"chatgpt_user_id": DELETE_USER, "chatgpt_account_id": DELETE_ACCOUNT},
+    });
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+    write_chatgpt_auth(
+        home,
+        ChatGptAuthFixture::new(format!("e30.{payload}.c2ln"))
+            .account_id(DELETE_ACCOUNT)
+            .chatgpt_user_id(DELETE_USER)
+            .chatgpt_account_id(DELETE_ACCOUNT)
+            .plan_type("plus"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "chatgpt_base_url = {DEFAULT_CHATGPT_BASE_URL:?}\ncli_auth_credentials_store = \"file\"\n{features}"
+        ),
+    )?;
+    Ok(())
+}
+
+fn set_rollout_creator(path: &Path, user_id: &str) -> Result<()> {
+    let rollout = std::fs::read_to_string(path)?;
+    let (header, rest) = rollout.split_once('\n').expect("session metadata");
+    let mut meta: serde_json::Value = serde_json::from_str(header)?;
+    meta["payload"]["creator_user_id"] = json!(user_id);
+    meta["payload"]["creator_account_id"] = json!(DELETE_ACCOUNT);
+    std::fs::write(path, format!("{meta}\n{rest}"))?;
+    Ok(())
+}
+
+async fn start_delete_server(
+    home: &Path,
+    features: &str,
+) -> Result<(TestAppServer, std::sync::Arc<StateRuntime>)> {
+    configure_delete(home, features)?;
+    let state = StateRuntime::init(
+        SqliteConfig::new_for_testing(home.abs()),
+        "mock_provider".into(),
+    )
+    .await?;
+    let app = TestAppServer::builder()
+        .with_codex_home(home)
+        .without_auto_env()
+        .build_initialized()
+        .await?;
+    Ok((app, state))
+}
+
+async fn delete_fixture(
+    home: &Path,
+    minute: u8,
+    user_id: &str,
+    index: Option<&StateRuntime>,
+) -> Result<(ThreadId, std::path::PathBuf)> {
+    let thread_id = create_delete_test_rollout(home, minute, user_id)?;
+    let id = ThreadId::from_string(&thread_id)?;
+    let path = find_thread_path_by_id_str(home, &thread_id, /*state_db_ctx*/ None)
+        .await?
+        .expect("rollout fixture exists");
+    if let Some(state) = index {
+        let metadata =
+            ThreadMetadataBuilder::new(id, path.clone(), chrono::Utc::now(), SessionSource::Cli)
+                .with_creator_user_id(Some(user_id.to_string()))
+                .with_creator_account_id(Some(DELETE_ACCOUNT.to_string()))
+                .build("mock_provider");
+        state.upsert_thread(&metadata).await?;
+    } else {
+        set_rollout_creator(&path, user_id)?;
+    }
+    Ok((id, path))
+}
+
+async fn delete_thread(app: &mut TestAppServer, id: ThreadId) -> Result<ThreadDeleteResponse> {
+    app.request(|request_id| ClientRequest::ThreadDelete {
+        request_id,
+        params: delete_params(&id.to_string()),
+    })
+    .await
+}
+
+#[test_case::test_case(false; "default_off")]
+#[test_case::test_case(true; "enabled")]
+#[tokio::test]
+async fn thread_delete_requires_backend_acknowledgment_only_when_enabled(
+    enabled: bool,
+) -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let home = codex_home.path();
+    std::fs::write(home.join("requirements.toml"), "[application.network]")?;
+    let features = if enabled { ENABLE_RECEIPTS } else { "" };
+    let (mut app, state) = start_delete_server(home, features).await?;
+    let (id, rollout_path) = delete_fixture(home, /*minute*/ 0, DELETE_USER, Some(&state)).await?;
+    let result = delete_thread(&mut app, id).await;
+    if enabled {
+        assert_eq!(
+            result.expect_err("offline deletion").to_string(),
+            RECEIPT_ERROR
+        );
+    } else {
+        result?;
+    }
+    assert_eq!(rollout_path.exists(), enabled);
+    assert_eq!(state.get_thread(id).await?.is_some(), enabled);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_delete_shares_one_deadline_across_signed_receipts() -> Result<()> {
+    use core_test_support::runtime_auth::PROBE_SERVER;
+    use core_test_support::runtime_auth::run_harness_through_proxy_with_env;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::path;
+
+    const EXPECTED_IDS: &str = "CODEX_TEST_DELETE_EXPECTED_IDS";
+    if std::env::var_os(PROBE_SERVER).is_none() {
+        let server = MockServer::start().await;
+        Mock::given(path("/agent/register"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "runtime_agent_instance_id": "runtime-delete", "agent_host_id": "host-a",
+                "actor": {"kind": "chatgpt", "user_id": DELETE_USER, "account_id": DELETE_ACCOUNT},
+            })))
+            .mount(&server)
+            .await;
+        const EVENTS: &str = "/backend-api/codex/analytics-events/events";
+        // The first acknowledgment misses the deadline. The retry succeeds immediately.
+        for delay in [6, 0] {
+            Mock::given(path(EVENTS))
+                .and(wiremock::matchers::method("POST"))
+                .and(wiremock::matchers::header_regex(
+                    "authorization",
+                    "^AgentAssertion .+",
+                ))
+                .respond_with(
+                    ResponseTemplate::new(204).set_delay(std::time::Duration::from_secs(delay)),
+                )
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let expected = tempfile::NamedTempFile::new()?;
+        run_harness_through_proxy_with_env(
+            &server,
+            "suite::v2::thread_delete::thread_delete_shares_one_deadline_across_signed_receipts",
+            /*realtime_target*/ None,
+            &[(EXPECTED_IDS, expected.path().to_str())],
+        )
+        .await?;
+
+        // Check both attempts here, where an assertion failure fails the test.
+        let eligible: Vec<String> = serde_json::from_reader(expected.as_file())?;
+        let requests = server.received_requests().await.unwrap();
+        let batches: Vec<_> = requests.iter().filter(|r| r.url.path() == EVENTS).collect();
+        assert_eq!(batches.len(), 2);
+        for request in batches {
+            let body: serde_json::Value = request.body_json()?;
+            let mut ids: Vec<_> = body["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["event_params"]["thread_id"].as_str().unwrap())
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, eligible);
+        }
+        return Ok(());
+    }
+
+    let codex_home = TempDir::new()?;
+    let home = codex_home.path();
+    let features = format!(
+        "{ENABLE_RECEIPTS}\nanalytics.enabled = false\n\
+         features.runtime_agent_instances = {{ enabled = true, mode = 'assertion_only' }}"
+    );
+    let (mut app, state) = start_delete_server(home, &features).await?;
+    let indexed = Some(state.as_ref());
+    let (parent, path) = delete_fixture(home, /*minute*/ 0, DELETE_USER, indexed).await?;
+    let mut threads = vec![(parent, path, true)];
+    let mut eligible = vec![parent.to_string()];
+    // The last two children have ownership metadata only in their rollout files.
+    for (minute, owner, index) in [
+        (1, DELETE_USER, indexed),
+        (2, DELETE_USER, indexed),
+        (3, DELETE_USER, indexed),
+        (4, DELETE_USER, None),
+        (5, "other-user", None),
+    ] {
+        let (id, path) = delete_fixture(home, minute, owner, index).await?;
+        state
+            .upsert_thread_spawn_edge(parent, id, DirectionalThreadSpawnEdgeStatus::Closed)
+            .await?;
+        threads.push((id, path, index.is_some()));
+        if owner == DELETE_USER {
+            eligible.push(id.to_string());
+        }
+    }
+    eligible.sort_unstable();
+    std::fs::write(std::env::var(EXPECTED_IDS)?, serde_json::to_vec(&eligible)?)?;
+
+    let error = delete_thread(&mut app, parent)
+        .await
+        .expect_err("receipt deadline");
+    assert_eq!(error.to_string(), RECEIPT_ERROR);
+    for (id, path, was_indexed) in &threads {
+        assert!(path.exists());
+        assert_eq!(state.get_thread(*id).await?.is_some(), *was_indexed);
+    }
+
+    delete_thread(&mut app, parent).await?;
+    // Siblings are listed by ID and deleted in reverse order, parent last.
+    threads[1..].sort_by_key(|(id, _, _)| id.to_string());
+    for (id, path, _) in threads.into_iter().rev() {
+        assert!(!path.exists());
+        assert!(state.get_thread(id).await?.is_none());
+        let event: ThreadDeletedNotification = timeout(
+            DEFAULT_READ_TIMEOUT,
+            app.read_notification("thread/deleted"),
+        )
+        .await??;
+        assert_eq!(event.thread_id, id.to_string());
+    }
+    Ok(())
+}
+
+fn delete_params(thread_id: &str) -> ThreadDeleteParams {
+    ThreadDeleteParams {
+        thread_id: thread_id.to_owned(),
+        saved_side_chat_ids: None,
+    }
+}
+
+async fn delete_error(app: &mut TestAppServer, params: ThreadDeleteParams) -> Result<JSONRPCError> {
+    let request = app.send_thread_delete_request(params).await?;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_stream_until_error_message(RequestId::Integer(request)),
+    )
+    .await?
+}
+
+async fn loaded_thread_ids(app: &mut TestAppServer) -> Result<Vec<String>> {
+    let loaded: ThreadLoadedListResponse = app
+        .request(|request_id| ClientRequest::ThreadLoadedList {
+            request_id,
+            params: ThreadLoadedListParams::default(),
+        })
+        .await?;
+    Ok(loaded.data)
+}
+
+#[tokio::test]
+async fn thread_delete_image_preflight_failure_preserves_loaded_thread() -> Result<()> {
+    let home = TempDir::new()?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let thread = app.start_thread(ThreadStartParams::default()).await?.thread;
+    std::fs::write(home.path().join("rollout-images"), b"not a directory")?;
+    let error = delete_error(&mut app, delete_params(&thread.id)).await?;
+    assert!(error.error.message.contains("image"));
+    assert_eq!(loaded_thread_ids(&mut app).await?, vec![thread.id]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_delete_retries_saved_side_chat_cleanup_only_for_its_parent() -> Result<()> {
+    let home = TempDir::new()?;
+    let home = home.path();
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home)
+        .build_initialized()
+        .await?;
+    let sqlite = SqliteConfig::new_for_testing(home.abs());
+    let state = StateRuntime::init(sqlite.clone(), "mock_provider".into()).await?;
+    let parent = ThreadId::new();
+    let child = ThreadId::new();
+    let filename = format!("rollout-2026-10-01T12-00-00-{child}.jsonl");
+    let mut metadata = codex_state::ThreadMetadataBuilder::new(
+        child,
+        home.join(&filename),
+        chrono::Utc::now(),
+        codex_protocol::protocol::SessionSource::Cli,
+    )
+    .build("mock_provider");
+    metadata.attached_thread_parent_id = Some(parent);
+    metadata.thread_source = Some(ThreadSource::Feature(ThreadSource::TUI_SIDE_CHAT.into()));
+    state.upsert_thread(&metadata).await?;
+    let item =
+        codex_rollout::RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::UserMessage(
+            codex_protocol::protocol::UserMessageEvent {
+                images: Some(vec!["data:image/png;base64,YQ==".into()]),
+                ..Default::default()
+            },
+        ));
+    codex_rollout::externalize_rollout_images(
+        home,
+        codex_rollout::RolloutImageOwner::new(parent.into(), parent),
+        &mut [item],
+    )
+    .await?;
+    let params = ThreadDeleteParams {
+        thread_id: parent.to_string(),
+        saved_side_chat_ids: Some(vec![child.to_string()]),
+    };
+
+    // A moved rollout with a different fork parent overrides the stale attachment.
+    let archive = home.join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR);
+    std::fs::create_dir_all(&archive)?;
+    let moved = archive.join(filename);
+    let meta = codex_protocol::protocol::SessionMeta {
+        id: child,
+        session_id: child.into(),
+        forked_from_id: Some(ThreadId::new()),
+        ..Default::default()
+    };
+    let line = json!({"timestamp":"2026-10-01T12:00:00Z", "type":"session_meta", "payload": meta});
+    std::fs::write(&moved, format!("{line}\n"))?;
+    let error = delete_error(&mut app, params.clone()).await?.error.message;
+    assert!(error.contains("outside the TUI sidebar"), "{error}");
+    std::fs::remove_file(moved)?;
+
+    // Only the parent's image owner remains. If SQLite cleanup fails after
+    // releasing it, the child attachment still proves the retry is valid.
+    let pool = sqlite.open_read_write_pool(&sqlite.state_db_path()).await?;
+    sqlx::query(
+        "CREATE TRIGGER fail_delete BEFORE DELETE ON threads BEGIN SELECT RAISE(ABORT, 'cleanup failed'); END",
+    )
+    .execute(&pool)
+    .await?;
+    let error = delete_error(&mut app, params.clone()).await?.error.message;
+    assert!(error.contains("failed to delete thread state"), "{error}");
+    assert!(!codex_rollout::has_thread_images(home, &[parent]).await?);
+    assert!(state.get_thread(child).await?.is_some());
+    sqlx::query("DROP TRIGGER fail_delete")
+        .execute(&pool)
+        .await?;
+    let _: ThreadDeleteResponse = app
+        .request(|request_id| ClientRequest::ThreadDelete { request_id, params })
+        .await?;
+    assert!(state.get_thread(child).await?.is_none());
     Ok(())
 }
 
@@ -126,7 +481,6 @@ async fn thread_delete_deletes_spawned_descendants() -> Result<()> {
     let parent_thread_id = ThreadId::from_string(&parent_id)?;
     let child_thread_id = ThreadId::from_string(&child_id)?;
     let grandchild_thread_id = ThreadId::from_string(&grandchild_id)?;
-
     for (parent, child, status) in [
         (
             parent_thread_id,
@@ -153,10 +507,7 @@ async fn thread_delete_deletes_spawned_descendants() -> Result<()> {
     let _: ThreadDeleteResponse = mcp
         .request(|request_id| ClientRequest::ThreadDelete {
             request_id,
-            params: ThreadDeleteParams {
-                thread_id: parent_id.clone(),
-                saved_side_chat_ids: None,
-            },
+            params: delete_params(&parent_id),
         })
         .await?;
 
@@ -214,6 +565,11 @@ async fn thread_delete_preflights_external_fork_references_for_spawned_subtrees(
     )
     .await?
     .expect("parent rollout path");
+    // With outbound requests denied, fork validation must win over the receipt error.
+    let home = codex_home.path();
+    std::fs::write(home.join("requirements.toml"), "[application.network]")?;
+    configure_delete(home, ENABLE_RECEIPTS)?;
+    set_rollout_creator(&parent_path, DELETE_USER)?;
     let external_path = find_thread_path_by_id_str(
         codex_home.path(),
         &external_thread_id.to_string(),
@@ -253,17 +609,7 @@ async fn thread_delete_preflights_external_fork_references_for_spawned_subtrees(
         .build_initialized()
         .await?;
 
-    let delete_id = mcp
-        .send_thread_delete_request(ThreadDeleteParams {
-            thread_id: parent_id.clone(),
-            saved_side_chat_ids: None,
-        })
-        .await?;
-    let delete_err: JSONRPCError = timeout(
-        DEFAULT_READ_TIMEOUT,
-        mcp.read_stream_until_error_message(RequestId::Integer(delete_id)),
-    )
-    .await??;
+    let delete_err = delete_error(&mut mcp, delete_params(&parent_id)).await?;
     assert_eq!(
         delete_err.error.message,
         format!("cannot delete thread {parent_thread_id}: forked history still references it")
@@ -336,29 +682,14 @@ async fn thread_delete_handles_live_threads_before_rollout_exists() -> Result<()
         })
         .await?;
 
-    let delete_id = mcp
-        .send_thread_delete_request(ThreadDeleteParams {
-            thread_id: thread.id.clone(),
-            saved_side_chat_ids: None,
-        })
-        .await?;
-    let delete_err: JSONRPCError = timeout(
-        DEFAULT_READ_TIMEOUT,
-        mcp.read_stream_until_error_message(RequestId::Integer(delete_id)),
-    )
-    .await??;
+    let delete_err = delete_error(&mut mcp, delete_params(&thread.id)).await?;
     let expected_message = format!(
         "thread is not persisted and cannot be deleted: {}",
         thread.id
     );
     assert_eq!(delete_err.error.message, expected_message);
 
-    let ThreadLoadedListResponse { mut data, .. } = mcp
-        .request(|request_id| ClientRequest::ThreadLoadedList {
-            request_id,
-            params: ThreadLoadedListParams::default(),
-        })
-        .await?;
+    let mut data = loaded_thread_ids(&mut mcp).await?;
     data.sort();
     assert_eq!(data, vec![thread.id]);
 
@@ -499,10 +830,7 @@ async fn thread_delete_removes_persisted_boards_even_with_agent_feature_disabled
     let _: ThreadDeleteResponse = app
         .request(|request_id| ClientRequest::ThreadDelete {
             request_id,
-            params: ThreadDeleteParams {
-                thread_id: thread.id.clone(),
-                saved_side_chat_ids: None,
-            },
+            params: delete_params(&thread.id),
         })
         .await?;
     assert_eq!(board_counts(&pool).await?, (0, 0, 0));
@@ -580,17 +908,7 @@ async fn thread_delete_recovers_only_corrupt_board_with_agent_feature_disabled(
         .await?;
 
     // An ordinary open failure must leave both storage and the thread intact.
-    let request_id = app
-        .send_thread_delete_request(ThreadDeleteParams {
-            thread_id: thread_id.clone(),
-            saved_side_chat_ids: None,
-        })
-        .await?;
-    let error = timeout(
-        DEFAULT_READ_TIMEOUT,
-        app.read_stream_until_error_message(RequestId::Integer(request_id)),
-    )
-    .await??;
+    let error = delete_error(&mut app, delete_params(&thread_id)).await?;
     assert_eq!(error.error.code, -32603);
     assert!(database.is_dir());
     assert!(!home.path().join("db-backups").exists());
@@ -610,10 +928,7 @@ async fn thread_delete_recovers_only_corrupt_board_with_agent_feature_disabled(
     let _: ThreadDeleteResponse = app
         .request(|request_id| ClientRequest::ThreadDelete {
             request_id,
-            params: ThreadDeleteParams {
-                thread_id: thread_id.clone(),
-                saved_side_chat_ids: None,
-            },
+            params: delete_params(&thread_id),
         })
         .await?;
     assert_eq!(

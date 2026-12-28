@@ -95,7 +95,7 @@ fn resolve_resource_server<'a>(
     ensure_model_can_access_mcp_server(&step.turn, key.name())?;
     if catalog.exposure().environment_id(key).is_some()
         && environment_id.is_none()
-        && step.environments.environments.len() > 1
+        && step.environments.registrations().len() > 1
     {
         return Err(FunctionCallError::RespondToModel(format!(
             "environment_id is required for MCP server '{server}' when multiple environments are selected"
@@ -202,6 +202,7 @@ impl ListResourceArgs {
 struct ReadResourceArgs {
     server: String,
     uri: String,
+    origin_call_id: Option<String>,
     environment_id: Option<String>,
 }
 
@@ -210,10 +211,14 @@ impl ReadResourceArgs {
         let Self {
             server,
             uri,
+            origin_call_id,
             environment_id,
         } = parse_args(arguments)?;
         Ok(Self {
             server: normalize_required_string("server", server)?,
+            origin_call_id: origin_call_id
+                .map(|id| normalize_required_string("origin_call_id", id))
+                .transpose()?,
             uri: normalize_required_string("uri", uri)?,
             environment_id: normalize_optional_string(environment_id),
         })

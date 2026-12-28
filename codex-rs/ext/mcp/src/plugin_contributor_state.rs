@@ -5,6 +5,7 @@ use crate::catalog_observability::record_catalog;
 use codex_core_plugins::PluginCatalog;
 use codex_core_plugins::PluginRootOwnership;
 use codex_core_plugins::catalog_from_snapshots;
+use codex_exec_server::EnvironmentAccessKey;
 use codex_exec_server::ExecutorCapabilityDiscoveryV2Snapshot;
 use codex_exec_server::FileSystemSandboxContext;
 use codex_extension_api::CatalogRefreshBackoff;
@@ -44,6 +45,8 @@ impl PluginsThreadState {
 pub(crate) struct PluginContributorState {
     pub(crate) extension_metrics: Option<Arc<dyn ExtensionMetrics>>,
     pub(crate) plugins_enabled: bool,
+    /// Revoked on the first authoritative discovery or when cloud plugins are disabled.
+    pub(crate) can_prewarm_initial_catalog: bool,
     pub(crate) cloud_generation: Option<CloudPluginGeneration>,
     pub(crate) cloud_retry: Option<CatalogRefreshBackoff>,
     pub(crate) executor_catalog: Option<PluginCatalog>,
@@ -76,6 +79,18 @@ impl CloudPluginGeneration {
 }
 
 impl PluginContributorState {
+    /// Keep one entry per root across rebindings, replacing both cached results together.
+    pub(crate) fn cache_root(&mut self, entry: CachedSelectedRoot) {
+        match self
+            .executor_cache
+            .iter_mut()
+            .find(|cached| cached.root == entry.root)
+        {
+            Some(previous) => *previous = entry,
+            None => self.executor_cache.push(entry),
+        }
+    }
+
     /// Reuses unchanged discovery and preserves surviving installations' order on refresh.
     pub(crate) fn update_executor_catalog(
         &mut self,
@@ -167,9 +182,20 @@ impl PluginContributorState {
 
 pub(crate) struct CachedSelectedRoot {
     pub(crate) root: SelectedCapabilityRoot,
+    pub(crate) file_system_key: EnvironmentAccessKey,
     pub(crate) ownership: Option<PluginRootOwnership>,
     pub(crate) ownership_sandbox: Option<Box<FileSystemSandboxContext>>,
     pub(crate) metadata: CachedPluginMetadata,
+}
+
+impl CachedSelectedRoot {
+    pub(crate) fn matches(
+        &self,
+        root: &SelectedCapabilityRoot,
+        key: &EnvironmentAccessKey,
+    ) -> bool {
+        self.root == *root && self.file_system_key.same_file_system(key)
+    }
 }
 
 /// Denied roots retain ownership without loading their capabilities.

@@ -12,6 +12,7 @@ use cap_std::fs::Dir;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::Turn;
+use codex_app_server_protocol::TurnItemsView;
 use codex_protocol::ThreadId;
 use codex_protocol::models::local_image_label_text;
 
@@ -19,6 +20,7 @@ use super::App;
 use crate::app_event::TranscriptExportDestination;
 use crate::app_server_session::AppServerSession;
 use crate::app_server_session::HistoryHydrationScope;
+use crate::app_server_session::IncompleteExport;
 use crate::app_server_session::is_history_pagination_unsupported;
 use crate::history_cell::AgentMarkdownCell;
 use crate::history_cell::HistoryCell;
@@ -38,6 +40,7 @@ impl App {
         tui: &mut crate::tui::Tui,
         app_server: &mut AppServerSession,
         destination: TranscriptExportDestination,
+        loaded_only: bool,
     ) -> Result<(), String> {
         let thread_id = self
             .chat_widget
@@ -48,14 +51,25 @@ impl App {
         } else {
             RawReasoningVisibility::Hidden
         };
-        let cells = load_export_transcript(
-            app_server,
-            thread_id,
-            visibility,
-            Some(&self.config),
-            self.transcript_cells.clone(),
-        )
-        .await?;
+        let running = self.chat_widget.is_user_turn_pending_or_running();
+        if running && !loaded_only {
+            return Err(
+                "A turn started. Wait for it to finish to export the full conversation.".into(),
+            );
+        }
+        let cells = if loaded_only {
+            self.chat_widget
+                .live_export_snapshot(&self.transcript_cells)
+        } else {
+            load_export_transcript(
+                app_server,
+                thread_id,
+                visibility,
+                Some(&self.config),
+                self.transcript_cells.clone(),
+            )
+            .await?
+        };
         let markdown = render_markdown_transcript(&cells)?;
         let path = match destination {
             TranscriptExportDestination::Clipboard => {
@@ -63,7 +77,11 @@ impl App {
                     &markdown,
                     crate::clipboard_copy::CopyFormat::PlainText,
                 );
-                self.chat_widget.show_copy_result("conversation", result);
+                if running {
+                    self.chat_widget.show_selection_copy_result(result);
+                } else {
+                    self.chat_widget.show_copy_result("conversation", result);
+                }
                 return Ok(());
             }
             TranscriptExportDestination::File(path) => {
@@ -75,7 +93,8 @@ impl App {
                 match write_transcript(cwd, &path, &markdown)? {
                     SaveOutcome::Saved(path) => path,
                     SaveOutcome::AlreadyExists(conflict) => {
-                        self.chat_widget.show_transcript_export_conflict(conflict);
+                        self.chat_widget
+                            .show_transcript_export_conflict(conflict, loaded_only);
                         return Ok(());
                     }
                 }
@@ -87,10 +106,13 @@ impl App {
                 conflict.path
             }
         };
-        self.chat_widget.add_info_message(
-            format!("Saved conversation to {}", path.display()),
-            /*hint*/ None,
-        );
+        let what = if loaded_only {
+            "loaded conversation"
+        } else {
+            "conversation"
+        };
+        self.chat_widget
+            .add_command_feedback(Ok(format!("Saved {what} to {}", path.display())));
         Ok(())
     }
 }
@@ -116,7 +138,7 @@ pub(super) async fn load_export_transcript(
             /*item_cursor*/ None,
             /*config*/ None,
             /*local_settings*/ None,
-            HistoryHydrationScope::Complete,
+            HistoryHydrationScope::Export,
         )
         .await
     {
@@ -125,12 +147,20 @@ pub(super) async fn load_export_transcript(
             Some(TypedRequestError::Server { source, .. })
                 if is_history_pagination_unsupported(source)
         ) {
+            let allow_excerpt = !error.is::<IncompleteExport>();
+            let full = |turn: &Turn| turn.items_view == TurnItemsView::Full;
             match app_server
                 .thread_read(thread_id, /*include_turns*/ true)
                 .await
             {
-                Ok(legacy) if !legacy.turns.is_empty() => thread = legacy,
-                _ => return Ok(visible_transcript),
+                Ok(legacy)
+                    if !legacy.turns.is_empty()
+                        && (allow_excerpt || legacy.turns.iter().all(full)) =>
+                {
+                    thread = legacy
+                }
+                _ if allow_excerpt => return Ok(visible_transcript),
+                _ => return Err(format!("could not load conversation history: {error}")),
             }
         } else {
             return Err(format!("could not load conversation history: {error}"));
@@ -273,6 +303,7 @@ fn render_markdown_transcript(cells: &[Arc<dyn HistoryCell>]) -> Result<String, 
                     let text = line.to_string();
                     [
                         "• Saved conversation to ",
+                        "• Saved loaded conversation to ",
                         "• Copied conversation to clipboard",
                         "■ Export failed: ",
                         "■ Copy failed: ",
@@ -323,7 +354,7 @@ pub(crate) struct ExportConflict {
 }
 
 // Open each component of an already resolved path without following new symlinks.
-fn open_export_directory(path: &Path) -> io::Result<Dir> {
+pub(super) fn open_directory_nofollow(path: &Path) -> io::Result<Dir> {
     let mut components = path.ancestors().collect::<Vec<_>>();
     let root = components.pop().ok_or(io::ErrorKind::InvalidInput)?;
     let mut dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
@@ -337,7 +368,7 @@ impl ExportConflict {
     pub(crate) fn new(path: &Path) -> io::Result<Self> {
         let parent = dunce::canonicalize(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        let dir = open_export_directory(&parent)?;
+        let dir = open_directory_nofollow(&parent)?;
         let directory = dir.dir_metadata()?;
         let file = dir.symlink_metadata(name)?;
         Ok(Self {
@@ -364,7 +395,7 @@ impl ExportConflict {
                 "cannot replace exports on network shares. Choose another name",
             ));
         }
-        let dir = open_export_directory(parent)?;
+        let dir = open_directory_nofollow(parent)?;
         let directory = dir.dir_metadata()?;
         if self.directory != (directory.dev(), directory.ino()) {
             return Err(io::Error::other(

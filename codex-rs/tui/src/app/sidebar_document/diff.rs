@@ -113,8 +113,8 @@ impl App {
                     source,
                     cwd,
                     backend,
-                    /*location*/ None,
-                    State::Loading(Instant::now()),
+                    super::PreviewTarget::Unknown,
+                    State::Loading(Instant::now(), /*position*/ None),
                     DocumentAccess::User,
                 ),
             );

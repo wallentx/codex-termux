@@ -1,5 +1,6 @@
 use codex_config::test_support::CloudConfigBundleFixture;
 use codex_config::types::AuthCredentialsStoreMode;
+use codex_core::CompositePluginProvider;
 use codex_core::ModelClient;
 use codex_core::NewThread;
 use codex_core::Prompt;
@@ -278,13 +279,7 @@ async fn bedrock_function_continuation_replays_assistant_commentary(
             "start_index": 0, "end_index": 6
         }]}
     ]);
-    let mut expected_content = commentary["item"]["content"].clone();
-    if provider_id == AMAZON_BEDROCK_PROVIDER_ID {
-        expected_content[0]
-            .as_object_mut()
-            .expect("output text part")
-            .remove("annotations");
-    }
+    let expected_content = commentary["item"]["content"].clone();
     let reasoning = ev_reasoning_item("rs_plan", &[], &[]);
     let mut answer = ev_assistant_message("msg_answer", "Checked.");
     answer["item"]["phase"] = json!("final_answer");
@@ -692,6 +687,10 @@ async fn sends_local_audio_to_responses() -> anyhow::Result<()> {
         UserInput::LocalAudio {
             path: missing.clone(),
         },
+        UserInput::Text {
+            text: "</audio>".into(),
+            text_elements: Vec::new(),
+        },
     ];
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(input.clone()))
@@ -713,10 +712,11 @@ async fn sends_local_audio_to_responses() -> anyhow::Result<()> {
     let request = response_mock.single_request();
     assert!(request.has_content_kinds(&[
         "user.audio",
-        "user.text",
-        "user.text",
+        "user.audio_preparation_error",
+        "audio.wrapper",
         "user.audio",
-        "user.text",
+        "audio.wrapper",
+        "user.audio_preparation_error",
         "user.text"
     ]));
     let user_message = request
@@ -753,6 +753,7 @@ async fn sends_local_audio_to_responses() -> anyhow::Result<()> {
                 "type": "input_text",
                 "text": format!("Codex could not read the local audio at `{missing}`: {missing_error}"),
             },
+            {"type": "input_text", "text": "</audio>"},
         ])
     );
 
@@ -783,7 +784,21 @@ async fn response_item_ids_persist_across_resume_and_preserve_server_ids() -> an
         .clone()
         .expect("rollout path");
 
-    initial.submit_turn("before resume").await?;
+    let request = TurnInputRequest::user_input(vec![UserInput::Text {
+        text: "before resume".to_string(),
+        text_elements: Vec::new(),
+    }]);
+    let codex_core::TurnInputSubmission::Started {
+        user_item_uuid: Some(uuid),
+        ..
+    } = initial.codex.start_or_steer_turn(request).await?
+    else {
+        anyhow::bail!("expected a user item ID");
+    };
+    wait_for_event(&initial.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
     initial.codex.submit(Op::Shutdown).await?;
     wait_for_event(&initial.codex, |event| {
         matches!(event, EventMsg::ShutdownComplete)
@@ -796,13 +811,8 @@ async fn response_item_ids_persist_across_resume_and_preserve_server_ids() -> an
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 2);
     let user_id = response_message_item_id(&requests[0], "user", "before resume");
-    let user_uuid = user_id
-        .strip_prefix("msg_")
-        .expect("message ID should have the Responses API prefix");
-    assert_eq!(
-        Uuid::parse_str(user_uuid)?.get_version(),
-        Some(uuid::Version::SortRand)
-    );
+    assert_eq!(uuid.get_version(), Some(uuid::Version::SortRand));
+    assert_eq!(user_id, format!("msg_input_{uuid}"));
     assert_eq!(
         response_message_item_id(&requests[1], "user", "before resume"),
         user_id
@@ -1433,7 +1443,7 @@ async fn resume_replays_legacy_js_repl_image_rollout_shapes() {
                 role: "user".to_string(),
                 content: vec![ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: legacy_image_url.to_string(),
+                        image_url: Arc::from(legacy_image_url),
                     },
                     detail: Some(DEFAULT_IMAGE_DETAIL),
                 }],
@@ -1577,7 +1587,7 @@ async fn resume_replays_image_tool_outputs_with_detail() {
                 output: FunctionCallOutputPayload::from_content_items(vec![
                     FunctionCallOutputContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: image_url.to_string(),
+                            image_url: Arc::from(image_url),
                         },
                         detail: Some(ImageDetail::Original),
                     },
@@ -1609,7 +1619,7 @@ async fn resume_replays_image_tool_outputs_with_detail() {
                 output: FunctionCallOutputPayload::from_content_items(vec![
                     FunctionCallOutputContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: image_url.to_string(),
+                            image_url: Arc::from(image_url),
                         },
                         detail: Some(ImageDetail::Original),
                     },
@@ -2236,6 +2246,7 @@ async fn prefers_apikey_when_config_prefers_apikey_even_with_chatgpt_tokens() {
             Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
         ),
         codex_core::CodexAppsToolsCache::default(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
         SessionSource::Exec,
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
         empty_extension_registry(),
@@ -2841,11 +2852,23 @@ async fn omits_environment_context_when_configured_off() {
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn powershell_shell_version_is_model_visible_only_when_enabled() -> anyhow::Result<()> {
-    core_test_support::skip_if_remote!(Ok(()), "requires local Windows PowerShell execution");
+    core_test_support::skip_if_remote!(Ok(()), "shell version is only probed for local shells");
 
-    let shell_path = codex_shell_command::powershell::try_find_powershell_executable_blocking()
-        .ok_or_else(|| anyhow::anyhow!("Windows PowerShell is unavailable"))?
-        .to_path_buf();
+    // Exercise the real version probe and rendering without depending on how quickly the host
+    // can cold-start Windows PowerShell within the production probe's best-effort deadline.
+    let fixture = TempDir::new()?;
+    let shell_path = fixture.path().join("powershell.cmd");
+    std::fs::write(
+        &shell_path,
+        concat!(
+            "@echo off\r\n",
+            "if not \"%~1\"==\"-NoProfile\" exit /b 1\r\n",
+            "if not \"%~2\"==\"-NonInteractive\" exit /b 1\r\n",
+            "if not \"%~3\"==\"-Command\" exit /b 1\r\n",
+            "if not \"%~4\"==\"$PSVersionTable.PSVersion.ToString()\" exit /b 1\r\n",
+            "echo 7.42.1\r\n",
+        ),
+    )?;
     for enabled in [false, true] {
         let server = MockServer::start().await;
         let response = mount_sse_once(&server, sse(vec![ev_completed("done")])).await;
@@ -2871,8 +2894,13 @@ async fn powershell_shell_version_is_model_visible_only_when_enabled() -> anyhow
             "user",
             "<shell>powershell</shell>"
         ));
+        let version_marker = if enabled {
+            "<shell_version>7.42</shell_version>"
+        } else {
+            "<shell_version"
+        };
         assert_eq!(
-            message_input_text_contains(&request, "user", "<shell_version>5.1</shell_version>"),
+            message_input_text_contains(&request, "user", version_marker),
             enabled,
             "PowerShell shell version must follow its feature flag"
         );
@@ -4271,7 +4299,7 @@ async fn incomplete_response_is_terminal(
         config.model_provider.request_max_retries = Some(0);
     });
     let test = if let Some(server) = &websocket_server {
-        builder.build_with_websocket_server(server).await?
+        builder.build_with_prewarmed_websocket(server).await?
     } else {
         builder.build_with_auto_env(&server).await?
     };

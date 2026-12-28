@@ -161,7 +161,7 @@ fn provider(name: &str) -> Provider {
             retry_5xx: false,
             retry_transport: true,
         },
-        stream_idle_timeout: Duration::from_millis(10),
+        stream_idle_timeout: Duration::from_secs(5),
     }
 }
 
@@ -595,6 +595,35 @@ async fn responses_retry_keeps_tool_results_and_redirect_omits_them() -> Result<
 }
 
 #[tokio::test]
+async fn streaming_client_times_out_waiting_for_response_headers() -> Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(2))
+                .set_body_raw("", "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut provider = provider("openai");
+    provider.base_url = server.uri();
+    provider.retry.max_attempts = 0;
+    provider.stream_idle_timeout = Duration::from_millis(250);
+    let transport =
+        codex_client::ReqwestTransport::from_http_client(HttpClientBuilder::new().build_direct()?);
+    let client = ResponsesClient::new(transport, provider, Arc::new(NoAuth));
+    let result = client
+        .stream_request(sampling_request(vec![]), ResponsesOptions::default())
+        .await;
+    assert!(matches!(
+        result,
+        Err(ApiError::Transport(TransportError::Timeout))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn streaming_client_retries_on_transport_error() -> Result<()> {
     let transport = FlakyTransport::new();
     let mut provider = provider("openai");
@@ -866,5 +895,63 @@ async fn async_auth_provider_rejects_sync_resolution_and_authenticates_requests(
         requests[0].headers.get(http::header::AUTHORIZATION),
         Some(&HeaderValue::from_static("Bearer async-auth"))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn responses_websocket_tracks_host_after_authentication() -> Result<()> {
+    use codex_api::ResponsesWebsocketClient;
+    use codex_http_client::HttpClientFactory;
+    use codex_http_client::OutboundProxyPolicy;
+
+    struct ExplicitHostAuth(HeaderValue);
+
+    impl AuthProvider for ExplicitHostAuth {
+        fn add_auth_headers(&self, _headers: &mut HeaderMap) -> Result<(), AuthError> {
+            Err(AuthError::Build("requires async header resolution".into()))
+        }
+
+        fn apply_auth_headers(&self, mut headers: HeaderMap) -> codex_api::AuthHeadersFuture<'_> {
+            Box::pin(async move {
+                headers.insert(http::header::HOST, self.0.clone());
+                Ok(headers)
+            })
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await?;
+            let _socket = tokio_tungstenite::accept_async(stream).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let mut provider = provider("loopback");
+    provider.base_url = format!("http://{address}");
+    let factory = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
+    let auth: [Arc<dyn AuthProvider>; 2] = [
+        Arc::new(NoAuth),
+        Arc::new(ExplicitHostAuth(address.to_string().parse()?)),
+    ];
+    let mut uses_url_host = Vec::new();
+    for auth in auth {
+        let connection = tokio::time::timeout(
+            Duration::from_secs(5),
+            ResponsesWebsocketClient::new(provider.clone(), auth).connect(
+                &factory,
+                HeaderMap::new(),
+                HeaderMap::new(),
+                /*turn_state*/ None,
+                /*telemetry*/ None,
+            ),
+        )
+        .await??;
+        uses_url_host.push(connection.uses_url_host());
+    }
+    assert_eq!(uses_url_host, [true, false]);
+    server.await??;
     Ok(())
 }

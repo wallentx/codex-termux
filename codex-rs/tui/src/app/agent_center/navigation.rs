@@ -12,6 +12,9 @@ pub(super) const STATUS_COLUMNS_MIN_WIDTH: u16 = 57;
 pub(super) enum TaskListRow {
     Archived,
     Group(usize),
+    StartingGroup,
+    Starting,
+    StartingContext,
     Task(usize),
     Context(usize),
     Gap,
@@ -30,7 +33,9 @@ impl TaskListRow {
         match self {
             Self::Task(index) => Some(*index),
             Self::Dot(index) => Some(*index),
-            Self::DotNotice(_) => None,
+            Self::DotNotice(_) | Self::StartingGroup | Self::Starting | Self::StartingContext => {
+                None
+            }
             Self::ShowMore => Some(usize::MAX),
             Self::Archived | Self::Group(_) | Self::Context(_) | Self::Gap => None,
         }
@@ -82,6 +87,78 @@ pub(super) fn visible_page(
 }
 
 impl AgentsOverviewView {
+    /// Insert only into the draft's display rows. A pending task has no thread ID,
+    /// pin, or actions and must not move the live selection or scroll position.
+    pub(super) fn insert_starting_task(
+        &self,
+        task: &StartingTask,
+        state: &AgentsOverviewViewState,
+        entries: &mut Vec<TaskListRow>,
+        page: &mut Range<usize>,
+    ) {
+        let height = usize::from(state.scroll_area.height);
+        let mut at = 0;
+        let mut grouped = false;
+        if height > 1
+            && matches!(
+                state.grouping,
+                AgentsOverviewGrouping::Project | AgentsOverviewGrouping::Directory
+            )
+        {
+            // Reuse the resolved worktree identity, including for pinned or filtered
+            // siblings. Never probe a potentially remote filesystem during paint.
+            let sibling = self
+                .rows
+                .iter()
+                .position(|row| row.thread.cwd.as_path() == task.cwd);
+            let fallback = (task.cwd.clone(), PathBuf::new());
+            let project = sibling.map_or(&fallback, |i| &self.project_groups[i].key);
+            let directory = sibling.map_or(&task.cwd, |i| &self.directory_group_keys[i]);
+            at = entries.len();
+            for (pos, entry) in entries.iter().enumerate() {
+                match *entry {
+                    TaskListRow::Group(i) if i < self.rows.len() && !self.is_pinned(i) => {
+                        let order = if state.grouping == AgentsOverviewGrouping::Project {
+                            self.project_groups[i].key.cmp(project)
+                        } else {
+                            self.directory_group_keys[i].cmp(directory)
+                        };
+                        if !order.is_lt() {
+                            grouped = order.is_eq();
+                            at = pos + usize::from(grouped);
+                            break;
+                        }
+                    }
+                    TaskListRow::Archived | TaskListRow::ShowMore => {
+                        at = pos;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !grouped {
+                if at > 0 && !matches!(entries[at - 1], TaskListRow::Gap) {
+                    entries.insert(at, TaskListRow::Gap);
+                    at += 1;
+                }
+                entries.insert(at, TaskListRow::StartingGroup);
+                at += 1;
+            }
+        }
+        let heading = at.saturating_sub(1);
+        let context = state.list_width < STATUS_COLUMNS_MIN_WIDTH && height > 1 + (at - heading);
+        if !grouped && at < entries.len() {
+            entries.insert(at, TaskListRow::Gap);
+        }
+        entries.insert(at, TaskListRow::Starting);
+        if context {
+            entries.insert(at + 1, TaskListRow::StartingContext);
+        }
+        let end = at + 1 + usize::from(context);
+        page.start = page.start.min(heading).max(end.saturating_sub(height));
+        page.end = (page.start + height).min(entries.len());
+    }
+
     pub(super) fn center_rows(
         &self,
         indices: &[usize],
@@ -172,40 +249,33 @@ impl AgentsOverviewView {
         }
         let indices = self.selectable_indices();
         let entries = self.grouped_rows(&indices, &self.state());
-        let mut sections = Vec::new();
-        let mut current = None;
-        for row in entries {
-            match row {
-                TaskListRow::Group(index) => sections.push(index),
-                TaskListRow::Task(index) if index == self.selected => {
-                    current = sections.len().checked_sub(1)
-                }
-                TaskListRow::ShowMore if self.selected == usize::MAX => {
-                    current = Some(sections.len())
-                }
-                TaskListRow::Task(_)
-                | TaskListRow::Archived
-                | TaskListRow::Context(_)
-                | TaskListRow::Gap
-                | TaskListRow::ShowMore => {}
-                TaskListRow::Dot(index) => {
-                    if sections.is_empty() {
-                        sections.push(index);
-                    }
-                    if index == self.selected {
-                        current = sections.len().checked_sub(1);
-                    }
-                }
-                TaskListRow::DotNotice(_) => {}
-            }
-        }
-        let target = current.and_then(|current| match direction {
-            SectionDirection::Next => current.checked_add(1),
-            SectionDirection::Previous => current.checked_sub(1),
-        });
-        if let Some(index) = target.and_then(|target| sections.get(target)).copied() {
+        let Some(current) = entries
+            .iter()
+            .position(|row| row.selection_index() == Some(self.selected))
+        else {
+            return;
+        };
+
+        // Stop at group starts and both ends of the selectable list. A heading
+        // points to its first row, so skip it when that row is already selected.
+        let group_start = |row: &TaskListRow| match *row {
+            TaskListRow::Group(index) if index != self.selected => Some(index),
+            _ => None,
+        };
+        let target = match direction {
+            SectionDirection::Next => entries[current + 1..]
+                .iter()
+                .find_map(group_start)
+                .or(indices.last().copied()),
+            SectionDirection::Previous => entries[..current]
+                .iter()
+                .rev()
+                .find_map(group_start)
+                .or(indices.first().copied()),
+        };
+        if let Some(index) = target {
             self.selected = index;
-            self.state().show_more_selected = false;
+            self.state().show_more_selected = index == usize::MAX;
         }
     }
 

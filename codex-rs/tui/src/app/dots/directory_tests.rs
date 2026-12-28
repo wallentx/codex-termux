@@ -1,4 +1,5 @@
 #![cfg(test)]
+use super::tests::finish_dot_open;
 use super::*;
 use crate::bottom_pane::BottomPaneView;
 use crate::chatwidget::tests::helpers::render_bottom_popup;
@@ -155,11 +156,7 @@ async fn changing_login_after_a_cached_open_cannot_restore_the_previous_draft() 
     app.chat_widget.apply_external_edit("coding draft".into());
     let room = app.threads.dots.room.as_mut().unwrap();
     room.sync.poll = Some(AbortOnDropHandle::new(tokio::spawn(std::future::pending())));
-    app.request_dot(
-        &server,
-        Some("dot".into()),
-        /*return_to_on_failure*/ None,
-    );
+    app.request_dot(&server, Some("dot".into()), OpenOrigin::Conversation);
     let event = next_directory_event(&mut events, |event| matches!(event, Event::Loaded(..))).await;
     let Event::Loaded(_, Ok(Some(loaded))) = &event else {
         panic!("expected cached room")
@@ -171,9 +168,7 @@ async fn changing_login_after_a_cached_open_cannot_restore_the_previous_draft() 
     assert!(app.threads.dots.room.is_none());
     assert_eq!(app.chat_widget.composer_text_with_pending(), "coding draft");
     // An old directory response must not cancel the new login's independent open.
-    app.request_dot(
-        &server, /*target*/ None, /*return_to_on_failure*/ None,
-    );
+    app.request_dot(&server, /*target*/ None, OpenOrigin::Conversation);
     let opening = app.chat_widget.opening_dot.as_mut().unwrap();
     let generation = opening.generation;
     opening.display_name = Some("Previous account".into());
@@ -275,6 +270,7 @@ async fn visible_directory_refreshes_after_account_switch_in_either_event_order(
 }
 
 async fn mock_shared_dot(http: &MockServer) -> String {
+    super::tests::mock_dot_account(http).await;
     let shared = json!({"id":"shared", "display_name":"Shared Dot", "scope":"shared"});
     let room = Uuid::new_v4().to_string();
     for (endpoint, data) in [
@@ -285,7 +281,7 @@ async fn mock_shared_dot(http: &MockServer) -> String {
             format!("/messaging/rooms/{room}"),
             json!({
                 "id":room, "aeon_id":"shared",
-                "members":[
+                "membership_status":"active", "members":[
                     {"account_user_id":"viewer","aeon_id":null},
                     {"account_user_id":"dot-member","aeon_id":"shared"}
                 ]
@@ -345,6 +341,137 @@ async fn park_shared_dot(
     app.bind_thread_view(Some(thread));
     app.chat_widget.apply_external_edit("Coding draft".into());
     Ok(server)
+}
+
+#[tokio::test]
+async fn selecting_a_parked_dot_keeps_the_sidebar_open_by_default() -> Result<()> {
+    let http = MockServer::start().await;
+    let key = mock_shared_dot(&http).await;
+    let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
+    crate::app::test_support::enable_side_retention(&mut app)?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let mut server = park_shared_dot(&mut app, &mut tui, &http, &key).await?;
+
+    app.open_agents_overview(&server);
+    let dock_id = app.agents_overview.workspace.dock_id().unwrap();
+    let open = Event::Open(Some("shared".into()), OpenOrigin::CommandCenter(dock_id));
+    Box::pin(app.handle_dot(&mut tui, &mut server, open)).await?;
+    finish_dot_open(&mut app, &mut tui, &mut server, &mut events).await?;
+
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "Dot draft");
+    assert!(app.agents_overview.workspace.is_open());
+    assert!(!app.workspace_center_owns_input());
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cycling_to_a_parked_dot_keeps_a_later_command_center_open() -> Result<()> {
+    let http = MockServer::start().await;
+    let key = mock_shared_dot(&http).await;
+    let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
+    app.local_settings.tui.close_command_center_on_chat_switch = true;
+    crate::app::test_support::enable_side_retention(&mut app)?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let mut server = park_shared_dot(&mut app, &mut tui, &http, &key).await?;
+
+    assert!(app.cycle_dot(&mut tui, &mut server).await?);
+    app.open_agents_overview(&server);
+    finish_dot_open(&mut app, &mut tui, &mut server, &mut events).await?;
+
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "Dot draft");
+    assert!(app.workspace_center_owns_input());
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pending_dot_cannot_dismiss_a_reopened_command_center() -> Result<()> {
+    let http = MockServer::start().await;
+    let key = mock_shared_dot(&http).await;
+    let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
+    app.local_settings.tui.close_command_center_on_chat_switch = true;
+    app.local_settings.tui.keymap = toml::from_str("[list]\ncancel = 'f7'")?;
+    crate::app::test_support::enable_side_retention(&mut app)?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let mut server = park_shared_dot(&mut app, &mut tui, &http, &key).await?;
+
+    app.open_agents_overview(&server);
+    let dock_id = app.agents_overview.workspace.dock_id().unwrap();
+    let open = Event::Open(Some("shared".into()), OpenOrigin::CommandCenter(dock_id));
+    Box::pin(app.handle_dot(&mut tui, &mut server, open)).await?;
+    app.handle_workspace_key(&mut tui, &mut server, KeyCode::F(7).into())
+        .await;
+    assert!(!app.agents_overview.workspace.is_open());
+    app.open_agents_overview(&server);
+    assert!(app.workspace_center_owns_input());
+
+    finish_dot_open(&mut app, &mut tui, &mut server, &mut events).await?;
+
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "Dot draft");
+    assert!(app.workspace_center_owns_input());
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_cached_dot_open_survives_personal_token_rotation() -> Result<()> {
+    queued_dot_result_survives_rotation(/*discover*/ false).await
+}
+
+#[tokio::test]
+async fn queued_dot_directory_survives_personal_token_rotation() -> Result<()> {
+    queued_dot_result_survives_rotation(/*discover*/ true).await
+}
+
+async fn queued_dot_result_survives_rotation(discover: bool) -> Result<()> {
+    let http = MockServer::start().await;
+    let key = mock_shared_dot(&http).await;
+    let mut app = crate::app::test_support::make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    app.app_event_tx = AppEventSender::new(tx);
+    let mut server = park_shared_dot(&mut app, &mut tui, &http, &key).await?;
+    let room = app.threads.dots.room.as_ref().unwrap();
+    room.client
+        .snapshot(&room.profile, /*since*/ None)
+        .await
+        .expect("verify personal viewer");
+    let draft = room.input.clone();
+    let event = if discover {
+        app.discover_dot_for_agents(&server);
+        next_directory_event(&mut events, |e| matches!(e, Event::Discovered(_, Some(_)))).await
+    } else {
+        assert!(app.cycle_dot(&mut tui, &mut server).await?);
+        next_directory_event(
+            &mut events,
+            |e| matches!(e, Event::Loaded(_, Ok(Some(room))) if room.initial.is_none()),
+        )
+        .await
+    };
+    // Rotate after the worker finishes but before the queued result checks the login.
+    super::tests::seed_dot_membership(&app, "account", /*membership*/ None);
+    Box::pin(app.handle_dot(&mut tui, &mut server, event)).await?;
+    let room = app
+        .threads
+        .dots
+        .room
+        .as_ref()
+        .expect("preserve parked room");
+    if discover {
+        assert_eq!(room.input, draft);
+        assert!(!app.threads.dots.rows().is_empty());
+    } else {
+        let presented =
+            next_directory_event(&mut events, |e| matches!(e, Event::PresentHistory(..))).await;
+        Box::pin(app.handle_dot(&mut tui, &mut server, presented)).await?;
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "Dot draft");
+    }
+    server.shutdown().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -453,6 +580,7 @@ async fn embedded_shared_dot_open_preserves_dock_until_success() -> Result<()> {
 
     let mut app = crate::app::test_support::make_test_app().await;
     enable_side_retention(&mut app)?;
+    app.local_settings.tui.close_command_center_on_chat_switch = true;
     app.config.features.enable(Feature::TuiDots)?;
     app.config.chatgpt_base_url = http.uri();
     let token = super::tests::seed_dot_login(&app);
@@ -467,9 +595,7 @@ async fn embedded_shared_dot_open_preserves_dock_until_success() -> Result<()> {
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     app.app_event_tx = AppEventSender::new(tx);
 
-    app.request_dot(
-        &server, /*target*/ None, /*return_to_on_failure*/ None,
-    );
+    app.request_dot(&server, /*target*/ None, OpenOrigin::Conversation);
     let event = next_directory_event(&mut events, |event| matches!(event, Event::Loaded(..))).await;
     assert!(matches!(event, Event::Loaded(_, Ok(None))));
     Box::pin(app.handle_dot(&mut tui, &mut server, event)).await?;
@@ -490,8 +616,10 @@ async fn embedded_shared_dot_open_preserves_dock_until_success() -> Result<()> {
             .await;
         assert!(app.workspace_center_owns_input());
         let event =
-            next_directory_event(&mut events, |event| matches!(event, Event::Open(_))).await;
-        assert!(matches!(&event, Event::Open(Some(id)) if id == "shared"));
+            next_directory_event(&mut events, |event| matches!(event, Event::Open(..))).await;
+        assert!(
+            matches!(&event, Event::Open(Some(id), OpenOrigin::CommandCenter(_)) if id == "shared")
+        );
         Box::pin(app.handle_dot(&mut tui, &mut server, event)).await?;
         if cancel {
             Box::pin(app.handle_tui_event(
@@ -528,7 +656,7 @@ async fn embedded_shared_dot_open_preserves_dock_until_success() -> Result<()> {
         .await;
     app.handle_workspace_key(&mut tui, &mut server, KeyCode::Enter.into())
         .await;
-    let event = next_directory_event(&mut events, |event| matches!(event, Event::Open(_))).await;
+    let event = next_directory_event(&mut events, |event| matches!(event, Event::Open(..))).await;
     Box::pin(app.handle_dot(&mut tui, &mut server, event)).await?;
     let generation = app.chat_widget.opening_dot.as_ref().unwrap().generation;
     loop {
@@ -551,19 +679,27 @@ async fn embedded_shared_dot_open_preserves_dock_until_success() -> Result<()> {
     })
     .await;
     // Opt out and back in before this first open has finished presenting its history.
+    assert!(app.workspace_center_owns_input());
     toggle_dots_off_and_on(&mut app)?;
     Box::pin(app.handle_dot(&mut tui, &mut server, event)).await?;
+    let close = next_directory_event(&mut events, |e| matches!(e, Event::OptOut(_))).await;
+    Box::pin(app.handle_dot(&mut tui, &mut server, close)).await?;
+    // Interrupt the retry while its result is queued and the room still needs a snapshot.
+    let stale = next_directory_event(&mut events, |e| matches!(e, Event::Loaded(..))).await;
+    toggle_dots_off_and_on(&mut app)?;
+    Box::pin(app.handle_dot(&mut tui, &mut server, stale)).await?;
     let close = next_directory_event(&mut events, |e| matches!(e, Event::OptOut(_))).await;
     Box::pin(app.handle_dot(&mut tui, &mut server, close)).await?;
     let loaded = next_directory_event(&mut events, |e| matches!(e, Event::Loaded(..))).await;
     Box::pin(app.handle_dot(&mut tui, &mut server, loaded)).await?;
     let presented =
         next_directory_event(&mut events, |e| matches!(e, Event::PresentHistory(..))).await;
+    app.repaint_agents_overview();
+    assert!(app.workspace_center_owns_input());
     Box::pin(app.handle_dot(&mut tui, &mut server, presented)).await?;
     assert!(!app.threads.dots.room.as_ref().unwrap().viewer.is_empty());
     assert_eq!(app.chat_widget.dot_room.as_deref(), Some(room.as_str()));
-    assert!(app.agents_overview.workspace.is_open());
-    assert!(!app.workspace_center_owns_input());
+    assert!(!app.agents_overview.workspace.is_open());
     server.shutdown().await?;
     tokio::time::timeout(Duration::from_secs(10), rpc).await???;
     Ok(())
@@ -688,7 +824,7 @@ async fn paged_discovery_lists_shared_dots_without_opening_their_rooms() -> Resu
     view.handle_key_event(KeyCode::Down.into());
     view.handle_key_event(KeyCode::Enter.into());
     let selected = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
-        AppEvent::Dot(Event::Open(selected)) => selected,
+        AppEvent::Dot(Event::Open(selected, OpenOrigin::Conversation)) => selected,
         _ => None,
     });
     assert_eq!(selected.as_deref(), Some("shared"));

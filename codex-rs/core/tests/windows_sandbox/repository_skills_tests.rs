@@ -12,13 +12,18 @@ use codex_skills_extension::install;
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test]
 #[serial(codex_home)]
-async fn windows_elevated_repository_skills_enforce_cached_read_denials() -> anyhow::Result<()> {
-    let _account_guard = WindowsSandboxAccountTestGuard::acquire()?;
+fn windows_elevated_repository_skills_enforce_cached_read_denials() -> anyhow::Result<()> {
+    run_elevated_test(
+        Builder::new_multi_thread().worker_threads(2),
+        check_cached_skills(),
+    )
+}
+
+async fn check_cached_skills() -> anyhow::Result<()> {
     let codex_home = codex_home_for_windows_sandbox_test("windows-repository-skills-codex-home")?;
     let _codex_home_guard = EnvVarGuard::set("CODEX_HOME", codex_home.path().as_os_str());
-    stage_windows_sandbox_helpers()?;
 
     const PRIVATE_BODY: &str = "WINDOWS_DENIED_SKILL_INSTRUCTIONS";
     const ORIGINAL_BODY: &str = "WINDOWS_ORIGINAL_SKILL_INSTRUCTIONS";
@@ -26,6 +31,7 @@ async fn windows_elevated_repository_skills_enforce_cached_read_denials() -> any
     install(&mut extensions, |config: &Config| SkillsExtensionConfig {
         include_instructions: config.include_skill_instructions,
         max_context_tokens: config.skill_max_context_tokens,
+        catalog_layout: config.skill_catalog_layout,
         catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
         omit_descriptions: false,
         bundled_skills_enabled: false,

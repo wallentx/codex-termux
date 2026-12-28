@@ -15,6 +15,7 @@ use codex_history::ResponseItemEnvelope;
 use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ImageReference;
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 
 const INPUT_BUDGET: usize = codex_guardian_context::DEFAULT_MAX_INPUT_TOKENS;
 
@@ -99,13 +100,13 @@ fn preparation_preserves_committed_prefix_and_selects_only_new_entries_and_image
     native.set_id(Some(ResponseItemId::from_server("amsg_parent".to_owned())));
     let images = [
         ImageReference::Inline {
-            image_url: "data:image/png;base64,Zmlyc3Q=".to_owned(),
+            image_url: Arc::from("data:image/png;base64,Zmlyc3Q="),
         },
         ImageReference::File {
             file_id: "file-screenshot".to_owned(),
         },
         ImageReference::Inline {
-            image_url: "data:image/png;base64,c2Vjb25k".to_owned(),
+            image_url: Arc::from("data:image/png;base64,c2Vjb25k"),
         },
     ]
     .map(|image| ContentItem::InputImage {
@@ -322,7 +323,7 @@ fn elastic_fits_ids_without_resetting_committed_history() {
         .extend((0..16).map(|index| native_message(&format!("instruction-{index}"))));
     let image = ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: "data:image/png;base64,b3B0aW9uYWw=".to_owned(),
+            image_url: "data:image/png;base64,b3B0aW9uYWw=".into(),
         },
         detail: None,
     };
@@ -338,12 +339,11 @@ fn elastic_fits_ids_without_resetting_committed_history() {
     let bounded = config
         .prepare_retained(&evidence, &mut state, maximum + INPUT_TOKEN_MARGIN)
         .expect("allocate evidence with room for IDs");
-    // Both candidates fit hard admission. Only the one that kept the image can
-    // extend a conversation that started at the soft limit.
+    // Both candidates fit the growth allowance, even when the image is omitted.
     let limit = first.input_tokens;
     let reported = Some(limit);
-    assert!(full.fits_reset_limit(&evidence, limit, reported, reported));
-    assert!(!bounded.fits_reset_limit(&evidence, limit, reported, reported));
+    assert!(full.fits_reset_limit(limit, reported, reported));
+    assert!(bounded.fits_reset_limit(limit, reported, reported));
     assert_eq!(&bounded.input[..first.input.len()], first.input);
     assert!(bounded.input_tokens <= maximum);
     assert!(bounded.input.iter().all(|item| item.id().is_some()));
@@ -374,7 +374,7 @@ fn complete_budget_counts_setup_checkpoint_images_and_trusted_evidence(mode: Con
     });
     let images = [ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: "data:image/png;base64,aGVsbG8=".to_owned(),
+            image_url: Arc::from("data:image/png;base64,aGVsbG8="),
         },
         detail: None,
     }];

@@ -204,17 +204,51 @@ Each connection follows this sequence:
 3. Send `initialized`.
 4. Call process or filesystem RPCs.
 
-Requests run sequentially by default. Pass `--concurrent-requests <COUNT>` to
-enable concurrent processing. On each connection, filesystem mutations run in
-arrival order, including `fs/open` in `replace` mode and individual `fs/writeBlock`
-requests. Reads and `fs/close` can still run concurrently. Wait for a write to
-finish before reading back its contents.
+The CLI defaults to `--concurrent-requests 32` per connection. Pass
+`--concurrent-requests 1` for sequential processing.
 
-If the server receives any notification other than `initialized`, it replies
-with an error using request id `-1`.
+Filesystem mutations on the same connection run in arrival order, including
+`fs/open` in `replace` mode and individual `fs/writeBlock` requests. Reads and
+`fs/close` can still run concurrently. Wait for a write to finish before reading
+back its contents.
 
 If the websocket connection closes, the server terminates any remaining managed
 processes for that client connection.
+
+## Binary RPC responses
+
+A method must explicitly support binary responses on this connection.
+Currently only [streaming `fs/readFile`](#streaming-an-fsreadfile-response)
+does. An unknown notification closes the connection, so check the capability
+before sending stream controls.
+
+Binary frames share the encrypted length framing with JSON-RPC messages.
+They carry the numeric ID of the request. Integers are big-endian.
+
+| Frame        | Tag | Request ID | Body length | Payload                                          |
+| ------------ | --- | ---------- | ----------- | ------------------------------------------------ |
+| First        | `0` | i64        | u64         | Up to 512 KiB, empty only for a zero-length body |
+| Continuation | `1` | i64        | Omitted     | 1 byte to 512 KiB                                |
+
+The receiver can forward each complete block. When the reader has spare
+slots, the sender starts at 8 KiB. Each following block matches the number
+of bytes already sent, up to 512 KiB. The sender switches to full blocks
+if a shorter one could require an extra window.
+For example, a single 8 MiB response already needs all 16 slots, so the
+sender uses full blocks throughout. Readers must accept any valid block size.
+
+Send `rpc/streamControl` with `{"consumed": id}` for each consumed block or
+`{"cancel": id}` to stop. Never reuse a stream ID on this connection, even
+after cancellation. Discard late frames and replies for canceled IDs.
+
+The writer queues at most 16 blocks across four readers. Each reader can send
+while it has fewer than `floor(16 / active readers)` unacknowledged blocks.
+Joining readers cannot recall blocks already sent. Allow up to 16 blocks per
+reader on receipt. A response times out after 30 seconds waiting for capacity or
+ten minutes total, including the final reply. If the reply cannot enter the
+shared writer queue in the remaining time (at most 30 seconds), the executor
+closes the connection. Require exactly the
+advertised length and a final JSON-RPC `null` result for success.
 
 ## API
 
@@ -257,15 +291,68 @@ executable bytes. Unstamped and legacy executors may omit it.
 
 Rust clients cache this metadata for the client's lifetime, including session
 resumption. If initialization omits it, the first metadata request fetches and
-caches `environment/info`.
+caches `environment/info`. The streaming capability is checked again on each
+connection, including after session resumption.
 
 ### `initialized`
 
 Handshake acknowledgement notification sent by the client after a successful
 `initialize` response.
 
-Params are currently ignored. Sending any other notification method is treated
-as an invalid request.
+The server ignores the parameters of this notification.
+
+### `plugin/reconcile`
+
+Executors registered with `--remote` using local ChatGPT auth advertise
+`environmentInfo.capabilities.pluginReconcile` when plugins are enabled, required
+managed configuration is loaded, and Plugin Service authentication is configured.
+Reconciliation uses account settings and ignores the launch directory's project config.
+Startup and DiscoveryV2 do not fetch plugins.
+
+The RPC accepts no credentials. Inventory and signing-key requests use
+the configured residency requirement and registration account. On managed CaaS
+containers, the proxy can supply credentials for the local placeholder.
+By default, Plugin Service receives the ChatGPT bearer and account ID.
+When runtime authentication applies, `dual_header` adds a signed assertion and
+`assertion_only` replaces the bearer with the assertion. A failed assertion
+never falls back to the bearer. Bundle downloads omit these credentials.
+
+Both outbound and inbound Noise connections use the registration account.
+Restart and register again after switching accounts.
+Standalone stdio and WebSocket listeners and other registration credentials
+do not expose this RPC. Forwarding delegates to the destination server.
+
+An executor registration serializes reconciliation across its connections.
+App-server coordinates its remote writers independently. Both stage a complete
+plugin directory with its receipt, move the old entry aside, and publish only
+if the destination is still absent. Cleanup touches only the detached entry.
+A reader can briefly miss a plugin. A crash during replacement can leave it
+missing until a later successful reconcile. Concurrent updates can leave an
+older version active. Older clients that prune live versions can still race.
+
+Send `{}`. The executor reads the full installed inventory for the account and
+product. An explicit `release.requires_executor: false` leaves cached files
+untouched. If the flag is true or omitted, the shared reconciler reuses a
+matching remote ID and version or downloads and verifies the bundle. Release
+metadata can omit an implicit `.mcp.json`.
+
+Both servers assume local and image-baked plugins have distinct `name@marketplace`
+IDs from remote plugins. For an eligible release with a matching ID and no
+receipt, they write the receipt if the version matches and download the bundle
+if it differs. In remote marketplaces, both servers prune unlisted bundles with
+valid or malformed receipts and preserve unlisted bundles without receipts.
+Config and hook trust are left alone.
+The result is `{ "changed": true, "failedRemotePluginIds": [] }`. A listing
+error fails the RPC before changing installed bundles. Bundle failures are reported by ID.
+For the same marketplace and plugin name, the last successfully prepared
+executor bundle in service order wins. A required bundle with a malformed
+receipt is reinstalled even if the version matches.
+
+On explicit refresh, invalidate DiscoveryV2 after `Environment::reconcile_plugins()`
+even if it returns `changed: false`.
+Discovery continues while inventory and bundles are downloaded and staged.
+It waits across sessions while the executor commits cache changes. Use concurrent
+request dispatch for unrelated work on the same connection during reconciliation.
 
 ### `process/start`
 
@@ -375,6 +462,7 @@ Response:
 Behavior notes:
 
 - Writes to an unknown `processId` are rejected.
+- On one connection, writes to the same process run in arrival order, even with concurrent dispatch.
 - Writes to a non-PTY process are rejected unless it started with `pipeStdin`.
 
 ### `process/terminate`
@@ -483,6 +571,49 @@ callers must convert them to `file:` URIs before sending requests:
 - `fs/readDirectory`
 - `fs/remove`
 - `fs/copy`
+
+### Streaming an `fs/readFile` response
+
+The default response is unchanged (`dataBase64`). To stream a file, check
+`checkedBinaryFileRead` on every `initialize` reply, including after a session resume.
+Only concurrent Noise connections advertise it. Ignore cached
+`environment/info` when selecting a transport. Older peers may ignore
+unknown fields and buffer the entire file. If the capability is absent, use
+legacy handles only if following symlinks is acceptable. Never retry a failed
+stream with a new open.
+
+Send `fs/readFile` with a fresh numeric ID, `path`, `sandbox`, `followSymlinks: false`
+and `streamResponse: true`. For the download, the executor opens a regular
+file once in the sandbox without following symlinks. It gets the length and
+first bytes from that descriptor and returns them together in a
+[binary response](#binary-rpc-responses).
+The executor fails the read if it detects a change in file length.
+
+A caller that needs executor-local settings to authorize the download can include
+`checkConfig` with the same fields as `environmentConfig/read`. Use this
+only on a connection that advertised `checkedBinaryFileRead`. Other
+versions may ignore a condition they do not understand.
+
+The executor resolves the file and `checkConfig.cwd` on its own filesystem
+and reads the requested config and requirements from the resolved directory.
+Supply a sandbox only if the caller has authorized the exact file assuming
+those projections are empty. The executor streams under that sandbox only
+when both names are unchanged, the file is under the sandbox working
+directory, the home directory matches and both projections are empty.
+
+Otherwise, including when the caller omitted the sandbox, the executor
+returns a single JSON result with `path`, `root` and `config`. It does not
+open the download stream or send binary file data. Settings discovery can
+itself read the requested file, for example `$CODEX_HOME/config.toml`.
+A failure to resolve paths or load settings is an error.
+
+The caller can evaluate those inputs and issue an authorized read on the
+same connection. In Rust, inspect `PendingFileRead::context` and consume
+the pending read with `open` after approval. It fails if the physical
+connection changes, including on session resume. Once a binary frame
+arrives, only the normal stream completion is valid.
+
+### File handles and sandboxing
 
 `fs/open.mode` is `read` (default) or `replace` (create or truncate for writing).
 Writable handles require `fileWriteStreaming`; `fs/writeBlock` writes a nonempty

@@ -31,8 +31,11 @@ pub enum ContextSection<T = ConversationTranscriptEntry> {
         items: Vec<RetainedInstructionItem>,
     },
     SenderUserMessages {
-        items: Vec<String>,
+        text: String,
+        source: Option<codex_history::RetainedSource>,
     },
+    /// Starts a separate user message for the exact pending request and its permissions.
+    PendingActionIntro,
     PlannedAction(PlannedAction),
     PreviousReviews(PreviousReviews),
     TrustedTool(TrustedTool),

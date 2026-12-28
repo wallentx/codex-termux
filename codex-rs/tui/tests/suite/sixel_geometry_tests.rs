@@ -85,11 +85,23 @@ fn wait_for_bytes(terminal: &mut PtyCodex, start: usize, bytes: &[u8]) -> Result
 
 async fn open_preview_without_dimensions() -> Result<(PtyCodex, TempDir)> {
     use core_test_support::responses;
+    use wiremock::matchers::body_string_contains;
     let server = responses::start_mock_server().await;
     let (mut terminal, fixture) = start(Some(&server.uri()), /*editor*/ None)?;
     let path = fixture.path().join("sixel-check.png");
-    let _response = responses::mount_sse_once(
+    // Automatic title generation can race the visible turn for the first response.
+    let _title = responses::mount_sse_once_match(
         &server,
+        body_string_contains(r#"\"thread_source\":\"thread_title\""#),
+        responses::sse(vec![
+            responses::ev_assistant_message("title", r#"{"title":"Image preview test"}"#),
+            responses::ev_completed("title-response"),
+        ]),
+    )
+    .await;
+    let _response = responses::mount_sse_once_match(
+        &server,
+        body_string_contains(r#"\"thread_source\":\"user\""#),
         responses::sse(vec![
             responses::ev_assistant_message(
                 "image",
@@ -100,7 +112,7 @@ async fn open_preview_without_dimensions() -> Result<(PtyCodex, TempDir)> {
     )
     .await;
     terminal.wait_for_screen("Ask Codex to do anything")?;
-    terminal.wait_for_screen("GPT-5.6-Terra")?;
+    terminal.wait_for_screen("GPT-5.6 Terra")?;
     terminal.write_input(b"Show the local PNG link\r")?;
     terminal.wait_for_screen("sixel-check.png")?;
     let screen = terminal.screen_contents();
@@ -115,6 +127,8 @@ async fn open_preview_without_dimensions() -> Result<(PtyCodex, TempDir)> {
         + 1;
     let row = row + 1;
     terminal.write_input(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes())?;
+    // The click must open the image tab even before the PTY reports pixel dimensions.
+    terminal.wait_for_screen("PNG · 32 × 24")?;
     terminal.wait_for_screen("Image preview unavailable")?;
     assert!(!contains_bytes(&terminal.output, b"\x1bP9;1;0q"));
     let composer_row = terminal

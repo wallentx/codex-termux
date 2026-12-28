@@ -4,10 +4,15 @@ use super::*;
 use crate::app_event::AppEvent;
 use crate::branch_summary::PullRequestLookup;
 use crate::chatwidget::rate_limits::RATE_LIMIT_SWITCH_PROMPT_VIEW_ID;
+use crate::daybreak::DaybreakSupport;
 
 impl ChatWidget {
     pub(crate) fn set_daybreak_enabled(&mut self, enabled: bool) {
         self.daybreak_enabled = enabled && self.daybreak_feature_enabled();
+        self.refresh_daybreak_command();
+    }
+
+    pub(crate) fn refresh_daybreak_command(&mut self) {
         self.bottom_pane
             .set_daybreak_command_description(self.daybreak_command_description());
     }
@@ -52,38 +57,62 @@ impl ChatWidget {
                 })
     }
 
+    fn model_daybreak(&self, model: &str) -> DaybreakSupport {
+        self.model_catalog
+            .models()
+            .iter()
+            .find(|entry| entry.model == model)
+            .map_or(DaybreakSupport::Unknown, DaybreakSupport::for_model)
+    }
+
+    /// Recheck the selection at save time, including pending cloud model changes.
+    pub(crate) fn daybreak_enable_error(&self) -> Option<String> {
+        let (model, _) = self.selected_model_and_effort();
+        match self.model_daybreak(&model) {
+            DaybreakSupport::Optional | DaybreakSupport::Required => None,
+            DaybreakSupport::StandardOnly => Some(format!("Daybreak is unavailable for {model}.")),
+            DaybreakSupport::Unknown => Some(format!("Couldn’t verify Daybreak for {model}.")),
+        }
+    }
+
     pub(super) fn model_requires_daybreak(&self, model: &str) -> bool {
         self.daybreak_account_eligible() && self.catalog_requires_daybreak(model)
     }
 
     pub(crate) fn catalog_requires_daybreak(&self, model: &str) -> bool {
-        self.model_catalog
-            .models()
-            .iter()
-            .find(|entry| entry.model == model)
-            .and_then(|entry| entry.available_access_programs.as_ref())
-            .is_some_and(|programs| programs.standard().is_none() && programs.daybreak().is_some())
+        self.model_daybreak(model) == DaybreakSupport::Required
     }
 
     pub(crate) fn daybreak_enabled_for_model(&self, model: &str) -> bool {
-        !self.side_conversation_active()
-            && (self.daybreak_enabled || self.model_requires_daybreak(model))
+        if self.side_conversation_active() {
+            return false;
+        }
+        if !self.daybreak_enabled {
+            return self.model_requires_daybreak(model);
+        }
+        // Only the selected model can pause Daybreak. Keep the send-time check
+        // for a queued turn targeting another model or an ineligible account.
+        self.paused_daybreak_model().as_deref() != Some(model)
     }
 
     pub(super) fn daybreak_command_description(&self) -> Option<&'static str> {
         let (model, _) = self.selected_model_and_effort();
-        if self.model_requires_daybreak(&model) {
-            Some("Daybreak is required for this model")
+        let support = self.model_daybreak(&model);
+        let eligible = self.daybreak_account_eligible();
+        if eligible && support == DaybreakSupport::Required {
+            None
+        } else if self.daybreak_enabled && support == DaybreakSupport::StandardOnly {
+            Some("Turn off Daybreak for compatible models")
         } else if self.daybreak_enabled {
             Some("Disable broader access for cybersecurity work")
-        } else if !self.daybreak_account_eligible() {
+        } else if !eligible {
             None
+        } else if support == DaybreakSupport::Optional {
+            Some("Enable broader access for cybersecurity work")
+        } else if crate::daybreak::availability(self.model_catalog.models()) == Some(false) {
+            Some("Learn about broader access for cybersecurity work")
         } else {
-            match crate::daybreak::availability(self.model_catalog.models()) {
-                Some(true) => Some("Enable broader access for cybersecurity work"),
-                Some(false) => Some("Learn about broader access for cybersecurity work"),
-                None => Some("Manage broader access for cybersecurity work"),
-            }
+            None
         }
     }
     /// Set the approval policy in the widget's config copy.
@@ -300,6 +329,13 @@ impl ChatWidget {
         self.plugin_install_apps_needing_auth.clear();
         self.bottom_pane
             .dismiss_view_by_id(super::plugins::PLUGINS_SELECTION_VIEW_ID);
+        if self
+            .bottom_pane
+            .dismiss_view_by_id(super::plugins::PLUGINS_CHECK_VIEW_ID)
+            && self.no_modal_or_popup_active()
+        {
+            self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+        }
     }
 
     pub(crate) fn invalidate_account_state(&mut self) {
@@ -310,6 +346,7 @@ impl ChatWidget {
         self.permission_discovery = None;
         self.invalidate_plugin_inventory();
         self.clear_pending_rate_limit_reset_requests();
+        self.rate_limit_snapshots_by_limit_id.clear();
         self.clear_backend_banner();
         self.luna_reserve_notice_account_id = None;
         self.automatic_model_switch_state = backend_banners::AutomaticModelSwitchState::default();
@@ -358,8 +395,7 @@ impl ChatWidget {
         self.bottom_pane
             .set_connectors_enabled(self.connectors_enabled());
         self.refresh_connector_mentions(/*force_refresh*/ false);
-        self.bottom_pane
-            .set_token_activity_command_enabled(has_codex_backend_auth);
+        self.sync_usage_command_enabled();
         self.refresh_status_surfaces();
     }
 
@@ -371,8 +407,8 @@ impl ChatWidget {
 
     /// Set the model in the widget's config copy and stored collaboration mode.
     pub(crate) fn set_model(&mut self, model: &str) {
+        let was_paused = self.paused_daybreak_model().is_some();
         if model != self.current_model() {
-            self.queue_unavailable_daybreak_disable(model);
             if self.current_model() == crate::model_catalog::LUNA_RESERVE_MODEL {
                 self.clear_reserve_return();
             } else {
@@ -390,28 +426,40 @@ impl ChatWidget {
         {
             mask.model = Some(model.to_string());
         }
+        self.notify_daybreak_change(was_paused);
         self.refresh_effective_service_tier();
         self.refresh_model_dependent_surfaces();
     }
 
-    pub(super) fn queue_unavailable_daybreak_disable(&self, model: &str) {
-        if let Some(thread_id) = self.thread_id
-            && self.should_disable_daybreak(model)
-        {
-            self.app_event_tx
-                .send(AppEvent::DisableUnavailableDaybreak {
-                    thread_id,
-                    model: model.to_owned(),
-                });
+    // Only explicit Standard-only metadata can pause a saved preference.
+    pub(crate) fn paused_daybreak_model(&self) -> Option<String> {
+        if !self.daybreak_enabled || !self.daybreak_account_eligible() {
+            return None;
         }
+        let (model, _) = self.selected_model_and_effort();
+        (self.model_daybreak(&model) == DaybreakSupport::StandardOnly).then_some(model)
     }
 
-    pub(crate) fn should_disable_daybreak(&self, model: &str) -> bool {
-        self.daybreak_enabled
-            && self.model_catalog.models().iter().any(|entry| {
-                entry.model == model
-                    && crate::daybreak::availability(std::slice::from_ref(entry)) == Some(false)
-            })
+    pub(crate) fn notify_daybreak_change(&mut self, was_paused: bool) {
+        if !self.daybreak_enabled
+            || !self.daybreak_account_eligible()
+            || self.side_conversation_active()
+            || self.thread_id.is_none()
+        {
+            return;
+        }
+        let (model, _) = self.selected_model_and_effort();
+        let support = self.model_daybreak(&model);
+        if !was_paused && support == DaybreakSupport::StandardOnly {
+            self.add_to_history(history_cell::new_visible_warning_event(format!(
+                "Daybreak is unavailable for {model}. You can continue with standard safeguards. Daybreak will resume automatically when you switch to a compatible model."
+            )));
+        } else if was_paused && support.supported() {
+            self.add_info_message(
+                format!("Daybreak is back on for {model}."),
+                /*hint*/ None,
+            );
+        }
     }
 
     pub(crate) fn current_model(&self) -> &str {
@@ -523,7 +571,7 @@ impl ChatWidget {
         Some(mask)
     }
 
-    pub(super) fn active_mode_kind(&self) -> ModeKind {
+    pub(crate) fn active_mode_kind(&self) -> ModeKind {
         self.active_collaboration_mask
             .as_ref()
             .and_then(|mask| mask.mode)
@@ -556,11 +604,10 @@ impl ChatWidget {
         self.bottom_pane
             .stop_ineligible_sparkle(effective.model(), &self.local_settings.tui);
         self.session_header.set_model(effective.model());
-        self.bottom_pane
-            .set_daybreak_command_description(self.daybreak_command_description());
+        self.refresh_daybreak_command();
         // Keep composer paste affordances aligned with the currently effective model.
         self.sync_image_paste_enabled();
-        self.sync_service_tier_commands();
+        self.sync_model_commands();
         self.refresh_terminal_title();
         let effort = self.effective_reasoning_effort();
         self.bottom_pane
@@ -636,11 +683,19 @@ impl ChatWidget {
             self.config.cwd = local;
             self.permission_discovery = None;
         }
-        crate::session_state::retarget_workspace_root(
-            &mut self.current_workspace_roots,
-            &self.current_cwd,
-            &cwd,
-        );
+        if replay_kind.is_none()
+            && let Some(envs) = settings.environments.as_deref()
+            && !matches!(envs, [env] if env.environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID)
+            && let Some(confirmed) = &self.confirmed_permissions
+        {
+            self.current_workspace_roots.clone_from(&confirmed.roots);
+        } else {
+            crate::session_state::retarget_workspace_root(
+                &mut self.current_workspace_roots,
+                &self.current_cwd,
+                &cwd,
+            );
+        }
         crate::session_state::sync_local_workspace_roots(
             &mut self.config,
             &self.current_workspace_roots,
@@ -696,9 +751,7 @@ impl ChatWidget {
         // permissions together before they can start any background commands.
         self.set_service_tier(settings.service_tier.clone());
         self.set_approvals_reviewer(settings.approvals_reviewer.to_core());
-        if self.current_model() != settings.model {
-            self.queue_unavailable_daybreak_disable(&settings.model);
-        }
+        let was_paused = self.paused_daybreak_model().is_some();
         settings.collaboration_mode.settings.model = settings.model;
         // A thread switch replays earlier effort changes after restoring the session.
         // Establish each replayed tier before refreshing the composer so only live changes animate.
@@ -708,9 +761,12 @@ impl ChatWidget {
         }
         settings.collaboration_mode.settings.reasoning_effort = settings.effort;
         self.set_effective_collaboration_mode(settings.collaboration_mode);
+        if replay_kind.is_none() {
+            self.notify_daybreak_change(was_paused);
+        }
         self.refresh_effective_service_tier();
         self.refresh_status_surfaces();
-        self.sync_service_tier_commands();
+        self.sync_model_commands();
         if cwd_changed {
             #[cfg(target_os = "windows")]
             if self.windows_sandbox_local_server
@@ -806,12 +862,30 @@ impl ChatWidget {
     }
 
     fn goal_status_indicator(&self, now: Instant) -> Option<GoalStatusIndicator> {
-        if !self.config.features.enabled(Feature::Goals) {
+        if self.config.features.enabled(Feature::Goals)
+            && let Some(state) = &self.current_goal_status
+            && let Some(indicator) =
+                state.indicator(now, self.turn_lifecycle.goal_status_active_turn_started_at)
+        {
+            return Some(indicator);
+        }
+        if !self.turn_lifecycle.agent_turn_running {
+            return (self.selected_model_and_effort().1 == Some(ReasoningEffortConfig::Persistent))
+                .then_some(GoalStatusIndicator::Persistent { elapsed_secs: None });
+        }
+        if !self.turn_lifecycle.persistent_turn {
             return None;
         }
-        self.current_goal_status.as_ref().and_then(|state| {
-            state.indicator(now, self.turn_lifecycle.goal_status_active_turn_started_at)
-        })
+        if self.turn_lifecycle.sleep_item_id.is_some() {
+            return Some(GoalStatusIndicator::Sleeping);
+        }
+        self.frame_requester
+            .schedule_frame_in(Duration::from_secs(/*secs*/ 1));
+        let elapsed_secs = self
+            .bottom_pane
+            .status_elapsed()
+            .map(|elapsed| elapsed.as_secs());
+        Some(GoalStatusIndicator::Persistent { elapsed_secs })
     }
 
     pub(super) fn on_thread_goal_updated(&mut self, goal: AppThreadGoal, turn_id: Option<String>) {
@@ -864,6 +938,7 @@ impl ChatWidget {
         }
         let previous_mode = self.active_mode_kind();
         let previous_model = self.current_model().to_string();
+        let was_paused = self.paused_daybreak_model().is_some();
         let previous_effort = self.effective_reasoning_effort();
         if mask.mode == Some(ModeKind::Plan)
             && let Some(effort) = self.config.plan_mode_reasoning_effort.clone()
@@ -872,9 +947,7 @@ impl ChatWidget {
         }
         self.active_collaboration_mask = Some(mask);
         self.update_collaboration_mode_indicator();
-        if previous_model != self.current_model() {
-            self.queue_unavailable_daybreak_disable(self.current_model());
-        }
+        self.notify_daybreak_change(was_paused);
         self.refresh_model_dependent_surfaces();
         let next_mode = self.active_mode_kind();
         let next_model = self.current_model();

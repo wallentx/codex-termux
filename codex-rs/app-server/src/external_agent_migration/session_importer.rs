@@ -33,6 +33,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
+use codex_rollout::RolloutImageMode;
 use codex_rollout::RolloutItem;
 use codex_rollout::into_persisted_rollout_items;
 use codex_thread_store::AppendThreadItemsParams;
@@ -498,6 +499,7 @@ impl ExternalAgentSessionImporter {
             selected_capability_roots: Vec::new(),
             runtime_workspace_roots: None,
             multi_agent_version: Some(MultiAgentVersion::V1),
+            short_environment_ids: false,
             history_mode: ThreadHistoryMode::Legacy,
             history_base: None,
             last_inherited_turn_id: None,
@@ -508,6 +510,7 @@ impl ExternalAgentSessionImporter {
                 cwd: Some(cwd.clone()),
                 model_provider: model_provider.clone(),
                 memory_mode,
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         };
         rollout_items = into_persisted_rollout_items(rollout_items, ThreadHistoryMode::Legacy);

@@ -30,6 +30,7 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
+use crossterm::event::ModifierKeyCode;
 use pretty_assertions::assert_eq;
 
 async fn chord_app() -> Result<(Box<App>, Tui, AppServerSession)> {
@@ -71,6 +72,18 @@ pub(super) async fn press(
     Ok(())
 }
 
+const fn plain(ch: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
+}
+
+fn show_passive_sidebar(app: &mut App) {
+    use crate::app::sidebar::PaneFocus;
+    use crate::app::sidebar::SidebarContent;
+
+    app.sidebar_mut()
+        .show(SidebarContent::Chooser, PaneFocus::Main);
+}
+
 const fn ctrl(ch: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
 }
@@ -105,6 +118,19 @@ async fn kitty_control_keys_fall_back_when_the_layout_binding_is_inactive() -> R
         super::turn_completed_notification(thread_id, "turn-1", TurnStatus::Interrupted),
         /*replay_kind*/ None,
     );
+    // Resolve the physical key before checking whether it belongs to a held action.
+    app.chat_widget.set_view_transition_key_guard(
+        crate::activation_key_guard::ActivationKeyGuard::for_task_action(
+            crate::key_hint::ctrl(KeyCode::Char('d')),
+            std::time::Instant::now(),
+        ),
+    );
+    press(&mut app, &mut tui, &mut app_server, RUSSIAN_CTRL_D).await?;
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::Exit(_)))
+    );
+    press(&mut app, &mut tui, &mut app_server, KeyCode::Right.into()).await?;
     press(&mut app, &mut tui, &mut app_server, RUSSIAN_CTRL_D).await?;
     assert!(
         std::iter::from_fn(|| events.try_recv().ok())
@@ -527,6 +553,15 @@ async fn vim_count_clears_when_a_chord_times_out() -> Result<()> {
     Ok(())
 }
 
+fn shortcut_panel(tui: &Tui) -> ratatui::buffer::Buffer {
+    let mut panel =
+        ratatui::buffer::Buffer::empty(tui.shortcut_hud_area.expect("visible chord guide"));
+    for pos in panel.area.positions() {
+        panel[pos] = tui.terminal.previous_buffer()[pos].clone();
+    }
+    panel
+}
+
 #[tokio::test]
 async fn global_chord_keeps_hints_and_completes_before_deadline() -> Result<()> {
     let (mut app, mut tui, mut app_server) = chord_app().await?;
@@ -560,11 +595,7 @@ async fn global_chord_keeps_hints_and_completes_before_deadline() -> Result<()> 
     tokio::time::advance(crate::keymap::CHORD_REVEAL_DELAY).await;
     app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
         .await?;
-    let mut panel =
-        ratatui::buffer::Buffer::empty(tui.shortcut_hud_area.expect("visible chord guide"));
-    for pos in panel.area.positions() {
-        panel[pos] = tui.terminal.previous_buffer()[pos].clone();
-    }
+    let panel = shortcut_panel(&tui);
     insta::assert_snapshot!("pending_custom_chord", buffer_text(&panel));
     let narrow_size = ratatui::layout::Size::new(/*width*/ 36, /*height*/ 9);
     app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Resize(narrow_size))
@@ -593,6 +624,73 @@ async fn global_chord_keeps_hints_and_completes_before_deadline() -> Result<()> 
     press(&mut app, &mut tui, &mut app_server, ctrl('t')).await?;
     assert!(!app.key_chord_matcher.is_pending());
     assert!(app.overlay.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_center_focus_releases_held_shortcut_modifiers() -> Result<()> {
+    let (mut app, mut tui, mut server) = chord_app().await?;
+    for key in [KeyCode::Char('?'), KeyCode::Tab] {
+        press(&mut app, &mut tui, &mut server, key.into()).await?;
+    }
+    let keyboard = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+    let shift = KeyEvent::new(
+        KeyCode::Modifier(ModifierKeyCode::LeftShift),
+        KeyModifiers::SHIFT,
+    );
+    press(&mut app, &mut tui, &mut server, shift).await?;
+    assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Modifiers: Shift"));
+
+    let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
+    app.agents_overview.workspace.replace_view(view);
+    app.agents_overview.workspace.focus_center();
+    assert!(!app.shortcut_guide_owns_input(&tui));
+    // A queued press must not reactivate the hidden keyboard.
+    press(&mut app, &mut tui, &mut server, shift).await?;
+    app.focus_workspace_composer(&mut tui);
+    assert!(app.shortcut_guide_owns_input(&tui));
+    assert_eq!(
+        render_bottom_popup(&app.chat_widget, /*width*/ 80),
+        keyboard
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_modifier_report_preserves_shortcut_guide_chord() -> Result<()> {
+    let (mut app, mut tui, mut app_server) = chord_app().await?;
+    let config = toml::from_str("[global]\nopen_external_editor = 'ctrl-x ctrl-shift-e'")?;
+    apply_keymap(&mut app, config)?;
+
+    press(
+        &mut app,
+        &mut tui,
+        &mut app_server,
+        KeyCode::Char('?').into(),
+    )
+    .await?;
+    assert!(app.chat_widget.shortcut_overlay_visible());
+    assert!(!app.chat_widget.shortcut_guide_is_keyboard());
+    press(&mut app, &mut tui, &mut app_server, KeyCode::Tab.into()).await?;
+    assert!(app.chat_widget.shortcut_guide_is_keyboard());
+    press(&mut app, &mut tui, &mut app_server, ctrl('x')).await?;
+    assert!(app.key_chord_matcher.is_pending());
+
+    let shift = KeyEvent::new(
+        KeyCode::Modifier(ModifierKeyCode::LeftShift),
+        KeyModifiers::SHIFT,
+    );
+    press(&mut app, &mut tui, &mut app_server, shift).await?;
+    let completion = KeyEvent::new(
+        KeyCode::Char('E'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    press(&mut app, &mut tui, &mut app_server, completion).await?;
+    assert_eq!(
+        app.chat_widget.external_editor_state(),
+        super::ExternalEditorState::Requested
+    );
     Ok(())
 }
 
@@ -823,6 +921,7 @@ async fn legacy_terminal_recovers_vim_escape_before_normal_commands() -> Result<
             "ab",
         ),
         (KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), "abc"),
+        (KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT), "abc"),
     ] {
         let (mut app, mut tui, mut app_server) = chord_app().await?;
         app.chat_widget.toggle_vim_mode_and_notify();
@@ -834,6 +933,17 @@ async fn legacy_terminal_recovers_vim_escape_before_normal_commands() -> Result<
             KeyCode::Char('i').into(),
         )
         .await?;
+
+        let opener = crate::key_hint::KeyBinding::from_event(key);
+        let guard = crate::activation_key_guard::ActivationKeyGuard::for_task_action(
+            opener,
+            std::time::Instant::now(),
+        );
+        app.chat_widget.set_view_transition_key_guard(guard);
+        press(&mut app, &mut tui, &mut app_server, key).await?;
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "abc");
+        let other = KeyCode::Down.into();
+        assert!(!app.chat_widget.consume_view_transition_key_event(other));
 
         press(&mut app, &mut tui, &mut app_server, key).await?;
 
@@ -922,6 +1032,9 @@ async fn legacy_terminal_preserves_active_global_alt_shortcuts() -> Result<()> {
 #[tokio::test]
 async fn owned_transcript_alt_jumps_preserve_legacy_vim_insert_and_draft() -> Result<()> {
     let (mut app, mut tui, mut app_server) = chord_app().await?;
+    app.local_settings.tui.keymap =
+        toml::from_str("[global]\nhide_all_sidebars = ['alt-< o', 'alt-> o', 'ctrl-space o']")?;
+    super::enable_side_retention(&mut app)?;
     app.enhanced_keys_supported = false;
     tui.set_owned_screen(/*owned*/ true)?;
     app.transcript_cells = vec![std::sync::Arc::new(
@@ -943,6 +1056,9 @@ async fn owned_transcript_alt_jumps_preserve_legacy_vim_insert_and_draft() -> Re
     let mut buffer = ratatui::buffer::Buffer::empty(area);
     app.render_transcript(area, &mut buffer);
 
+    press(&mut app, &mut tui, &mut app_server, ctrl(' ')).await?;
+    assert!(app.transcript_view.has_active_interaction());
+    app.end_transcript_selection();
     for modifiers in [KeyModifiers::ALT, KeyModifiers::ALT | KeyModifiers::SHIFT] {
         app.transcript_view.history = TranscriptHistoryState::Partial;
         for (character, following, history) in [
@@ -1474,7 +1590,9 @@ async fn transcript_fixed_keys_take_precedence_over_pager_chord_prefixes() -> Re
     )?)
     .expect("valid pager motion and global chord");
     app.transcript_cells = vec![std::sync::Arc::new(
-        crate::history_cell::PlainHistoryCell::new(vec!["first".into(), "second".into()]),
+        crate::history_cell::PlainHistoryCell::new(
+            (0..10).map(|row| row.to_string().into()).collect(),
+        ),
     )];
     tui.set_owned_screen(/*owned*/ true)?;
     app.render_owned_transcript(
@@ -1521,6 +1639,27 @@ async fn transcript_fixed_keys_take_precedence_over_pager_chord_prefixes() -> Re
         )
         .await?;
         assert_eq!(app.selected_transcript_text(), expected);
+    }
+    // The mark is on row 0. Start each counted motion from row 9.
+    for (expire, suffix, expected) in [
+        (false, "u", "0\n1\n2\n3\n4\n5"),
+        (false, "5k", "0\n1\n2\n3\n4"),
+        (true, "k", "0\n1\n2\n3\n4\n5\n6\n7\n8"),
+    ] {
+        for key in [plain('G'), plain('4'), KeyCode::F(6).into()] {
+            press(&mut app, &mut tui, &mut app_server, key).await?;
+        }
+        assert!(app.key_chord_matcher.is_pending());
+        if expire {
+            tokio::time::pause();
+            tokio::time::advance(crate::keymap::KEY_CHORD_TIMEOUT).await;
+            app.expire_pending_key_chord(&tui);
+            tokio::time::resume();
+        }
+        for ch in suffix.chars() {
+            press(&mut app, &mut tui, &mut app_server, plain(ch)).await?;
+        }
+        assert_eq!(app.selected_transcript_text().as_deref(), Some(expected));
     }
     tui.set_owned_screen(/*owned*/ false)?;
     app_server.shutdown().await?;
@@ -1640,6 +1779,616 @@ async fn pane_direction_without_neighbor_preserves_fresh_typing() -> Result<()> 
 
     assert_eq!(app.chat_widget.composer_text_with_pending(), "hello");
     app_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversation_only_preserves_vim_commands_and_inactive_shortcuts() -> Result<()> {
+    let (mut app, mut tui, mut server) = chord_app().await?;
+    app.local_settings.tui.keymap =
+        toml::from_str("[global]\nhide_all_sidebars = ['leader o', 'alt-x o', 'alt-v o']")?;
+    super::enable_side_retention(&mut app)?;
+    app.update_chat_keymap(app.local_settings.tui.keymap.clone());
+    tui.set_owned_screen(/*owned*/ true)?;
+    app.enhanced_keys_supported = false;
+    let paste = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+    assert_eq!(app.route_key_chord_event(&mut tui, paste), Some(paste));
+    assert!(matches!(
+        app.chat_widget.handle_key_event(paste),
+        crate::chatwidget::KeyEventAction::PasteImage { .. }
+    ));
+    show_passive_sidebar(&mut app);
+    assert_eq!(app.route_key_chord_event(&mut tui, paste), None);
+    assert!(app.key_chord_matcher.is_pending());
+    let only = plain('o');
+    press(&mut app, &mut tui, &mut server, only).await?;
+    assert!(app.sidebar_is_hidden());
+    app.chat_widget.toggle_vim_mode_and_notify();
+    app.chat_widget.insert_str("aobc");
+    let alt_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT);
+    for pending in ["", "r", "df"] {
+        show_passive_sidebar(&mut app);
+        press(&mut app, &mut tui, &mut server, plain('0')).await?;
+        for key in pending.chars().map(plain).chain([ctrl('x'), only, only]) {
+            press(&mut app, &mut tui, &mut server, key).await?;
+        }
+        assert!(app.sidebar_is_hidden());
+        assert_eq!(
+            app.chat_widget.composer_text_with_pending(),
+            "aobc",
+            "{pending}"
+        );
+        if !pending.is_empty() {
+            assert!(app.chat_widget.side_draft().1.is_vim_operator_pending());
+            press(&mut app, &mut tui, &mut server, KeyCode::Esc.into()).await?;
+        }
+    }
+
+    press(&mut app, &mut tui, &mut server, plain('i')).await?;
+    show_passive_sidebar(&mut app);
+    for key in [alt_x, only] {
+        press(&mut app, &mut tui, &mut server, key).await?;
+    }
+    assert!(app.sidebar_is_hidden());
+    #[cfg(unix)]
+    {
+        // Escape followed by x can arrive as Alt-X on legacy terminals.
+        press(&mut app, &mut tui, &mut server, alt_x).await?;
+        assert!(!app.key_chord_matcher.is_pending());
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "obc");
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_quit_after_focusing_the_composer_from_command_center() -> Result<()> {
+    let (mut app, mut tui, mut server) = chord_app().await?;
+    super::enable_side_retention(&mut app)?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    app.enhanced_keys_supported = false;
+    app.configure_test_thread(ThreadId::new());
+    app.open_agents_overview(&server);
+    app.reconnect.offline = true;
+    app.chat_widget.pause_for_disconnect();
+    assert!(app.workspace_center_owns_input());
+    for key in [ctrl('x'), plain('c')] {
+        press(&mut app, &mut tui, &mut server, key).await?;
+    }
+    assert!(!app.workspace_center_owns_input());
+    let quit = app
+        .handle_tui_event(&mut tui, &mut server, TuiEvent::Key(ctrl('c')))
+        .await?;
+    assert!(matches!(
+        quit,
+        crate::app::AppRunControl::Exit(crate::app::ExitReason::UserRequested)
+    ));
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversation_only_guide_requires_a_visible_action() -> Result<()> {
+    let (mut app, mut tui, mut server) = chord_app().await?;
+    app.local_settings.tui.keymap = toml::from_str("global.hide_all_sidebars = 'f12 o'")?;
+    super::enable_side_retention(&mut app)?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let size = ratatui::layout::Size::new(/*width*/ 120, /*height*/ 16);
+    tokio::time::pause();
+    for open in [false, true] {
+        if open {
+            show_passive_sidebar(&mut app);
+        }
+        press(&mut app, &mut tui, &mut server, KeyCode::F(12).into()).await?;
+        tokio::time::advance(crate::keymap::CHORD_REVEAL_DELAY).await;
+        super::side_frame(&mut app, &mut tui, size)?;
+        assert!(app.key_chord_matcher.is_pending());
+        assert_eq!(tui.shortcut_hud_area.is_some(), open);
+        if open {
+            insta::assert_snapshot!(
+                "conversation_only_chord",
+                buffer_text(&shortcut_panel(&tui))
+            );
+        }
+        press(&mut app, &mut tui, &mut server, plain('o')).await?;
+        assert!(!app.key_chord_matcher.is_pending());
+    }
+    tokio::time::resume();
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversation_only_hides_both_panes_and_returns_typing_to_the_draft() -> Result<()> {
+    use crate::app::owned_transcript::tests::mouse;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEventKind;
+
+    let open_both = [ctrl('x'), plain('t'), ctrl('x'), plain('a')];
+    let mut app = make_test_app().await;
+    super::enable_side_retention(&mut app)?;
+    app.local_settings.tui.animations = false;
+    let mut server = start_config_write_test_app_server(&app).await?;
+    let size = ratatui::layout::Size::new(/*width*/ 185, /*height*/ 18);
+    let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    app.configure_test_thread(ThreadId::new());
+    app.chat_widget.insert_str("ab");
+    for key in std::iter::once(KeyCode::Left.into()).chain(open_both) {
+        Box::pin(press(&mut app, &mut tui, &mut server, key)).await?;
+    }
+    super::side_frame(&mut app, &mut tui, size)?;
+    assert!(app.workspace_center_owns_input());
+    assert!(app.conversation_frame.panel_area().is_some());
+
+    let only = plain('o');
+    let repeat = KeyEvent {
+        kind: KeyEventKind::Repeat,
+        ..only
+    };
+    for key in [ctrl('x'), only, repeat, plain('X'), KeyCode::Right.into()] {
+        Box::pin(press(&mut app, &mut tui, &mut server, key)).await?;
+    }
+    super::side_frame(&mut app, &mut tui, size)?;
+    assert!(!app.agents_overview.workspace.is_open());
+    assert!(app.sidebar_is_hidden());
+    assert_eq!(app.conversation_area(size.into()).width, size.width);
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "aXb");
+
+    show_passive_sidebar(&mut app);
+    app.transcript_view.begin_search();
+    for key in [ctrl('x'), only] {
+        Box::pin(press(&mut app, &mut tui, &mut server, key)).await?;
+    }
+    assert!(app.sidebar_is_hidden());
+    assert!(!app.transcript_view.has_active_interaction());
+
+    // Hiding a passive sidebar and repeating the shortcut both keep the same editor.
+    show_passive_sidebar(&mut app);
+    for expected in ["aXbo", "aXboo"] {
+        for key in [ctrl('x'), only, repeat, only, KeyCode::End.into()] {
+            Box::pin(press(&mut app, &mut tui, &mut server, key)).await?;
+        }
+        assert!(app.sidebar_is_hidden());
+        assert_eq!(app.chat_widget.composer_text_with_pending(), expected);
+    }
+
+    // Command Center can park a completion or an active history query.
+    for (trigger, expected) in [(ctrl('r'), ""), (plain('/'), "/")] {
+        app.chat_widget.apply_external_edit(String::new());
+        for key in open_both
+            .into_iter()
+            .chain([ctrl('x'), plain('c'), trigger])
+        {
+            Box::pin(press(&mut app, &mut tui, &mut server, key)).await?;
+        }
+        app.chat_widget.flush_pending_composer_input();
+        super::side_frame(&mut app, &mut tui, size)?;
+        assert!(!app.chat_widget.no_modal_or_popup_active());
+        let center = app.conversation_frame.command_center.unwrap();
+        let left = MouseEventKind::Down(MouseButton::Left);
+        let click = mouse(left, center.x + 1, center.bottom() - 3);
+        Box::pin(app.handle_tui_event(&mut tui, &mut server, click)).await?;
+        assert!(app.workspace_center_owns_input());
+        for key in [ctrl('x'), only] {
+            Box::pin(press(&mut app, &mut tui, &mut server, key)).await?;
+        }
+        assert!(!app.agents_overview.workspace.is_open());
+        assert!(app.sidebar_is_hidden());
+        assert!(!app.chat_widget.no_modal_or_popup_active());
+        assert_eq!(app.chat_widget.composer_text_with_pending(), expected);
+        Box::pin(press(&mut app, &mut tui, &mut server, KeyCode::Esc.into())).await?;
+    }
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn conversation_only_allows_fresh_typing_but_guards_action_keys() -> Result<()> {
+    let (mut app, mut tui, mut server) = chord_app().await?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    app.local_settings.tui.keymap = toml::from_str(
+        "global.open_agents = 'o'
+         global.hide_all_sidebars = ['leader o', 'leader enter', 'leader tab', 'f12 ,', 'leader shift-!', 'leader shift-@', 'leader ?', 'leader z', 'leader %']
+         approval.open_thread = []
+         composer.toggle_shortcuts = ['?', 'z']
+         editor.kill_whole_line = 'z'",
+    )?;
+    super::enable_side_retention(&mut app)?;
+    app.update_chat_keymap(app.local_settings.tui.keymap.clone());
+    let only = plain('o');
+    let f12 = KeyEvent::from(KeyCode::F(12));
+    let bang = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT);
+    app.chat_widget
+        .set_feature_enabled(codex_features::Feature::MentionsV2, /*enabled*/ true);
+    let at = KeyEvent::new(KeyCode::Char('@'), KeyModifiers::SHIFT);
+    for (prefix, suffix, text, expected) in [
+        (ctrl('x'), only, "draft", "draft"),
+        (ctrl('x'), KeyCode::Enter.into(), "draft", "draft"),
+        (ctrl('x'), KeyCode::Tab.into(), "draft", "draft"),
+        (ctrl('x'), bang, "", ""),
+        (ctrl('x'), bang, "!", "!!"),
+        (ctrl('x'), at, "", ""),
+        (ctrl('x'), at, "!", "!@"),
+        (ctrl('x'), plain('?'), "draft", "draft?"),
+        (ctrl('x'), plain('z'), "draft", "draft"),
+        (f12, plain(','), "draft", "draft,"),
+    ] {
+        app.chat_widget.apply_external_edit(text.into());
+        show_passive_sidebar(&mut app);
+        for key in [prefix, suffix, suffix] {
+            Box::pin(press(&mut app, &mut tui, &mut server, key)).await?;
+        }
+        app.chat_widget.flush_pending_composer_input();
+        assert!(app.sidebar_is_hidden());
+        assert!(!app.agents_overview.workspace.is_open());
+        assert_eq!(app.chat_widget.composer_text_with_pending(), expected);
+    }
+    // Releasing Shift first changes the reported character, but not the physical key.
+    let percent = KeyEvent {
+        base_layout: Some(('5', KeyModifiers::SHIFT)),
+        ..plain('%')
+    };
+    let held = KeyEvent {
+        base_layout: Some(('5', KeyModifiers::NONE)),
+        kind: KeyEventKind::Repeat,
+        ..plain('5')
+    };
+    app.configure_test_thread(ThreadId::new());
+    app.chat_widget.apply_external_edit("draft".into());
+    app.open_agents_overview(&server);
+    assert!(app.workspace_center_owns_input());
+    for key in [ctrl('x'), percent] {
+        press(&mut app, &mut tui, &mut server, key).await?;
+    }
+    assert!(!app.agents_overview.workspace.is_open());
+    press(&mut app, &mut tui, &mut server, held).await?;
+    app.chat_widget.flush_pending_composer_input();
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn kitty_command_c_held_guard_follows_the_physical_key_across_shift() -> Result<()> {
+    let shifted = KeyEvent {
+        base_layout: Some(('c', KeyModifiers::SUPER | KeyModifiers::SHIFT)),
+        ..KeyEvent::new(KeyCode::Char('ฉ'), KeyModifiers::SUPER)
+    };
+    let unshifted = KeyEvent {
+        base_layout: Some(('c', KeyModifiers::SUPER)),
+        ..KeyEvent::new(KeyCode::Char('แ'), KeyModifiers::SUPER)
+    };
+    let directions = [
+        ('แ', unshifted, 'ฉ', shifted),
+        ('ฉ', shifted, 'แ', unshifted),
+    ];
+    let actions = [
+        ("focus_pane_right", ""),
+        ("focus_main_composer", ""),
+        ("hide_all_sidebars", "leader "),
+    ];
+    let cases = actions.into_iter().flat_map(|(action, prefix)| {
+        directions
+            .into_iter()
+            .map(move |direction| (action, prefix, direction))
+    });
+    for (action, prefix, (press_char, press_key, repeat_char, repeat_key)) in cases {
+        let binding = format!(
+            "global.{action} = '{prefix}cmd-{press_char}'\neditor.delete_backward = 'cmd-{repeat_char}'"
+        );
+        let (mut app, mut tui, mut server) = chord_app().await?;
+        tui.set_owned_screen(/*owned*/ true)?;
+        app.local_settings.tui.keymap = toml::from_str(&binding)?;
+        super::enable_side_retention(&mut app)?;
+        app.update_chat_keymap(app.local_settings.tui.keymap.clone());
+        app.configure_test_thread(ThreadId::new());
+        app.chat_widget.apply_external_edit("draft".into());
+        app.open_agents_overview(&server);
+        assert!(app.workspace_center_owns_input());
+
+        if !prefix.is_empty() {
+            press(&mut app, &mut tui, &mut server, ctrl('x')).await?;
+        }
+        press(&mut app, &mut tui, &mut server, press_key).await?;
+        assert!(!app.workspace_center_owns_input(), "{binding}");
+        if action == "hide_all_sidebars" {
+            assert!(!app.agents_overview.workspace.is_open(), "{binding}");
+        }
+        press(
+            &mut app,
+            &mut tui,
+            &mut server,
+            KeyEvent {
+                kind: KeyEventKind::Repeat,
+                ..repeat_key
+            },
+        )
+        .await?;
+        app.chat_widget.flush_pending_composer_input();
+        assert_eq!(
+            app.chat_widget.composer_text_with_pending(),
+            "draft",
+            "{binding}"
+        );
+        press(
+            &mut app,
+            &mut tui,
+            &mut server,
+            KeyEvent {
+                kind: KeyEventKind::Release,
+                ..repeat_key
+            },
+        )
+        .await?;
+        press(&mut app, &mut tui, &mut server, repeat_key).await?;
+        app.chat_widget.flush_pending_composer_input();
+        assert_eq!(
+            app.chat_widget.composer_text_with_pending(),
+            "draf",
+            "{binding}"
+        );
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn kitty_command_c_side_chat_focus_guards_the_parent_draft_across_shift() -> Result<()> {
+    use super::agents_navigation_tests::start_agent_thread_pair;
+    use super::view_routing_tests::live_app;
+    use crate::app::sidebar::PaneFocus;
+    use crate::app::sidebar::SidebarContent;
+
+    let shifted = KeyEvent {
+        base_layout: Some(('c', KeyModifiers::SUPER | KeyModifiers::SHIFT)),
+        ..KeyEvent::new(KeyCode::Char('ฉ'), KeyModifiers::SUPER)
+    };
+    let unshifted = KeyEvent {
+        base_layout: Some(('c', KeyModifiers::SUPER)),
+        ..KeyEvent::new(KeyCode::Char('แ'), KeyModifiers::SUPER)
+    };
+    for (press_char, press_key, repeat_char, repeat_key) in [
+        ('แ', unshifted, 'ฉ', shifted),
+        ('ฉ', shifted, 'แ', unshifted),
+    ] {
+        let binding = format!(
+            "global.focus_main_composer = 'cmd-{press_char}'\neditor.delete_backward = 'cmd-{repeat_char}'"
+        );
+        let (mut app, mut tui, mut server, mut events) = Box::pin(live_app()).await?;
+        app.local_settings.tui.keymap = toml::from_str(&binding)?;
+        super::enable_side_retention(&mut app)?;
+        app.update_chat_keymap(app.local_settings.tui.keymap.clone());
+        tui.set_owned_screen(/*owned*/ true)?;
+        let (parent, child) = start_agent_thread_pair(&mut app, &mut server).await?;
+        super::drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+        app.threads
+            .side_threads
+            .insert(child, super::SideThreadState::new(parent));
+        app.chat_widget.apply_external_edit("draft".into());
+        app.sidebar_mut()
+            .show(SidebarContent::Chat(child), PaneFocus::Main);
+        app.select_agent_thread(&mut tui, &mut server, child)
+            .await?;
+        super::drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+        assert!(!app.agents_overview.workspace.is_open());
+        assert_eq!(app.current_displayed_thread_id(), Some(child));
+
+        Box::pin(press(&mut app, &mut tui, &mut server, press_key)).await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(parent));
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
+        for (kind, expected) in [
+            (KeyEventKind::Repeat, "draft"),
+            (KeyEventKind::Release, "draft"),
+            (KeyEventKind::Press, "draf"),
+        ] {
+            let event = KeyEvent { kind, ..repeat_key };
+            Box::pin(press(&mut app, &mut tui, &mut server, event)).await?;
+            app.chat_widget.flush_pending_composer_input();
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                expected,
+                "{binding}, {kind:?}"
+            );
+        }
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn kitty_command_c_view_navigation_guards_the_draft_across_shift() -> Result<()> {
+    use crate::app::view_navigation::Direction;
+
+    let directions = [("back", Direction::Back), ("forward", Direction::Forward)];
+    let shifted = KeyEvent {
+        base_layout: Some(('c', KeyModifiers::SUPER | KeyModifiers::SHIFT)),
+        ..KeyEvent::new(KeyCode::Char('ฉ'), KeyModifiers::SUPER)
+    };
+    let unshifted = KeyEvent {
+        base_layout: Some(('c', KeyModifiers::SUPER)),
+        ..KeyEvent::new(KeyCode::Char('แ'), KeyModifiers::SUPER)
+    };
+    let shift_changes = [
+        ('แ', unshifted, 'ฉ', shifted),
+        ('ฉ', shifted, 'แ', unshifted),
+    ];
+    for (action, direction) in directions {
+        for (press_char, press_key, repeat_char, repeat_key) in shift_changes {
+            let binding = format!(
+                "global.{action} = 'cmd-{press_char}'\neditor.delete_backward = 'cmd-{repeat_char}'"
+            );
+            let (mut app, mut tui, mut server) = chord_app().await?;
+            tui.set_owned_screen(/*owned*/ true)?;
+            app.local_settings.tui.keymap = toml::from_str(&binding)?;
+            super::enable_side_retention(&mut app)?;
+            app.update_chat_keymap(app.local_settings.tui.keymap.clone());
+            app.configure_test_thread(ThreadId::new());
+            app.chat_widget.apply_external_edit("draft".into());
+            assert!(!app.agents_overview.workspace.is_open());
+            assert_eq!(app.active_side_parent_thread_id(), None);
+
+            press(&mut app, &mut tui, &mut server, press_key).await?;
+            assert!(
+                matches!(
+                    (app.navigation.pending.take(), direction),
+                    (Some(Direction::Back), Direction::Back)
+                        | (Some(Direction::Forward), Direction::Forward)
+                ),
+                "{binding}"
+            );
+            for (kind, expected) in [
+                (KeyEventKind::Repeat, "draft"),
+                (KeyEventKind::Release, "draft"),
+                (KeyEventKind::Press, "draf"),
+            ] {
+                let event = KeyEvent { kind, ..repeat_key };
+                press(&mut app, &mut tui, &mut server, event).await?;
+                app.chat_widget.flush_pending_composer_input();
+                assert_eq!(
+                    app.chat_widget.composer_text_with_pending(),
+                    expected,
+                    "{binding}, {kind:?}"
+                );
+            }
+            server.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+async fn observe_kitty_list_repeat(
+    app: &mut App,
+    tui: &mut Tui,
+    server: &mut AppServerSession,
+    repeat_key: KeyEvent,
+) -> Result<[String; 3]> {
+    let mut drafts = [String::new(), String::new(), String::new()];
+    for (kind, draft) in [
+        KeyEventKind::Repeat,
+        KeyEventKind::Release,
+        KeyEventKind::Press,
+    ]
+    .into_iter()
+    .zip(&mut drafts)
+    {
+        Box::pin(press(app, tui, server, KeyEvent { kind, ..repeat_key })).await?;
+        app.chat_widget.flush_pending_composer_input();
+        *draft = app.chat_widget.composer_text_with_pending();
+    }
+    Ok(drafts)
+}
+
+fn kitty_list_shift_changes() -> [(char, KeyEvent, char, KeyEvent); 2] {
+    let shifted = KeyEvent {
+        base_layout: Some(('c', KeyModifiers::SUPER | KeyModifiers::SHIFT)),
+        ..KeyEvent::new(KeyCode::Char('ฉ'), KeyModifiers::SUPER)
+    };
+    let unshifted = KeyEvent {
+        base_layout: Some(('c', KeyModifiers::SUPER)),
+        ..KeyEvent::new(KeyCode::Char('แ'), KeyModifiers::SUPER)
+    };
+    [
+        ('แ', unshifted, 'ฉ', shifted),
+        ('ฉ', shifted, 'แ', unshifted),
+    ]
+}
+
+#[tokio::test]
+async fn kitty_command_c_list_sidebar_chooser_cancel_guards_draft() -> Result<()> {
+    let mut drafts = Vec::new();
+    for (press_char, press_key, repeat_char, repeat_key) in kitty_list_shift_changes() {
+        let binding = format!(
+            "list.cancel = 'cmd-{press_char}'\neditor.delete_backward = 'cmd-{repeat_char}'"
+        );
+        let (mut app, mut tui, mut server) = chord_app().await?;
+        app.local_settings.tui.keymap = toml::from_str(&binding)?;
+        super::enable_side_retention(&mut app)?;
+        app.update_chat_keymap(app.local_settings.tui.keymap.clone());
+        tui.set_owned_screen(/*owned*/ true)?;
+        let parent = ThreadId::new();
+        app.configure_test_thread(parent);
+        app.chat_widget.apply_external_edit("draft".into());
+        use crate::app::sidebar::PaneFocus;
+        use crate::app::sidebar::SidebarContent;
+        let pane = app.sidebar_mut();
+        pane.show(SidebarContent::Chooser, PaneFocus::Sidebar);
+        assert!(pane.selected_chat().is_none());
+        assert!(pane.recent_tab(/*excluding*/ None).is_none());
+        assert!(pane.creation.is_none() && pane.opening.is_none());
+        assert_eq!(app.chooser_focus(), Some(PaneFocus::Sidebar));
+        Box::pin(press(&mut app, &mut tui, &mut server, press_key)).await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(parent));
+        assert!(app.sidebar_is_hidden());
+        drafts.push(
+            Box::pin(observe_kitty_list_repeat(
+                &mut app,
+                &mut tui,
+                &mut server,
+                repeat_key,
+            ))
+            .await?,
+        );
+        server.shutdown().await?;
+    }
+    for draft in &drafts {
+        let mut expected_fresh = draft[1].clone();
+        expected_fresh.pop();
+        assert_eq!(draft[2], expected_fresh, "a fresh press after release");
+    }
+    assert_eq!(
+        drafts,
+        vec![["draft".to_string(), "draft".to_string(), "draf".to_string()]; 2],
+        "press order: unshifted, shifted; output order: repeat, release, fresh press"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn kitty_command_c_list_archive_confirmation_cancel_guards_draft() -> Result<()> {
+    let mut drafts = Vec::new();
+    for (press_char, press_key, repeat_char, repeat_key) in kitty_list_shift_changes() {
+        let binding = format!(
+            "list.cancel = 'cmd-{press_char}'\neditor.delete_backward = 'cmd-{repeat_char}'"
+        );
+        let (mut app, mut tui, mut server) = chord_app().await?;
+        app.local_settings.tui.keymap = toml::from_str(&binding)?;
+        super::enable_side_retention(&mut app)?;
+        app.update_chat_keymap(app.local_settings.tui.keymap.clone());
+        tui.set_owned_screen(/*owned*/ true)?;
+        app.configure_test_thread(ThreadId::new());
+        app.chat_widget.apply_external_edit("draft".into());
+        app.chat_widget
+            .show_archive_confirmation(/*side_thread_id*/ None, "test".into());
+        render_bottom_popup(&app.chat_widget, /*width*/ 80);
+        assert!(app.chat_widget.has_active_view());
+        Box::pin(press(&mut app, &mut tui, &mut server, press_key)).await?;
+        assert!(!app.chat_widget.has_active_view());
+        assert!(app.chat_widget.queued_prompt_needs_draw());
+        app.chat_widget.begin_prompt_draw();
+        assert!(!app.chat_widget.queued_prompt_needs_draw());
+        drafts.push(
+            Box::pin(observe_kitty_list_repeat(
+                &mut app,
+                &mut tui,
+                &mut server,
+                repeat_key,
+            ))
+            .await?,
+        );
+        server.shutdown().await?;
+    }
+    for draft in &drafts {
+        let mut expected_fresh = draft[1].clone();
+        expected_fresh.pop();
+        assert_eq!(draft[2], expected_fresh, "a fresh press after release");
+    }
+    assert_eq!(
+        drafts,
+        vec![["draft".to_string(), "draft".to_string(), "draf".to_string()]; 2],
+        "press order: unshifted, shifted; output order: repeat, release, fresh press"
+    );
     Ok(())
 }
 
@@ -1928,6 +2677,7 @@ async fn sidebar_chooser_preserves_the_parent_draft_and_starts_a_side_chat() -> 
         .insert(sibling, crate::app::side::SideThreadState::new(parent));
     let request = uuid::Uuid::new_v4();
     app.sidebar_mut().creation = Some(crate::app::sidebar::SideCreation {
+        saved: None,
         owner: server.backend_id(),
         state: crate::app::sidebar::CreationState::Waiting {
             request,
@@ -2090,6 +2840,7 @@ async fn key_capture_receives_voice_shortcut_and_chord_prefix() -> Result<()> {
         ("", f8, "f8"),
         ("[chat]\ntoggle_voice = 'f8 v'", f8, "f8"),
         ("[global]\nhide_pane = 'f12'", f12, "f12"),
+        ("[global]\nhide_all_sidebars = 'f12 o'", f12, "f12"),
         ("[global]\nfocus_main_composer = 'f12'", f12, "f12"),
         ("[global]\nfocus_sidebar_content = 'f12 s'", f12, "f12"),
         ("[global]\nfocus_pane_left = 'f12 h'", f12, "f12"),

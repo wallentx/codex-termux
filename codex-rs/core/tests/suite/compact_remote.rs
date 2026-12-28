@@ -826,10 +826,10 @@ async fn remote_compact_v2_charges_retained_images_to_token_budget(
             image.write_to(&mut bytes, image::ImageFormat::Png)?;
             Ok(UserInput::Image {
                 image: ImageReference::Inline {
-                    image_url: format!(
+                    image_url: Arc::from(format!(
                         "data:image/png;base64,{}",
                         BASE64_STANDARD.encode(bytes.get_ref())
-                    ),
+                    )),
                 },
                 detail: Some(codex_protocol::models::ImageDetail::Original),
             })
@@ -925,7 +925,7 @@ async fn remote_compact_v2_charges_retained_images_to_token_budget(
                 unreachable!()
             };
             expected_images.push(match image {
-                ImageReference::Inline { image_url } => image_url.clone(),
+                ImageReference::Inline { image_url } => image_url.to_string(),
                 ImageReference::File { file_id } => file_id.clone(),
             });
         }
@@ -1024,7 +1024,7 @@ async fn remote_compact_v2_budgets_persisted_file_audio_atomically(
                     input_text(image_open_tag_text()),
                     ContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: image_url.to_string(),
+                            image_url: Arc::from(image_url),
                         },
                         detail: None,
                     },
@@ -1994,7 +1994,7 @@ async fn remote_mid_turn_compact_v2_sends_turn_state_over_websocket() -> Result<
         .with_config(|config| {
             config.model_auto_compact_token_limit = Some(200);
         });
-    let test = builder.build_with_websocket_server(&server).await?;
+    let test = builder.build_with_prewarmed_websocket(&server).await?;
 
     // Phase 1: startup prewarm stays empty, then WebSocket sampling mints state and schedules
     // inline v2 compaction.

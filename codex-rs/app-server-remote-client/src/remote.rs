@@ -10,7 +10,6 @@
 //! Dropping the client or cancelling shutdown aborts its owned transport worker.
 
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
@@ -23,6 +22,7 @@ use crate::TypedRequestError;
 use crate::WEBSOCKET_COMPRESSION_HEADER;
 use crate::ZSTD_STREAM_PROTOCOL;
 use crate::decode_typed_response;
+use crate::event_queue;
 use crate::remote_websocket::RemoteWebSocket;
 use crate::remote_websocket::WebSocketHandshake;
 use codex_app_server_protocol::ClientInfo;
@@ -166,15 +166,16 @@ struct RemoteServerMetadata {
 }
 
 pub struct RemoteAppServerClient {
+    prefer_search_mcp: bool,
     command_tx: mpsc::Sender<RemoteClientCommand>,
-    event_rx: mpsc::UnboundedReceiver<AppServerEvent>,
-    pending_events: VecDeque<AppServerEvent>,
+    event_rx: event_queue::Receiver<AppServerEvent>,
     metadata: RemoteServerMetadata,
     worker_handle: AbortOnDropHandle<()>,
 }
 
 #[derive(Clone)]
 pub struct RemoteAppServerRequestHandle {
+    prefer_search_mcp: bool,
     command_tx: mpsc::Sender<RemoteClientCommand>,
     /// Operating system reported by the app-server that serves these requests.
     pub platform_os: Option<String>,
@@ -256,16 +257,19 @@ impl RemoteAppServerClient {
     {
         let mut stream =
             RemoteWebSocket::from_handshake(stream, REMOTE_APP_SERVER_MAX_WEBSOCKET_MESSAGE_SIZE)?;
-        let (pending_events, metadata) = initialize_remote_connection(
+        // Notifications can arrive before the initialize response. Keep their
+        // queue positions and coalesce progress across the handshake.
+        let (event_tx, event_rx) = event_queue::channel(channel_capacity);
+        let metadata = initialize_remote_connection(
             &mut stream,
             &endpoint,
             initialize_params,
+            &event_tx,
             INITIALIZE_TIMEOUT,
         )
         .await?;
 
         let (command_tx, mut command_rx) = mpsc::channel::<RemoteClientCommand>(channel_capacity);
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<AppServerEvent>();
         let worker_handle = tokio::spawn(async move {
             let mut pending_requests =
                 HashMap::<RequestId, oneshot::Sender<IoResult<RequestResult>>>::new();
@@ -531,14 +535,19 @@ impl RemoteAppServerClient {
         Ok(Self {
             command_tx,
             event_rx,
-            pending_events: pending_events.into(),
+            prefer_search_mcp: false,
             metadata,
             worker_handle: AbortOnDropHandle::new(worker_handle),
         })
     }
 
+    pub fn prefer_search_mcp(&mut self) {
+        self.prefer_search_mcp = true;
+    }
+
     pub fn request_handle(&self) -> RemoteAppServerRequestHandle {
         RemoteAppServerRequestHandle {
+            prefer_search_mcp: self.prefer_search_mcp,
             command_tx: self.command_tx.clone(),
             platform_os: self.metadata.platform_os.clone(),
         }
@@ -600,9 +609,6 @@ impl RemoteAppServerClient {
     }
 
     pub async fn next_event(&mut self) -> Option<AppServerEvent> {
-        if let Some(event) = self.pending_events.pop_front() {
-            return Some(event);
-        }
         self.event_rx.recv().await
     }
 
@@ -610,8 +616,8 @@ impl RemoteAppServerClient {
         let Self {
             command_tx,
             event_rx,
-            pending_events: _pending_events,
             metadata: _,
+            prefer_search_mcp: _,
             worker_handle,
         } = self;
         let mut worker_handle = worker_handle;
@@ -701,6 +707,10 @@ impl RemoteAppServerRequestHandle {
                 "remote app-server reject channel is closed",
             )
         })?
+    }
+
+    pub fn prefers_search_mcp(&self) -> bool {
+        self.prefer_search_mcp
     }
 
     pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
@@ -871,13 +881,13 @@ async fn initialize_remote_connection<S>(
     stream: &mut RemoteWebSocket<S>,
     endpoint: &str,
     params: InitializeParams,
+    event_tx: &event_queue::Sender<AppServerEvent>,
     initialize_timeout: Duration,
-) -> IoResult<(Vec<AppServerEvent>, RemoteServerMetadata)>
+) -> IoResult<RemoteServerMetadata>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let initialize_request_id = RequestId::String("initialize".to_string());
-    let mut pending_events = Vec::new();
     let mut metadata = RemoteServerMetadata::default();
     write_jsonrpc_message(
         stream,
@@ -930,7 +940,7 @@ where
                         }
                         JSONRPCMessage::Notification(notification) => {
                             if let Some(event) = app_server_event_from_notification(notification) {
-                                pending_events.push(event);
+                                deliver_event(event_tx, event)?;
                             }
                         }
                         JSONRPCMessage::Request(request) => {
@@ -938,8 +948,7 @@ where
                             let method = request.method.clone();
                             match ServerRequest::try_from(request) {
                                 Ok(request) => {
-                                    pending_events
-                                        .push(AppServerEvent::ServerRequest(Box::new(request)));
+                                    deliver_event(event_tx, AppServerEvent::ServerRequest(Box::new(request)))?;
                                 }
                                 Err(err) => {
                                     warn!(%err, method, "rejecting unknown remote app-server request during initialize");
@@ -1012,7 +1021,7 @@ where
     )
     .await?;
 
-    Ok((pending_events, metadata))
+    Ok(metadata)
 }
 
 fn app_server_event_from_notification(notification: JSONRPCNotification) -> Option<AppServerEvent> {
@@ -1023,7 +1032,7 @@ fn app_server_event_from_notification(notification: JSONRPCNotification) -> Opti
 }
 
 fn deliver_event(
-    event_tx: &mpsc::UnboundedSender<AppServerEvent>,
+    event_tx: &event_queue::Sender<AppServerEvent>,
     event: AppServerEvent,
 ) -> IoResult<()> {
     event_tx.send(event).map_err(|_| {
@@ -1102,7 +1111,7 @@ mod tests {
         ] {
             let (command_tx, command_rx) = mpsc::channel(1);
             let commands = command_tx.clone();
-            let (_event_tx, event_rx) = mpsc::unbounded_channel::<AppServerEvent>();
+            let (_event_tx, event_rx) = event_queue::channel(/*progress_capacity*/ 1);
             let (response_tx, _response_rx) = oneshot::channel();
             assert!(
                 command_tx
@@ -1116,9 +1125,9 @@ mod tests {
             });
             let worker_abort_handle = worker_handle.abort_handle();
             let client = RemoteAppServerClient {
+                prefer_search_mcp: false,
                 command_tx,
                 event_rx,
-                pending_events: VecDeque::new(),
                 metadata: RemoteServerMetadata::default(),
                 worker_handle: AbortOnDropHandle::new(worker_handle),
             };
@@ -1147,7 +1156,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_tolerates_worker_exit_after_command_is_queued() {
         let (command_tx, mut command_rx) = mpsc::channel(1);
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<AppServerEvent>();
+        let (event_tx, event_rx) = event_queue::channel(/*progress_capacity*/ 1);
         let (delivered_tx, delivered_rx) = oneshot::channel();
         let worker_handle = tokio::spawn(async move {
             let _ = command_rx.recv().await;
@@ -1165,9 +1174,9 @@ mod tests {
             let _ = delivered_tx.send(result);
         });
         let client = RemoteAppServerClient {
+            prefer_search_mcp: false,
             command_tx,
             event_rx,
-            pending_events: VecDeque::new(),
             metadata: RemoteServerMetadata::default(),
             worker_handle: AbortOnDropHandle::new(worker_handle),
         };

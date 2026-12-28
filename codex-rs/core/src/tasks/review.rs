@@ -4,6 +4,7 @@ use codex_prompts::render_review_exit_interrupted;
 use codex_prompts::render_review_exit_success;
 use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::items::ExitedReviewModeItem;
+use codex_protocol::items::MessageFileEnvironment;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::BaseInstructionsProvenance;
 use codex_protocol::models::ContentItem;
@@ -21,78 +22,57 @@ use tokio_util::sync::CancellationToken;
 
 use crate::codex_delegate::run_codex_thread_one_shot;
 use crate::config::Constrained;
-use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use crate::state::TaskKind;
+use crate::state::TurnKind;
 use codex_features::Feature;
 use codex_thread_store::PersistContext;
 use codex_user_input::ResolvedUserInput;
 
-use super::SessionTask;
-use super::SessionTaskResult;
+impl Session {
+    /// The generated prompt belongs to the reviewer, never to the parent transcript.
+    pub(crate) async fn start_review(
+        self: &Arc<Self>,
+        ctx: Arc<TurnContext>,
+        prompt: ResolvedUserInput,
+    ) {
+        self.start_command(
+            ctx,
+            TurnKind::Review,
+            "session_task.review",
+            move |session, ctx, cancellation| async move {
+                session.services.session_telemetry.counter(
+                    "codex.task.review",
+                    /*inc*/ 1,
+                    &[],
+                );
 
-#[derive(Clone, Copy)]
-pub(crate) struct ReviewTask;
-
-impl ReviewTask {
-    pub(crate) fn new() -> Self {
-        Self
+                let events = start_review_conversation(
+                    Arc::clone(&session),
+                    Arc::clone(&ctx),
+                    vec![prompt],
+                    cancellation.clone(),
+                )
+                .await;
+                let output = match events {
+                    Some(receiver) => {
+                        process_review_events(Arc::clone(&session), Arc::clone(&ctx), receiver)
+                            .await
+                    }
+                    None => None,
+                };
+                if !cancellation.is_cancelled() {
+                    exit_review_mode(session, output, ctx).await;
+                }
+                Ok(())
+            },
+        )
+        .await;
     }
 }
 
-impl SessionTask for ReviewTask {
-    fn kind(&self) -> TaskKind {
-        TaskKind::Review
-    }
-
-    fn span_name(&self) -> &'static str {
-        "session_task.review"
-    }
-
-    async fn run(
-        self: Arc<Self>,
-        session: Arc<Session>,
-        ctx: Arc<TurnContext>,
-        input: Vec<TurnInput>,
-        cancellation_token: CancellationToken,
-    ) -> SessionTaskResult {
-        session
-            .services
-            .session_telemetry
-            .counter("codex.task.review", /*inc*/ 1, &[]);
-
-        let mut user_input = Vec::new();
-        for item in input {
-            match item {
-                TurnInput::UserInput { mut content, .. } => user_input.append(&mut content),
-                TurnInput::ResponseItem(_)
-                | TurnInput::FunctionCallOutput(_)
-                | TurnInput::InterAgentCommunication(_) => {}
-            }
-        }
-
-        // Start sub-codex conversation and get the receiver for events.
-        let output = match start_review_conversation(
-            session.clone(),
-            ctx.clone(),
-            user_input,
-            cancellation_token.clone(),
-        )
-        .await
-        {
-            Some(receiver) => process_review_events(session.clone(), ctx.clone(), receiver).await,
-            None => None,
-        };
-        if !cancellation_token.is_cancelled() {
-            exit_review_mode(Arc::clone(&session), output.clone(), ctx.clone()).await;
-        }
-        Ok(None)
-    }
-
-    async fn abort(&self, session: Arc<Session>, ctx: Arc<TurnContext>) {
-        exit_review_mode(session, /*review_output*/ None, ctx).await;
-    }
+pub(super) async fn abort_review(session: Arc<Session>, ctx: Arc<TurnContext>) {
+    exit_review_mode(session, /*reply*/ None, ctx).await;
 }
 
 async fn start_review_conversation(
@@ -141,35 +121,51 @@ async fn start_review_conversation(
         .map(|(_session, io)| io.rx_event)
 }
 
+struct ReviewReply {
+    output: ReviewOutputEvent,
+    file_environment: Option<MessageFileEnvironment>,
+}
+
 async fn process_review_events(
     session: Arc<Session>,
     ctx: Arc<TurnContext>,
     receiver: async_channel::Receiver<Event>,
-) -> Option<ReviewOutputEvent> {
-    let mut prev_agent_message: Option<Event> = None;
+) -> Option<ReviewReply> {
+    let mut prev_agent_message = None;
+    let mut last_reply = None;
     while let Ok(event) = receiver.recv().await {
-        match event.clone().msg {
-            EventMsg::AgentMessage(_) => {
-                if let Some(prev) = prev_agent_message.take() {
-                    session.send_event(ctx.as_ref(), prev.msg).await;
+        match event.msg {
+            message @ EventMsg::AgentMessage(_) => {
+                if let Some(prev) = prev_agent_message.replace(message) {
+                    session.send_event(ctx.as_ref(), prev).await;
                 }
-                prev_agent_message = Some(event);
             }
             // Suppress ItemCompleted only for assistant messages: forwarding it
             // would trigger legacy AgentMessage via as_legacy_events(), which this
             // review flow intentionally hides in favor of structured output.
             EventMsg::ItemCompleted(ItemCompletedEvent {
-                item: TurnItem::AgentMessage(_),
+                turn_id,
+                item: TurnItem::AgentMessage(message),
                 ..
-            })
-            | EventMsg::AgentMessageContentDelta(AgentMessageContentDeltaEvent { .. }) => {}
+            }) => {
+                let text = message.source_text();
+                if message.delivery.is_none() && !text.trim().is_empty() {
+                    last_reply = message
+                        .file_environment
+                        .map(|location| (turn_id, text, location));
+                }
+            }
+            EventMsg::AgentMessageContentDelta(AgentMessageContentDeltaEvent { .. }) => {}
             EventMsg::TurnComplete(task_complete) => {
-                // Parse review output from the last agent message (if present).
-                let out = task_complete
-                    .last_agent_message
-                    .as_deref()
-                    .map(parse_review_output_event);
-                return out;
+                let text = task_complete.last_agent_message?;
+                // Match before formatting so an earlier comment cannot supply the location.
+                let file_environment = last_reply
+                    .filter(|(turn_id, raw, _)| *turn_id == task_complete.turn_id && *raw == text)
+                    .map(|(_, _, location)| location);
+                return Some(ReviewReply {
+                    output: parse_review_output_event(&text),
+                    file_environment,
+                });
             }
             EventMsg::TurnAborted(_) => {
                 // Cancellation or abort: consumer will finalize with None.
@@ -208,12 +204,16 @@ fn parse_review_output_event(text: &str) -> ReviewOutputEvent {
 
 /// Emits ExitedReviewMode item lifecycle with optional ReviewOutput,
 /// and records the review output back into conversation history.
-pub(crate) async fn exit_review_mode(
+async fn exit_review_mode(
     session: Arc<Session>,
-    review_output: Option<ReviewOutputEvent>,
+    reply: Option<ReviewReply>,
     ctx: Arc<TurnContext>,
 ) {
-    let (user_message, assistant_message) = if let Some(out) = review_output.clone() {
+    let (review_output, file_environment) = match reply {
+        Some(reply) => (Some(reply.output), reply.file_environment),
+        None => (None, None),
+    };
+    let (user_message, assistant_message) = if let Some(out) = &review_output {
         let mut findings_str = String::new();
         let text = out.overall_explanation.trim();
         if !text.is_empty() {
@@ -224,7 +224,7 @@ pub(crate) async fn exit_review_mode(
             findings_str.push_str(&format!("\n{block}"));
         }
         let rendered = render_review_exit_success(&findings_str);
-        let assistant_message = render_review_output_text(&out);
+        let assistant_message = render_review_output_text(out);
         (rendered, assistant_message)
     } else {
         let rendered = render_review_exit_interrupted();
@@ -251,7 +251,7 @@ pub(crate) async fn exit_review_mode(
         .await;
 
     let item = TurnItem::ExitedReviewMode(ExitedReviewModeItem {
-        id: uuid::Uuid::now_v7().to_string(),
+        id: session.context_ids.next_turn_item_id().to_string(),
         review_output,
     });
     session.emit_turn_item_started(ctx.as_ref(), &item).await;
@@ -273,6 +273,7 @@ pub(crate) async fn exit_review_mode(
                 phase: None,
                 internal_chat_message_metadata_passthrough: None,
             },
+            file_environment,
         )
         .await;
 
@@ -283,3 +284,7 @@ pub(crate) async fn exit_review_mode(
         .ensure_rollout_materialized(PersistContext::Standard)
         .await;
 }
+
+#[cfg(test)]
+#[path = "review_tests.rs"]
+mod tests;

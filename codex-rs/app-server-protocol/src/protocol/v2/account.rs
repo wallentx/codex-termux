@@ -219,6 +219,15 @@ pub struct AccountSessionsAddParams {
     pub switch_to_added_account: bool,
 }
 
+/// A pending browser authorization that adds an independently managed ChatGPT login.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct AccountSessionsAddResponse {
+    pub login_id: String,
+    pub auth_url: String,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -238,7 +247,7 @@ pub struct AccountSessionsLogoutParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct AccountSessionsSwitchParams {
-    /// Opaque active-login identifier returned by accountSession/list.
+    /// Opaque saved-login identifier returned by accountSession/list.
     pub session_id: String,
     /// Workspace to select within that login; this is not a user identifier.
     pub account_id: String,
@@ -264,6 +273,9 @@ pub enum AccountSessionsSwitchResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct AccountSessionsResponse {
+    /// Older servers only support selecting workspaces within the active login.
+    #[serde(default)]
+    pub supports_chatgpt_account_switching: bool,
     pub active_session_id: Option<String>,
     pub sessions: Vec<AccountSession>,
 }
@@ -291,6 +303,11 @@ pub struct AccountSessionWorkspace {
     pub name: Option<String>,
     pub image_url: Option<String>,
     pub kind: Option<AccountSessionWorkspaceKind>,
+    #[serde(default)]
+    pub is_deactivated: bool,
+    #[serde(default)]
+    pub is_fedramp_compliant_workspace: bool,
+    pub can_access_with_session: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
@@ -543,11 +560,35 @@ pub struct AccountVoiceSettingsWriteResponse {}
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct GetWorkspaceMessagesResponse {
+    /// Present only for enrolled gateway delivery; dismissal is local to CODEX_HOME.
+    #[serde(default)]
+    pub gateway: Option<GatewayOrganizationMessageState>,
     /// Whether the workspace-message backend route is available for this client.
     pub feature_enabled: bool,
     /// Active workspace messages returned by the backend.
     pub messages: Vec<WorkspaceMessage>,
 }
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct GatewayOrganizationMessageState {
+    pub scope_id: String,
+    pub dismissed_message_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct DismissOrganizationMessageParams {
+    pub scope_id: String,
+    pub message_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct DismissOrganizationMessageResponse {}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

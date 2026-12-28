@@ -10,6 +10,7 @@ use codex_app_server_protocol::FileUpdateChange as ApiFileUpdateChange;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::McpToolCallError;
+use codex_app_server_protocol::McpToolCallProgressNotification;
 use codex_app_server_protocol::McpToolCallResult;
 use codex_app_server_protocol::McpToolCallStatus as ApiMcpToolCallStatus;
 use codex_app_server_protocol::PatchApplyStatus as ApiPatchApplyStatus;
@@ -36,9 +37,13 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::WebSearchAction;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SessionConfiguredEvent;
+use codex_protocol::protocol::TokenUsageInfo;
 use codex_utils_absolute_path::test_support::PathBufExt;
 use codex_utils_absolute_path::test_support::test_path_buf;
+use core_test_support::responses;
+use core_test_support::test_codex_exec::test_codex_exec;
 use pretty_assertions::assert_eq;
+use serde_json::Value;
 use serde_json::json;
 
 use codex_exec::AgentMessageItem;
@@ -52,6 +57,7 @@ use codex_exec::CollectedThreadEvents;
 use codex_exec::CommandExecutionItem;
 use codex_exec::CommandExecutionStatus;
 use codex_exec::ErrorItem;
+use codex_exec::ErrorSeverity;
 use codex_exec::EventProcessorWithJsonOutput;
 use codex_exec::ExecThreadItem;
 use codex_exec::FileChangeItem;
@@ -77,6 +83,50 @@ use codex_exec::TurnFailedEvent;
 use codex_exec::TurnStartedEvent;
 use codex_exec::Usage;
 use codex_exec::WebSearchItem;
+use codex_utils_path_uri::EnvironmentPathUri;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_reports_tool_attempts_without_thread_items() -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let test = test_codex_exec();
+    let server = responses::start_mock_server().await;
+    let calls = responses::sse(vec![
+        responses::ev_image_generation_call("ig_1", "completed", "private prompt", "Zm9v"),
+        responses::ev_custom_tool_call_with_namespace(
+            "cell",
+            "functions",
+            "exec",
+            "text('private input')",
+        ),
+        responses::ev_function_call("missing", "unknown_tool", "{}"),
+        responses::ev_completed("r1"),
+    ]);
+    let mock =
+        responses::mount_sse_sequence(&server, vec![calls, responses::sse_completed("r2")]).await;
+    let output = test
+        .cmd_with_server(&server)
+        .args(["--skip-git-repo-check", "--ephemeral", "--json", "run"])
+        .assert()
+        .success();
+    assert_eq!(mock.requests().len(), 2);
+    let events = std::str::from_utf8(&output.get_output().stdout)?
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["item"]["type"] == "tool_call")
+        .collect::<Vec<_>>();
+    let [image, start, end, missing] = events.as_slice() else {
+        panic!("unexpected tool events: {events:?}");
+    };
+    let generated =
+        json!({"type": "tool_call", "tool": "image_generation", "id": image["item"]["id"]});
+    let cell = json!({"type": "tool_call", "tool": "exec", "id": start["item"]["id"]});
+    let unknown = json!({"type": "tool_call", "tool": "unknown_tool", "id": missing["item"]["id"]});
+    assert_eq!(*image, json!({"type": "item.completed", "item": generated}));
+    assert_eq!(*start, json!({"type": "item.started", "item": cell}));
+    assert_eq!(*end, json!({"type": "item.completed", "item": cell}));
+    assert_eq!(*missing, json!({"type": "item.completed", "item": unknown}));
+    Ok(())
+}
 
 #[test]
 fn map_todo_items_preserves_text_and_completion_state() {
@@ -174,6 +224,7 @@ fn command_execution_started_and_completed_translate_to_thread_events() {
     let command_item = ThreadItemPayload::CommandExecution {
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         id: "cmd-1".to_string(),
         command: "ls".to_string(),
         cwd: test_path_buf("/tmp/project").abs().into(),
@@ -221,6 +272,7 @@ fn command_execution_started_and_completed_translate_to_thread_events() {
             ThreadItemPayload::CommandExecution {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: "cmd-1".to_string(),
                 command: "ls".to_string(),
                 cwd: test_path_buf("/tmp/project").abs().into(),
@@ -314,6 +366,7 @@ fn unsupported_items_do_not_consume_synthetic_ids() {
             "thread-1".to_string(),
             "turn-1".to_string(),
             ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "message-1".to_string(),
                 text: "hello".to_string(),
@@ -321,6 +374,7 @@ fn unsupported_items_do_not_consume_synthetic_ids() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
@@ -589,6 +643,42 @@ fn mcp_tool_call_begin_and_end_emit_item_events() {
             /*started_at_ms*/ 0,
         ),
     ));
+    let progress = |item_id: &str, message: &str| {
+        ServerNotification::McpToolCallProgress(McpToolCallProgressNotification {
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            item_id: item_id.to_string(),
+            message: message.to_string(),
+        })
+    };
+    for message in ["Queued", "Scanning 12 of 30 partitions"] {
+        let updates = processor.collect_thread_events(progress("mcp-1", message));
+        assert_eq!(updates.status, CodexStatus::Running);
+        assert_eq!(
+            json!(updates.events),
+            json!([{
+                "type": "item.updated",
+                "item": {
+                    "id": "item_0",
+                    "type": "mcp_tool_call",
+                    "server": "server_a",
+                    "tool": "tool_x",
+                    "arguments": { "key": "value" },
+                    "progress": message,
+                    "status": "in_progress",
+                    "result": null,
+                    "error": null
+                }
+            }])
+        );
+        for ignored in [
+            progress("mcp-1", message),
+            progress("mcp-1", " "),
+            progress("other", message),
+        ] {
+            assert!(processor.collect_thread_events(ignored).events.is_empty());
+        }
+    }
     let completed = processor.collect_thread_events(ServerNotification::ItemCompleted(
         ItemCompletedNotification::new(
             "thread-1".to_string(),
@@ -618,6 +708,16 @@ fn mcp_tool_call_begin_and_end_emit_item_events() {
         ),
     ));
 
+    assert!(
+        processor
+            .collect_thread_events(progress("mcp-1", "Late"))
+            .events
+            .is_empty()
+    );
+    for events in [&started.events, &completed.events] {
+        assert!(json!(events)[0]["item"].get("progress").is_none());
+    }
+
     assert_eq!(
         started,
         CollectedThreadEvents {
@@ -625,6 +725,7 @@ fn mcp_tool_call_begin_and_end_emit_item_events() {
                 item: ExecThreadItem {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::McpToolCall(McpToolCallItem {
+                        progress: None,
                         server: "server_a".to_string(),
                         tool: "tool_x".to_string(),
                         arguments: json!({ "key": "value" }),
@@ -644,14 +745,15 @@ fn mcp_tool_call_begin_and_end_emit_item_events() {
                 item: ExecThreadItem {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::McpToolCall(McpToolCallItem {
+                        progress: None,
                         server: "server_a".to_string(),
                         tool: "tool_x".to_string(),
                         arguments: json!({ "key": "value" }),
-                        result: Some(McpToolCallItemResult {
+                        result: Some(Box::new(McpToolCallItemResult {
                             content: Vec::new(),
                             meta: None,
                             structured_content: None,
-                        }),
+                        })),
                         error: None,
                         status: McpToolCallStatus::Completed,
                     }),
@@ -700,6 +802,7 @@ fn mcp_tool_call_failure_sets_failed_status() {
                 item: ExecThreadItem {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::McpToolCall(McpToolCallItem {
+                        progress: None,
                         server: "server_b".to_string(),
                         tool: "tool_y".to_string(),
                         arguments: json!({ "param": 42 }),
@@ -782,6 +885,7 @@ fn mcp_tool_call_defaults_arguments_and_preserves_structured_content() {
                 item: ExecThreadItem {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::McpToolCall(McpToolCallItem {
+                        progress: None,
                         server: "server_c".to_string(),
                         tool: "tool_z".to_string(),
                         arguments: serde_json::Value::Null,
@@ -801,17 +905,18 @@ fn mcp_tool_call_defaults_arguments_and_preserves_structured_content() {
                 item: ExecThreadItem {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::McpToolCall(McpToolCallItem {
+                        progress: None,
                         server: "server_c".to_string(),
                         tool: "tool_z".to_string(),
                         arguments: serde_json::Value::Null,
-                        result: Some(McpToolCallItemResult {
+                        result: Some(Box::new(McpToolCallItemResult {
                             content: vec![json!({
                                 "type": "text",
                                 "text": "done",
                             })],
                             meta: None,
                             structured_content: Some(json!({ "status": "ok" })),
-                        }),
+                        })),
                         error: None,
                         status: McpToolCallStatus::Completed,
                     }),
@@ -950,6 +1055,10 @@ fn collab_spawn_begin_and_end_emit_item_events() {
 
 #[test]
 fn file_change_completion_maps_change_kinds() {
+    let source = EnvironmentPathUri::try_from("env://build/work/c/modified.txt".to_string())
+        .expect("registered change path");
+    let destination = EnvironmentPathUri::try_from("env://build/work/c/moved.txt".to_string())
+        .expect("registered change path");
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
     let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
@@ -960,18 +1069,24 @@ fn file_change_completion_maps_change_kinds() {
                 id: "patch-1".to_string(),
                 changes: vec![
                     ApiFileUpdateChange {
+                        path_uri: None,
                         path: "a/added.txt".to_string(),
                         kind: ApiPatchChangeKind::Add,
                         diff: String::new(),
                     },
                     ApiFileUpdateChange {
+                        path_uri: None,
                         path: "b/deleted.txt".to_string(),
                         kind: ApiPatchChangeKind::Delete,
                         diff: String::new(),
                     },
                     ApiFileUpdateChange {
+                        path_uri: Some(source.clone()),
                         path: "c/modified.txt".to_string(),
-                        kind: ApiPatchChangeKind::Update { move_path: None },
+                        kind: ApiPatchChangeKind::Update {
+                            move_path_uri: Some(destination.clone()),
+                            move_path: Some("c/moved.txt".into()),
+                        },
                         diff: "@@ -1 +1 @@".to_string(),
                     },
                 ],
@@ -991,14 +1106,20 @@ fn file_change_completion_maps_change_kinds() {
                     details: ThreadItemDetails::FileChange(FileChangeItem {
                         changes: vec![
                             ExecFileUpdateChange {
+                                path_uri: None,
+                                move_path_uri: None,
                                 path: "a/added.txt".to_string(),
                                 kind: PatchChangeKind::Add,
                             },
                             ExecFileUpdateChange {
+                                path_uri: None,
+                                move_path_uri: None,
                                 path: "b/deleted.txt".to_string(),
                                 kind: PatchChangeKind::Delete,
                             },
                             ExecFileUpdateChange {
+                                path_uri: Some(source),
+                                move_path_uri: Some(destination),
                                 path: "c/modified.txt".to_string(),
                                 kind: PatchChangeKind::Update,
                             },
@@ -1023,8 +1144,12 @@ fn file_change_declined_maps_to_failed_status() {
             ThreadItemPayload::FileChange {
                 id: "patch-2".to_string(),
                 changes: vec![ApiFileUpdateChange {
+                    path_uri: None,
                     path: "file.txt".to_string(),
-                    kind: ApiPatchChangeKind::Update { move_path: None },
+                    kind: ApiPatchChangeKind::Update {
+                        move_path: None,
+                        move_path_uri: None,
+                    },
                     diff: "@@ -1 +1 @@".to_string(),
                 }],
                 status: ApiPatchApplyStatus::Declined,
@@ -1042,6 +1167,8 @@ fn file_change_declined_maps_to_failed_status() {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::FileChange(FileChangeItem {
                         changes: vec![ExecFileUpdateChange {
+                            path_uri: None,
+                            move_path_uri: None,
                             path: "file.txt".to_string(),
                             kind: PatchChangeKind::Update,
                         }],
@@ -1069,6 +1196,7 @@ fn agent_message_item_preserves_phase_and_updates_final_message() {
                 "thread-1".to_string(),
                 "turn-1".to_string(),
                 ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "msg-1".to_string(),
                     text: "hello".to_string(),
@@ -1076,6 +1204,7 @@ fn agent_message_item_preserves_phase_and_updates_final_message() {
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 },
                 /*started_at_ms*/ None,
                 /*completed_at_ms*/ 0,
@@ -1104,6 +1233,7 @@ fn agent_message_item_started_is_ignored() {
             "thread-1".to_string(),
             "turn-1".to_string(),
             ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "msg-1".to_string(),
                 text: "hello".to_string(),
@@ -1111,6 +1241,7 @@ fn agent_message_item_started_is_ignored() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
             /*started_at_ms*/ 0,
         ),
@@ -1174,6 +1305,7 @@ fn warning_event_produces_error_item() {
                 item: ExecThreadItem {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::Error(ErrorItem {
+                        severity: Some(ErrorSeverity::Warning),
                         message: "Heads up: Long conversations and multiple compactions can cause the model to be less accurate. Start a new conversation when possible to keep conversations small and targeted.".to_string(),
                     }),
                 },
@@ -1418,6 +1550,15 @@ fn token_usage_update_is_emitted_on_turn_completion() {
         }
     );
 
+    // A failed post-turn compaction resets the totals after the answer.
+    processor.collect_thread_events(ServerNotification::ThreadTokenUsageUpdated(
+        codex_app_server_protocol::ThreadTokenUsageUpdatedNotification {
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            token_usage: TokenUsageInfo::full_context_window(/*context_window*/ 128_000).into(),
+        },
+    ));
+
     let completed = processor.collect_thread_events(ServerNotification::TurnCompleted(
         TurnCompletedNotification {
             thread_id: "thread-1".to_string(),
@@ -1482,6 +1623,7 @@ fn turn_completion_recovers_final_message_from_turn_items() {
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "msg-1".to_string(),
                     text: "final answer".to_string(),
@@ -1489,6 +1631,7 @@ fn turn_completion_recovers_final_message_from_turn_items() {
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 })],
                 status: TurnStatus::Completed,
                 error: None,
@@ -1520,6 +1663,7 @@ fn turn_completion_reconciles_started_items_from_turn_items() {
             ThreadItemPayload::CommandExecution {
                 model_context: None,
                 sandbox_type: None,
+                executor_environment_id: None,
                 id: "cmd-1".to_string(),
                 command: "ls".to_string(),
                 cwd: test_path_buf("/tmp/project").abs().into(),
@@ -1565,6 +1709,7 @@ fn turn_completion_reconciles_started_items_from_turn_items() {
                 items: vec![ThreadItem::untimed(ThreadItemPayload::CommandExecution {
                     model_context: None,
                     sandbox_type: None,
+                    executor_environment_id: None,
                     id: "cmd-1".to_string(),
                     command: "ls".to_string(),
                     cwd: test_path_buf("/tmp/project").abs().into(),
@@ -1619,6 +1764,7 @@ fn turn_completion_overwrites_stale_final_message_from_turn_items() {
             "thread-1".to_string(),
             "turn-1".to_string(),
             ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "msg-stale".to_string(),
                 text: "stale answer".to_string(),
@@ -1626,6 +1772,7 @@ fn turn_completion_overwrites_stale_final_message_from_turn_items() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
@@ -1641,6 +1788,7 @@ fn turn_completion_overwrites_stale_final_message_from_turn_items() {
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "msg-1".to_string(),
                     text: "final answer".to_string(),
@@ -1648,6 +1796,7 @@ fn turn_completion_overwrites_stale_final_message_from_turn_items() {
                     memory_citation: None,
                     delivery: None,
                     questions: None,
+                    intelligent_ui: None,
                 })],
                 status: TurnStatus::Completed,
                 error: None,
@@ -1686,6 +1835,7 @@ fn check_streamed_final_message(items: Vec<ThreadItem>) {
             "thread-1".to_string(),
             "turn-1".to_string(),
             ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "msg-streamed".to_string(),
                 text: "streamed answer".to_string(),
@@ -1693,6 +1843,7 @@ fn check_streamed_final_message(items: Vec<ThreadItem>) {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
@@ -1738,6 +1889,7 @@ fn failed_turn_clears_stale_final_message() {
             "thread-1".to_string(),
             "turn-1".to_string(),
             ThreadItemPayload::AgentMessage {
+                file_environment: None,
                 moderation: None,
                 id: "msg-1".to_string(),
                 text: "partial answer".to_string(),
@@ -1745,6 +1897,7 @@ fn failed_turn_clears_stale_final_message() {
                 memory_citation: None,
                 delivery: None,
                 questions: None,
+                intelligent_ui: None,
             },
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
@@ -1897,6 +2050,7 @@ fn model_reroute_surfaces_as_error_item() {
         item.details,
         ThreadItemDetails::Error(ErrorItem {
             message: "model rerouted: gpt-5 -> gpt-5-mini (HighRiskCyberActivity)".to_string(),
+            severity: None,
         })
     );
 }

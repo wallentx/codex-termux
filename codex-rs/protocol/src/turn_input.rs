@@ -1,6 +1,7 @@
 //! Turn-input request and result types shared by Core's submission APIs.
 
 use crate::AgentPath;
+use crate::items::FunctionCallOutputKind;
 use crate::models::ResponseItem;
 use crate::protocol::AdditionalContextEntry;
 use crate::protocol::InterAgentCommunication;
@@ -15,6 +16,9 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::fmt::Debug;
+use std::pin::Pin;
+use std::sync::Arc;
 use ts_rs::TS;
 
 /// Result of stopping an unfinished root turn so another worker can recover it.
@@ -51,6 +55,9 @@ pub struct ResponseItemAnnotations {
     /// Request compaction retention for a function-call output.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retain: bool,
+    /// Sender-provided classification for display in history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FunctionCallOutputKind>,
 }
 
 /// A Responses item for history injection. Wrapped items must specify a policy.
@@ -114,9 +121,6 @@ impl From<ResponseItem> for InjectedResponseItem {
 #[derive(Clone, Debug)]
 pub struct TurnInputRequest<I = UserInput> {
     pub input: TurnInput<I>,
-    /// Optional host-assigned UUID for the Responses message created from [`TurnInput::UserInput`].
-    /// Ignored for all other inputs, including raw user-role Responses items.
-    pub user_item_uuid: Option<uuid::Uuid>,
     /// Host-supplied, extension-keyed data for this user input's completion.
     /// Travels with the individual input and is never included in model input.
     pub user_input_extension_data: BTreeMap<String, Value>,
@@ -184,7 +188,6 @@ impl<I> TurnInputRequest<I> {
     pub fn new(input: TurnInput<I>) -> Self {
         Self {
             input,
-            user_item_uuid: None,
             user_input_extension_data: BTreeMap::new(),
             thread_settings: ThreadSettingsOverrides::default(),
             start: TurnStartOptions::default(),
@@ -278,6 +281,53 @@ pub enum CyberAccessProgram {
     DaybreakRed,
 }
 
+/// One fresh turn's intent. Neither the target nor access is client-selected.
+#[derive(Clone, Debug)]
+pub struct CyberFallbackRequest {
+    pub mode: CyberFallbackMode,
+    pub progress: Arc<dyn CyberFallbackProgressSink>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CyberFallbackMode {
+    Offer,
+    Auto,
+}
+
+/// Bound to the submitting listener. Resolve only after delivery is ordered
+/// before the terminal event. A lost listener returns false to prevent dispatch.
+pub trait CyberFallbackProgressSink: Debug + Send + Sync {
+    fn send(
+        &self,
+        progress: CyberFallbackProgress,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CyberFallbackProgress {
+    pub turn_id: String,
+    pub recovery_id: String,
+    pub from_model: String,
+    pub to_model: String,
+    pub to_program: CyberAccessProgram,
+    pub phase: CyberFallbackPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CyberFallbackPhase {
+    Offer,
+    Started,
+    Finished { outcome: CyberFallbackOutcome },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CyberFallbackOutcome {
+    Answered,
+    Refused,
+    Failed,
+    Cancelled,
+}
+
 /// Minimum lifetime requested for new prompt cache entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum PromptCacheTtl {
@@ -321,6 +371,8 @@ pub struct TurnStartOptions {
     /// Explicit cyber treatment for this turn. Omission preserves the backend's
     /// automatic behavior.
     pub cyber_access_program: Option<CyberAccessProgram>,
+    /// A live listener and its opt-in for this submission only. Never restored or inherited.
+    pub cyber_fallback: Option<CyberFallbackRequest>,
     /// Client attribution copied when spawning a child. Applied only to its initial
     /// turn; later parent updates do not change this snapshot.
     pub inherited_client_metadata: HashMap<String, String>,
@@ -341,6 +393,8 @@ pub enum TurnInputSubmission {
     Started {
         turn_id: String,
         root_turn_id: String,
+        /// User message item ID for a nonempty [`TurnInput::UserInput`], if submitted.
+        user_item_uuid: Option<uuid::Uuid>,
     },
     /// Core steered an active turn. Persistent thread settings were applied for
     /// subsequent turns. No new turn was created, so lineage metadata was not
@@ -349,6 +403,8 @@ pub enum TurnInputSubmission {
     Steered {
         turn_id: String,
         root_turn_id: String,
+        /// User message item ID for a nonempty [`TurnInput::UserInput`], if submitted.
+        user_item_uuid: Option<uuid::Uuid>,
     },
     /// Core rejected the input without applying settings or start options.
     NotSubmitted { reason: NotSubmittedReason },
@@ -361,6 +417,8 @@ pub enum StartIfIdleSubmission {
     Started {
         turn_id: String,
         root_turn_id: String,
+        /// User message item ID for a nonempty [`TurnInput::UserInput`], if submitted.
+        user_item_uuid: Option<uuid::Uuid>,
     },
     /// Core rejected the input without applying settings or start options.
     NotSubmitted { reason: NotSubmittedReason },
@@ -371,7 +429,11 @@ pub enum StartIfIdleSubmission {
 pub enum SteerSubmission {
     /// Core steered an active turn. Persistent thread settings were applied for
     /// subsequent turns.
-    Steered { turn_id: String },
+    Steered {
+        turn_id: String,
+        /// User message item ID for a nonempty [`TurnInput::UserInput`], if submitted.
+        user_item_uuid: Option<uuid::Uuid>,
+    },
     /// Core rejected the input without applying settings.
     NotSubmitted { reason: NotSubmittedReason },
 }

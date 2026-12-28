@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -18,7 +17,6 @@ use crate::safety::PatchPolicyMatcher;
 use crate::safety::PatchSandboxRoute;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
-use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tools::context::ApplyPatchToolOutput;
 use crate::tools::context::SharedTurnDiffTracker;
@@ -62,6 +60,7 @@ use codex_sandboxing::policy_transforms::normalize_additional_permissions_with_c
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use codex_utils_path_uri::PathUri;
+use codex_utils_path_uri::RegisteredPath;
 
 const APPLY_PATCH_ARGUMENT_DIFF_BUFFER_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -88,11 +87,12 @@ struct ApplyPatchArgumentDiffConsumer {
 impl ToolArgumentDiffConsumer for ApplyPatchArgumentDiffConsumer {
     fn consume_diff(
         &mut self,
-        turn: &TurnContext,
+        step: &StepContext,
         call_id: String,
         diff: &str,
     ) -> Option<EventMsg> {
-        if !turn
+        if !step
+            .turn
             .config
             .features
             .enabled(Feature::ApplyPatchStreamingEvents)
@@ -100,7 +100,7 @@ impl ToolArgumentDiffConsumer for ApplyPatchArgumentDiffConsumer {
             return None;
         }
 
-        self.push_delta(call_id, diff)
+        self.push_delta(step, call_id, diff)
             .map(EventMsg::PatchApplyUpdated)
     }
 
@@ -111,13 +111,31 @@ impl ToolArgumentDiffConsumer for ApplyPatchArgumentDiffConsumer {
 }
 
 impl ApplyPatchArgumentDiffConsumer {
-    fn push_delta(&mut self, call_id: String, delta: &str) -> Option<PatchApplyUpdatedEvent> {
+    fn push_delta(
+        &mut self,
+        step: &StepContext,
+        call_id: String,
+        delta: &str,
+    ) -> Option<PatchApplyUpdatedEvent> {
         let hunks = self.parser.push_delta(delta).ok()?;
         if hunks.is_empty() {
             return None;
         }
         let changes = convert_apply_patch_hunks_to_protocol(&hunks);
-        let event = PatchApplyUpdatedEvent { call_id, changes };
+        let environment_cwd =
+            step.resolve_env(self.parser.environment_id())
+                .ok()
+                .map(|environment| {
+                    RegisteredPath::new(
+                        environment.selection.environment_id.clone(),
+                        environment.cwd().clone(),
+                    )
+                });
+        let event = PatchApplyUpdatedEvent {
+            environment_cwd,
+            call_id,
+            changes,
+        };
         let now = Instant::now();
         match self.last_sent_at {
             Some(last_sent_at)
@@ -149,11 +167,11 @@ impl ApplyPatchArgumentDiffConsumer {
     }
 }
 
-fn convert_apply_patch_hunks_to_protocol(hunks: &[Hunk]) -> HashMap<PathBuf, FileChange> {
+fn convert_apply_patch_hunks_to_protocol(hunks: &[Hunk]) -> HashMap<String, FileChange> {
     hunks
         .iter()
         .map(|hunk| {
-            let path = hunk_source_path(hunk).to_path_buf();
+            let path = hunk_source_path(hunk).to_string_lossy().into_owned();
             let change = match hunk {
                 Hunk::AddFile { contents, .. } => FileChange::Add {
                     content: contents.clone(),
@@ -322,7 +340,7 @@ impl ApplyPatchHandler {
                 "apply_patch handler received unsupported payload".to_string(),
             ));
         };
-        let turn_environment = selected_executor(&environments, &step_context.environments)?;
+        let turn_environment = selected_executor(&environments, &step_context)?;
         let request = prepare_patch_request(&patch_input, turn_environment, &step_context).await?;
         let tool_ctx = ToolCtx {
             session,
@@ -351,7 +369,6 @@ impl CoreToolRuntime for ApplyPatchHandler {
         })?;
         let environment = invocation
             .step_context
-            .environments
             .resolve_env(args.environment_id.as_deref())
             .map_err(|err| match err {
                 ResolveEnvError::TargetRequired => FunctionCallError::RespondToModel(
@@ -386,9 +403,11 @@ impl CoreToolRuntime for ApplyPatchHandler {
         let args = codex_apply_patch::parse_patch(patch).map_err(|err| {
             FunctionCallError::RespondToModel(format!("apply_patch verification failed: {err}"))
         })?;
-        if let Some(id) = args.environment_id.as_deref()
-            && Some(id) != invocation.environments.single_id()
-        {
+        if !patch_targets_environment(
+            &args,
+            &invocation.step_context,
+            invocation.environments.single_id(),
+        ) {
             return Err(FunctionCallError::RespondToModel(
                 "PreToolUse hook cannot change the tool environment".to_string(),
             ));
@@ -484,6 +503,19 @@ pub(crate) async fn intercept_apply_patch(
     }))
 }
 
+/// Hooks and shell interception may omit the header, but cannot retarget a bound patch.
+fn patch_targets_environment(
+    args: &ApplyPatchArgs,
+    step: &StepContext,
+    registered: Option<&str>,
+) -> bool {
+    match (args.environment_id.as_deref(), registered) {
+        (None, _) => true,
+        (Some(name), Some(id)) => step.environment_names.resolve(name) == Some(id),
+        (Some(_), None) => false,
+    }
+}
+
 fn patch_verification_error(error: impl std::fmt::Display) -> FunctionCallError {
     FunctionCallError::RespondToModel(format!("apply_patch verification failed: {error}"))
 }
@@ -511,11 +543,8 @@ pub(crate) async fn prepare_intercepted_patch(
         }
         codex_apply_patch::MaybeApplyPatch::NotApplyPatch => return Ok(None),
     };
-    if args
-        .environment_id
-        .as_ref()
-        .is_some_and(|environment_id| environment_id != &turn_environment.selection.environment_id)
-    {
+    let target = turn_environment.selection.environment_id.as_str();
+    if !patch_targets_environment(&args, &tool_ctx.step_context, Some(target)) {
         return Err(FunctionCallError::RespondToModel(
             "apply_patch environment does not match the tool environment".to_string(),
         ));
@@ -532,7 +561,7 @@ pub(crate) async fn prepare_intercepted_patch(
             .map_err(patch_verification_error)?;
     let hook_use_id = uuid::Uuid::now_v7().to_string();
     let tool_cwd = Some(patch_cwd.clone());
-    let target_environments = [turn_environment.selection.environment_id.as_str()];
+    let target_environments = [target];
     // The outer command already passed Bash hooks. Interception performs only this patch.
     let pre_outcome = run_pre_tool_use_hooks(
         &tool_ctx.session,
@@ -563,13 +592,7 @@ pub(crate) async fn prepare_intercepted_patch(
             let updated_patch = updated_hook_command(&input)?;
             let updated_args =
                 codex_apply_patch::parse_patch(updated_patch).map_err(patch_verification_error)?;
-            if updated_args
-                .environment_id
-                .as_ref()
-                .is_some_and(|environment_id| {
-                    environment_id != &turn_environment.selection.environment_id
-                })
-            {
+            if !patch_targets_environment(&updated_args, &tool_ctx.step_context, Some(target)) {
                 return Err(FunctionCallError::RespondToModel(
                     "PreToolUse hook cannot change the tool environment".to_string(),
                 ));
@@ -663,7 +686,7 @@ fn prepare_verified_patch(
         &matching,
         &action,
     )?;
-    let changes = convert_apply_patch_to_protocol(&action);
+    let changes = convert_apply_patch_to_protocol(&action)?;
     Ok(ApplyPatchRequest {
         turn_environment,
         action,
@@ -679,14 +702,31 @@ async fn execute_prepared_patch(
     tracker: Option<&SharedTurnDiffTracker>,
     tool_ctx: ToolCtx,
 ) -> Result<String, FunctionCallError> {
-    let emitter = ToolEmitter::apply_patch_for_environment(
-        request.changes.as_ref().clone(),
-        matches!(
+    let environment_id = &request.turn_environment.selection.environment_id;
+    if let Some(tracker) = tracker {
+        let step = &tool_ctx.step_context;
+        let needs_root = {
+            let mut diff = tracker.lock().await;
+            diff.update_environment_count(step.environments.turn_environments().count());
+            diff.needs_display_root(environment_id)
+        };
+        if needs_root {
+            let roots = crate::session::turn::turn_diff_display_roots(step, environment_id)
+                .or_cancel(&tool_ctx.cancellation_token)
+                .await
+                .map_err(|_| FunctionCallError::Blocked("tool call cancelled".to_string()))?;
+            tracker.lock().await.update_environment_display_roots(roots);
+        }
+    }
+
+    let emitter = ToolEmitter::ApplyPatch {
+        changes: Arc::clone(&request.changes),
+        auto_approved: matches!(
             request.exec_approval_requirement,
             ExecApprovalRequirement::Skip { .. }
         ),
-        request.turn_environment.selection.environment_id.clone(),
-    );
+        cwd: RegisteredPath::new(environment_id.clone(), request.action.cwd.clone()),
+    };
     let event_ctx = ToolEventCtx::new(
         tool_ctx.session.as_ref(),
         tool_ctx.step_context.turn.as_ref(),
@@ -706,13 +746,6 @@ async fn execute_prepared_patch(
         Ok(output) => (Ok(output.exec_output), Some(output.delta)),
         Err(error) => (Err(error), Some(runtime.committed_delta().clone())),
     };
-    let event_ctx = ToolEventCtx::new(
-        tool_ctx.session.as_ref(),
-        tool_ctx.step_context.turn.as_ref(),
-        &tool_ctx.step_context.settings.model_info,
-        &tool_ctx.call_id,
-        tracker,
-    );
     emitter.finish(event_ctx, result, delta.as_ref()).await
 }
 

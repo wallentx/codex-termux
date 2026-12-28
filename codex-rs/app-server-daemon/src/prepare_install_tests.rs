@@ -14,7 +14,7 @@ use std::path::PathBuf;
 fn daemon(home: &std::path::Path) -> crate::Daemon {
     let state = home.join("app-server-daemon");
     crate::Daemon {
-        log_diagnostics: false,
+        caller: crate::Caller::LifecycleCommand,
         socket_path: state.join("app-server.sock"),
         pid_file: state.join("app-server.pid"),
         update_pid_file: state.join("app-server-updater.pid"),
@@ -152,6 +152,15 @@ async fn seeds_full_package() {
         // Subsequent pruning does not retry a retirement, even when deletable now.
         assert_eq!(std::fs::read(leftover.join("runtime")).unwrap(), b"runtime");
     }
+}
+
+#[cfg(target_os = "android")]
+#[test]
+fn accepts_android_package_without_bundled_ripgrep() {
+    let temp = tempfile::TempDir::new().expect("temp");
+    package(temp.path(), "0.159.0-alpha.6");
+    std::fs::remove_file(temp.path().join("codex-path/rg")).expect("remove bundled ripgrep");
+    validate_package(temp.path()).expect("Android uses system ripgrep");
 }
 
 #[tokio::test]

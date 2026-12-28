@@ -1,3 +1,4 @@
+use codex_core_plugins::CompositePluginProvider;
 use std::sync::Arc;
 
 use codex_exec_server::EnvironmentManager;
@@ -18,7 +19,6 @@ use crate::ThreadStoreBuilder;
 use crate::config::Config;
 use crate::resolve_installation_id;
 use crate::session::session::Session;
-use crate::session::turn::build_prompt;
 use crate::state_db_bridge::StateDbHandle;
 use crate::thread_manager::StartThreadOptions;
 use crate::thread_manager::ThreadManager;
@@ -57,6 +57,7 @@ pub async fn build_prompt_input(
         &config,
         startup,
         crate::CodexAppsToolsCache::default(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
         SessionSource::Exec,
         Arc::new(
             EnvironmentManager::from_codex_home(
@@ -101,7 +102,7 @@ async fn build_prompt_input_from_session(
     let step_context = sess
         .capture_step_context(Arc::clone(&turn_context), &CancellationToken::new())
         .await?;
-    sess.record_context_updates_and_set_reference_context_item(step_context.as_ref())
+    sess.record_step_context(step_context.as_ref(), /*with_input*/ false)
         .await?;
 
     if !input.is_empty() {
@@ -124,14 +125,5 @@ async fn build_prompt_input_from_session(
             sess.services.image_store.as_ref(),
         )
         .await;
-    let base_instructions = sess.get_base_instructions().await;
-    let prompt = build_prompt(
-        prompt_input,
-        step_context.as_ref(),
-        base_instructions,
-        sess.current_window_uses_incremental_tools(&step_context)
-            .await,
-    );
-
-    Ok(prompt.input)
+    Ok(prompt_input)
 }

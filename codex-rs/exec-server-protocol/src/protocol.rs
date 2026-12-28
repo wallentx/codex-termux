@@ -19,6 +19,8 @@ use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::EnvironmentConfigReadParams;
+use crate::EnvironmentConfigReadResponse;
 use crate::JSONRPCErrorError;
 use crate::ProcessId;
 
@@ -32,6 +34,20 @@ pub const EXEC_TERMINATE_METHOD: &str = "process/terminate";
 pub const EXEC_OUTPUT_DELTA_METHOD: &str = "process/output";
 pub const EXEC_EXITED_METHOD: &str = "process/exited";
 pub const EXEC_CLOSED_METHOD: &str = "process/closed";
+pub const PLUGIN_RECONCILE_METHOD: &str = "plugin/reconcile";
+
+/// The RPC cannot override the account, service URL, or installation root.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginReconcileParams {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginReconcileResponse {
+    pub changed: bool,
+    pub failed_remote_plugin_ids: Vec<String>,
+}
+
 pub const ENVIRONMENT_INFO_METHOD: &str = "environment/info";
 pub const ENVIRONMENT_STATUS_METHOD: &str = "environment/status";
 pub const FS_READ_FILE_METHOD: &str = "fs/readFile";
@@ -100,6 +116,10 @@ pub struct InitializeParams {
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResponse {
     pub session_id: String,
+    /// This connection supports sandboxed, no-follow `fs/readFile` with
+    /// `streamResponse`, config checks, binary data frames and RPC stream control.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked_binary_file_read: bool,
     /// Executor metadata at initialization, with the same shape as `environment/info`.
     // TODO: Make this required once all supported exec-server versions return environmentInfo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +200,9 @@ pub struct EnvironmentCapabilities {
     /// Whether this executor supports V2 capability discovery.
     #[serde(default)]
     pub capability_discovery_v2: bool,
+    /// Supports plugin/reconcile. Account access is checked when it is called.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_reconcile: bool,
     /// Whether this executor supports the `environmentConfig/read` request.
     #[serde(default)]
     pub environment_config_read: bool,
@@ -337,6 +360,7 @@ impl EnvironmentInfo {
                 fs_metadata_batch: true,
                 fs_watch_missing: cfg!(target_os = "linux"),
                 capability_discovery_v2: true,
+                plugin_reconcile: false,
                 environment_config_read: true,
                 http_header_env_vars: true,
                 sandboxed_file_streaming: true,
@@ -660,6 +684,21 @@ pub struct WireFsReadFileParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follow_symlinks: Option<bool>,
     sandbox: Option<WireFileSystemSandboxContext>,
+    /// Negotiate on this connection first. Legacy readers ignore unknown options.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stream_response: bool,
+    /// Resolve both paths and check local policy before using a conditional grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_config: Option<EnvironmentConfigReadParams>,
+}
+
+/// Policy inputs instead of a stream. The file has not been opened.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileReadContext {
+    pub path: PathUri,
+    pub root: PathUri,
+    pub config: EnvironmentConfigReadResponse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1024,11 +1063,16 @@ pub struct WireCapabilityRootDiscoverRequest {
 
 // Destructuring both types makes adding a request field require updating the wire conversion.
 macro_rules! impl_wire_filesystem_request {
-    ($($wire:ident => $request:ident { $($field:ident),+ $(,)? }),+ $(,)?) => {$(
+    // Wire-only options are consumed by the transport. Buffered callers omit them.
+    ($($wire:ident => $request:ident { $($field:ident),+ $(,)? $(; $($wire_only:ident),+)? }),+ $(,)?) => {$(
         impl From<$request> for $wire {
             fn from(request: $request) -> Self {
                 let $request { $($field,)+ sandbox } = request;
-                Self { $($field,)+ sandbox: sandbox.map(Into::into) }
+                Self {
+                    $($field,)+
+                    sandbox: sandbox.map(Into::into),
+                    $($($wire_only: Default::default(),)+)?
+                }
             }
         }
 
@@ -1038,7 +1082,7 @@ macro_rules! impl_wire_filesystem_request {
                 self,
                 resolve: fn(WireFileSystemSandboxContext) -> Result<FileSystemSandboxContext, JSONRPCErrorError>,
             ) -> Result<$request, JSONRPCErrorError> {
-                let Self { $($field,)+ sandbox } = self;
+                let Self { $($field,)+ sandbox, $($($wire_only: _,)+)? } = self;
                 Ok($request { $($field,)+ sandbox: sandbox.map(resolve).transpose()? })
             }
         }
@@ -1046,7 +1090,7 @@ macro_rules! impl_wire_filesystem_request {
 }
 
 impl_wire_filesystem_request! {
-    WireFsReadFileParams => FsReadFileParams { path, follow_symlinks },
+    WireFsReadFileParams => FsReadFileParams { path, follow_symlinks; stream_response, check_config },
     WireFsOpenParams => FsOpenParams { handle_id, path, mode },
     WireFsWriteFileParams => FsWriteFileParams { path, data_base64, follow_symlinks },
     WireFsCreateDirectoryParams => FsCreateDirectoryParams { path, recursive, follow_symlinks },
@@ -1644,6 +1688,7 @@ mod tests {
                 fs_metadata_batch: false,
                 fs_watch_missing: false,
                 capability_discovery_v2: false,
+                plugin_reconcile: false,
                 environment_config_read: false,
                 http_header_env_vars: false,
                 sandboxed_file_streaming: false,
@@ -2005,6 +2050,7 @@ mod tests {
         };
         let serialized = serde_json::to_value(WireFsReadFileParams::from(params.clone()))
             .expect("serialize filesystem wire request");
+        assert!(serialized.get("streamResponse").is_none());
         assert_eq!(
             serialized["sandbox"]["permissions"],
             serde_json::json!({

@@ -1,6 +1,7 @@
 use super::Submission;
 use super::sampling_interrupt::SamplingInterrupt;
 use super::submission::SubmissionOp;
+use super::turn_context::TurnContext;
 use crate::McpRefreshReason;
 use crate::WithTurnExtensionData;
 use crate::agent_communication::AgentCommunicationKind;
@@ -26,9 +27,8 @@ use crate::context::GuardianApprovedAction;
 use crate::review_prompts::resolve_review_request;
 use crate::session::spawn_review_thread;
 use crate::state::PendingApproval;
-use crate::tasks::CompactTask;
+use crate::state::TurnKind;
 use crate::tasks::UserShellCommandMode;
-use crate::tasks::UserShellCommandTask;
 use crate::tasks::execute_user_shell_command;
 use crate::thread_manager::AgentTreeShutdownFailure;
 use crate::thread_manager::thread_store_error_kind;
@@ -104,7 +104,7 @@ impl PendingDeclines {
     async fn publish_with_interrupt(
         mut self,
         session: &Arc<Session>,
-        active_turn_id: &str,
+        expected: &TurnContext,
         mut submissions: SubmissionQueue<'_>,
     ) {
         loop {
@@ -124,11 +124,10 @@ impl PendingDeclines {
                     decision: decision @ ReviewDecision::Denied { .. },
                 }) => {
                     let active = session.active_turn.lock().await;
-                    let Some(turn) = active.as_ref().filter(|turn| {
-                        turn.task
-                            .as_ref()
-                            .is_some_and(|task| task.turn_context.sub_id == active_turn_id)
-                    }) else {
+                    let Some(turn) = active
+                        .as_ref()
+                        .filter(|turn| turn.running_for(expected).is_some())
+                    else {
                         break;
                     };
                     if let Some(pending) = turn.take_pending_approval(id, turn_id.as_deref()).await
@@ -141,7 +140,7 @@ impl PendingDeclines {
                 Some(Op::Interrupt) => {
                     if session
                         .abort_turn_if_active_with_publication(
-                            active_turn_id,
+                            expected,
                             TurnAbortReason::Interrupted,
                             /*error*/ None,
                             self.publish(),
@@ -161,7 +160,7 @@ impl PendingDeclines {
 }
 
 pub async fn interrupt(sess: &Arc<Session>) {
-    sess.interrupt_task(sess.active_turn.lock().await).await;
+    sess.interrupt_turn(sess.active_turn.lock().await).await;
 }
 
 pub async fn clean_background_terminals(sess: &Arc<Session>) {
@@ -190,8 +189,7 @@ pub async fn inter_agent_communication(
 ) {
     let trigger_turn = communication.trigger_turn;
     sess.input_queue
-        .enqueue_mailbox_communication(communication, start_options)
-        .await;
+        .enqueue_mailbox_communication(communication, start_options);
     crate::agent_communication::emit_agent_communication_receive(&sub_id);
     if trigger_turn
         || sess.features.enabled(Feature::WakeOnAgentMessages)
@@ -229,10 +227,23 @@ pub async fn run_user_shell_command(
     let turn_context = sess
         .new_turn_with_default_settings(sub_id, Default::default())
         .await;
-    sess.spawn_task(
+    sess.prepare_turn_replacement().await;
+    sess.start_command(
         turn_context,
-        Vec::new(),
-        UserShellCommandTask::new(command, timeout_ms),
+        TurnKind::Regular,
+        "session_task.user_shell",
+        move |session, ctx, cancellation| async move {
+            execute_user_shell_command(
+                session,
+                ctx,
+                command,
+                timeout_ms,
+                cancellation,
+                UserShellCommandMode::StandaloneTurn,
+            )
+            .await;
+            Ok(())
+        },
     )
     .await;
 }
@@ -287,7 +298,7 @@ impl Session {
         decision: ReviewDecision,
         submissions: Option<SubmissionQueue<'_>>,
     ) {
-        let Some((mut pending, active_turn_id)) = self
+        let Some((mut pending, serving)) = self
             .take_pending_approval(&approval_id, turn_id.as_deref())
             .await
         else {
@@ -295,32 +306,29 @@ impl Session {
         };
         let decision = pending.validate(decision);
         if matches!(decision, ReviewDecision::Denied { .. })
-            && let Some(active_turn_id) = active_turn_id.as_ref()
+            && let Some(turn) = serving.as_ref()
             && let Some(submissions) = submissions
         {
             let mut declines = PendingDeclines::default();
             declines.push(pending, decision, tracing::Span::current());
             return declines
-                .publish_with_interrupt(self, active_turn_id, submissions)
+                .publish_with_interrupt(self, turn, submissions)
                 .await;
         }
-        if decision == ReviewDecision::Abort {
-            let turn_id = if pending.kind == ExecApprovalKind::HumanCommand {
-                Some(pending.turn_id.clone())
-            } else {
-                active_turn_id
-            };
-            if let Some(turn_id) = turn_id {
-                self.abort_turn_if_active_with_publication(
-                    &turn_id,
-                    TurnAbortReason::Interrupted,
-                    /*error*/ None,
-                    pending.resolve_command(&decision),
-                )
-                .await;
-                pending.reply(decision);
-                return;
-            }
+        if decision == ReviewDecision::Abort
+            && let Some(turn) = serving.filter(|turn| {
+                pending.kind != ExecApprovalKind::HumanCommand || pending.requested_by(turn)
+            })
+        {
+            self.abort_turn_if_active_with_publication(
+                &turn,
+                TurnAbortReason::Interrupted,
+                /*error*/ None,
+                pending.resolve_command(&decision),
+            )
+            .await;
+            pending.reply(decision);
+            return;
         }
         pending.resolve_command(&decision).await;
         if let ReviewDecision::ApprovedExecpolicyAmendment {
@@ -343,15 +351,13 @@ impl Session {
 }
 
 async fn cancel_patch_approval(sess: &Arc<Session>, id: &str, expected_turn_id: Option<&str>) {
-    let Some((pending, _)) = sess.take_pending_approval(id, expected_turn_id).await else {
+    let Some((pending, serving)) = sess.take_pending_approval(id, expected_turn_id).await else {
         return;
     };
-    sess.abort_turn_if_active(
-        &pending.turn_id,
-        TurnAbortReason::Interrupted,
-        /*error*/ None,
-    )
-    .await;
+    if let Some(turn) = serving.filter(|turn| pending.requested_by(turn)) {
+        sess.abort_turn_if_active(&turn, TurnAbortReason::Interrupted, /*error*/ None)
+            .await;
+    }
     pending.reply(ReviewDecision::Abort);
 }
 
@@ -372,8 +378,17 @@ pub async fn reload_user_config(sess: &Arc<Session>) {
     Box::pin(sess.reload_user_config_layer()).await;
 }
 
+/// Marks the turn created by `Op::Compact`. Inline compaction stays on the original turn.
+pub(super) struct StandaloneCompaction;
+
 pub async fn compact(sess: &Arc<Session>, sub_id: String) {
-    let local_reset = sess.enabled(Feature::TokenBudget);
+    // Validate the same compaction path the selected turn will run.
+    let mut config = sess.get_config().await;
+    let model = sess.selected_model_info().await;
+    if let Some(budget) = super::token_budget::model_defaults(&config, &model) {
+        super::token_budget::apply_model_defaults(Arc::make_mut(&mut config), budget);
+    }
+    let local_reset = config.features.enabled(Feature::TokenBudget);
     // Reject invalid settings before interrupting. Ordinary turn construction
     // validates again after teardown, when a Guardian refresh may have landed.
     let admission = if local_reset {
@@ -388,9 +403,9 @@ pub async fn compact(sess: &Arc<Session>, sub_id: String) {
         // Keep the active turn's status and order the notice with turn registration.
         let active = sess.active_turn.lock().await;
         let status = sess.agent_status.borrow();
-        let turn_in_progress = active
-            .as_ref()
-            .is_some_and(|turn| turn.task.is_some() || matches!(*status, AgentStatus::Running));
+        let turn_in_progress = active.as_ref().is_some_and(|turn| {
+            turn.running().is_some() || matches!(*status, AgentStatus::Running)
+        });
         let msg = if turn_in_progress {
             EventMsg::Warning(WarningEvent { message })
         } else {
@@ -408,8 +423,8 @@ pub async fn compact(sess: &Arc<Session>, sub_id: String) {
         }
         return;
     }
-    // Stop the old turn before the compact task picks up the next turn's environments.
-    sess.abort_all_tasks(TurnAbortReason::Replaced).await;
+    // Stop the old turn before compaction picks up the next turn's environments.
+    sess.abort_turn(TurnAbortReason::Replaced).await;
     let turn_context = if local_reset {
         sess.new_turn_with_default_settings(sub_id, Default::default())
             .await
@@ -423,7 +438,15 @@ pub async fn compact(sess: &Arc<Session>, sub_id: String) {
         turn_context
     };
 
-    sess.spawn_task(turn_context, Vec::new(), CompactTask).await;
+    turn_context.extension_data.insert(StandaloneCompaction);
+    sess.prepare_turn_replacement().await;
+    sess.start_command(
+        turn_context,
+        TurnKind::Compact,
+        "session_task.compact",
+        Session::run_manual_compaction,
+    )
+    .await;
 }
 
 pub(super) async fn persist_thread_memory_mode_update(
@@ -460,6 +483,9 @@ pub async fn set_thread_memory_mode(sess: &Arc<Session>, sub_id: String, mode: T
 }
 
 pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
+    // An idle callback can resume after shutdown, even on threads without a reporter.
+    sess.shutting_down.cancel();
+    sess.cancel_cloud_catalog_refreshes();
     sess.approval_publications.close();
     if let Some(reporting) = &sess.outcome_reporting {
         reporting.handoffs.close();
@@ -467,18 +493,13 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     let runtime = &sess.services.local_agent_runtime;
     let wakes_root = runtime.suspension_root() == Some(sess.thread_id)
         && (sess.has_outstanding_durable_sleep() || sess.should_wake_on_agent_messages().await);
-    let startup_prewarm = {
-        let mut state = sess.state.lock().await;
-        // Stop admission and take the current warmup together so resume cannot replace it.
-        state.shutting_down = true;
-        state.take_session_startup_prewarm()
-    };
+    let startup_prewarm = sess.state.lock().await.take_session_startup_prewarm();
     if let Some(startup_prewarm) = startup_prewarm {
         startup_prewarm.abort().await;
     }
     let (conversation_shutdown, ()) = tokio::join!(
         sess.conversation.shutdown(),
-        sess.abort_all_tasks(TurnAbortReason::Interrupted),
+        sess.abort_turn(TurnAbortReason::Interrupted),
     );
     if let Err(err) = conversation_shutdown {
         warn!("failed to shut down realtime conversation: {err}");
@@ -488,7 +509,7 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     }
     // No next turn will consume injections deferred behind a follow-up. Save
     // them before draining native mail or closing the rollout writer.
-    let injected = sess.input_queue.take_injected_mail().await;
+    let injected = sess.input_queue.take_injected_mail();
     if !injected.is_empty() {
         let context = sess.new_inject_items_context().await;
         sess.record_annotated_conversation_items(&context, context.model_info(), injected)
@@ -497,18 +518,13 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     // A draining host can reject an idle root's wake and then shut down normally.
     // Evicted workers must keep their mailbox for reload.
     if runtime.suspension_root().is_some()
-        || sess
-            .input_queue
-            .has_mailbox_items_matching(|mail| {
-                mail.recipient.is_root()
-                    && mail.kind() == Some(AgentCommunicationKind::ParentMessage)
-            })
-            .await
+        || sess.input_queue.has_mailbox_items_matching(|mail| {
+            mail.recipient.is_root() && mail.kind() == Some(AgentCommunicationKind::ParentMessage)
+        })
     {
         let pending: Vec<_> = sess
             .input_queue
             .drain_mailbox()
-            .await
             .into_iter()
             .map(|mail| mail.communication)
             .filter(crate::PendingAgentMessage::awaits_result_write)

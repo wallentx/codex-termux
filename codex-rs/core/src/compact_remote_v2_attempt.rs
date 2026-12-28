@@ -54,7 +54,7 @@ pub(super) struct RemoteCompactV2Attempt {
 
 pub(super) enum RemoteCompactV2AttemptInput<'a> {
     Foreground(Option<&'a mut ModelClientSession>),
-    Background(BackgroundCompactionInput),
+    Background(Box<BackgroundCompactionInput>),
 }
 
 pub(crate) struct BackgroundCompactionCandidate {
@@ -173,11 +173,13 @@ pub(super) async fn run_remote_compact_v2_attempt(
     };
     let mut unavailable =
         rejected_audio::unavailable_file_audio(&input, sess.services.image_store.as_ref()).await;
-    let durations = if crate::compact_audio::applies(turn_context, &model_info.input_modalities) {
-        Some(crate::session::file_audio::snapshot(sess).await)
-    } else {
-        None
-    };
+    let budget_audio = crate::compact_audio::applies(turn_context, &model_info.input_modalities);
+    let durations =
+        if budget_audio && crate::compact_audio::proactive_trimming_enabled(turn_context) {
+            Some(crate::session::file_audio::snapshot(sess).await)
+        } else {
+            None
+        };
     // If the preferred file has expired, older recordings omitted for space
     // may fit again. Keep the original pairs only for a budgeted file retry.
     let over_budget = durations
@@ -241,6 +243,8 @@ pub(super) async fn run_remote_compact_v2_attempt(
         ),
         prompt_cache_ttl: turn_context.prompt_cache_ttl,
         cyber_access_program: turn_context.cyber_access_program,
+        saved_program: turn_context.extension_data.get(),
+        retry_route: turn_context.extension_data.get(),
     });
 
     let mut responses_metadata = match captured_window {
@@ -308,7 +312,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         };
         let input = &mut Arc::make_mut(&mut prompt).input;
         input.pop(); // A compaction trigger belongs only to the request.
-        if durations.is_some() && crate::compact_audio::combined_limit(error.details()) {
+        if budget_audio && crate::compact_audio::combined_limit(error.details()) {
             // A later file rejection can free room even when the first
             // request fit our estimate and only Responses detected overflow.
             if !retried_file && submitted_audio.is_some() && untrimmed.is_none() {
@@ -442,7 +446,7 @@ pub(crate) async fn run_background_compaction(
         &CompactionTraceContext::disabled(),
         metadata,
         &mut CompactionAnalyticsDetails::default(),
-        RemoteCompactV2AttemptInput::Background(prepared_input),
+        RemoteCompactV2AttemptInput::Background(Box::new(prepared_input)),
     )
     .await?;
     Ok(BackgroundCompactionCandidate {

@@ -29,6 +29,7 @@ use crate::TranscriptRetentionConfig;
 use crate::TruncationObservation;
 use crate::budget::ByteCount;
 use crate::transcript_record::TranscriptRecord;
+use crate::transcript_record::write_quoted_line;
 
 use self::window::TranscriptWindow;
 mod window;
@@ -36,13 +37,6 @@ mod window;
 const MIN_RECENT_TOOL_ENTRIES: usize = 5;
 const TRANSCRIPT_MESSAGE: &str = "transcript_message";
 const TRANSCRIPT_TOOL: &str = "transcript_tool";
-
-impl TruncationObservation {
-    /// Whether the fixed transcript window omitted a whole message or tool entry.
-    pub fn is_omitted_transcript_entry(&self) -> bool {
-        self.retained_bytes == 0 && matches!(self.component, TRANSCRIPT_MESSAGE | TRANSCRIPT_TOOL)
-    }
-}
 
 /// Request-local policy resolved from the consumer's model and configuration.
 /// Registry scope follows `target`; fixed preparation applies its legacy caps and retention.
@@ -180,6 +174,7 @@ impl ContextProfile {
                     ConversationTranscriptEntryKind::SelectedExecOutput
                     | ConversationTranscriptEntryKind::ToolCall(_)
                     | ConversationTranscriptEntryKind::EnclosingToolCall(_)
+                    | ConversationTranscriptEntryKind::HookOutput
                     | ConversationTranscriptEntryKind::ToolOutput(_)
                     | ConversationTranscriptEntryKind::ToolAudioTranscript(_)
                     | ConversationTranscriptEntryKind::NodeReplToolOutput(_) => {
@@ -447,6 +442,7 @@ fn prepare_fixed_content<'a>(
     let tokens = match &entry.kind {
         ConversationTranscriptEntryKind::ToolCall(_)
         | ConversationTranscriptEntryKind::EnclosingToolCall(_)
+        | ConversationTranscriptEntryKind::HookOutput
         | ConversationTranscriptEntryKind::ToolOutput(_)
         | ConversationTranscriptEntryKind::ToolAudioTranscript(_) => limits.tool_tokens,
         ConversationTranscriptEntryKind::Assistant
@@ -460,13 +456,15 @@ fn prepare_fixed_content<'a>(
         }
     };
     let capped = crate::truncate_text(text, tokens);
-    // Only the body changes under a text cap. Count JSON escaping without
-    // allocating a second, potentially unbounded, rendered record.
-    let removed = if profile.target == ContextTarget::Sync
-        && profile.transcript_format == TranscriptFormat::Json
-        && capped != text
-    {
-        let encoded = |text: &str| ByteCount::measure(|out| serde_json::to_writer(out, text));
+    // Measure the rendered body loss without allocating an uncapped record.
+    let removed = if profile.target == ContextTarget::Sync && capped != text {
+        let encoded = |body: &str| match profile.transcript_format {
+            TranscriptFormat::Json => ByteCount::measure(|out| serde_json::to_writer(out, body)),
+            TranscriptFormat::Line if entry.kind == ConversationTranscriptEntryKind::HookOutput => {
+                ByteCount::measure(|out| write_quoted_line(out, body))
+            }
+            TranscriptFormat::Line => body.len(),
+        };
         encoded(text).saturating_sub(encoded(&capped))
     } else {
         text.len().saturating_sub(capped.len())

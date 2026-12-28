@@ -10,6 +10,9 @@ use codex_thread_store::ThreadPersistenceMetadata;
 #[path = "compaction_replay_tests.rs"]
 mod compaction_replay_tests;
 
+#[path = "host_admission_tests.rs"]
+mod host_admission_tests;
+
 #[path = "mailbox_prewarm_tests.rs"]
 mod mailbox_prewarm_tests;
 
@@ -21,6 +24,9 @@ mod notification_tests;
 
 #[path = "patch_approval_tests.rs"]
 mod patch_approval_tests;
+
+#[path = "step_preparation_tests.rs"]
+mod step_preparation_tests;
 
 use super::mcp_refresh::McpRefresh;
 #[path = "turn_start_mcp_tests.rs"]
@@ -43,7 +49,6 @@ use crate::context::DeveloperInstructions;
 use crate::context::TurnAborted;
 use crate::environment_selection::EnvironmentConfigOrigin;
 use crate::environment_selection::ThreadEnvironments;
-use crate::environment_selection::TurnEnvironmentState;
 use crate::function_tool::FunctionCallError;
 use crate::hook_mcp_executor::CoreHookMcpExecutor;
 use crate::plugins::plugins_manager_for_config;
@@ -136,9 +141,7 @@ use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::rollout::recorder::RolloutRecorder;
 use crate::session::Submission;
 use crate::state::ActiveTurn;
-use crate::state::TaskKind;
-use crate::tasks::SessionTask;
-use crate::tasks::SessionTaskResult;
+use crate::state::TurnKind;
 use crate::tasks::UserShellCommandMode;
 use crate::tasks::execute_user_shell_command;
 use crate::tools::ToolRouter;
@@ -253,6 +256,7 @@ use wiremock::ResponseTemplate;
 use uuid::Uuid;
 
 use codex_protocol::mcp::CallToolResult as McpCallToolResult;
+use codex_rollout::RolloutImageMode;
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
 use serde_json::json;
@@ -286,7 +290,7 @@ pub(crate) fn update_turn_settings_for_test(
     update(&mut settings);
     let settings = Arc::new(settings);
     turn.initial_settings = Arc::clone(&settings);
-    turn.next_step_settings.store(settings);
+    turn.set_next_step_settings_for_test(settings);
 }
 
 impl StepContext {
@@ -305,6 +309,7 @@ impl StepContext {
             sampled_through_sequence: None,
             native_realtime_origin: Default::default(),
             worker_self_stop: None,
+            source_response_id: Default::default(),
             turn_cancellation: tokio_util::sync::CancellationToken::new(),
             preempt: turn
                 .config
@@ -324,6 +329,7 @@ impl StepContext {
             },
             turn: Arc::clone(&turn),
             inherited_environments: environments.clone(),
+            environment_names: codex_environment_id::EnvironmentNames::Registered,
             environments,
             executor_hook_sources: Vec::new(),
             serving_assessment: None,
@@ -343,6 +349,7 @@ impl StepContext {
                 &[],
             )),
             loaded_agents_md: None,
+            renderer: None,
         })
     }
 
@@ -558,6 +565,20 @@ fn extension_metrics_preserve_session_metadata_tags() {
 }
 
 #[tokio::test]
+async fn step_omits_extension_metrics_without_a_client() -> anyhow::Result<()> {
+    let (session, turn) = make_session_and_context().await;
+    let step = Arc::new(session)
+        .capture_step_context(Arc::new(turn), &CancellationToken::new())
+        .await?;
+    assert!(
+        step.extension_data
+            .get::<Arc<dyn codex_extension_api::ExtensionMetrics>>()
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn world_state_extension_metrics_follow_turn_model_switch() {
     struct WorldStateMetricsRecorder;
 
@@ -670,18 +691,14 @@ async fn regular_turn_emits_turn_started_with_trace_id_without_waiting_for_start
     sess.set_session_startup_prewarm(
         crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
             handle,
+            /*warmup_claim*/ Arc::default(),
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
             /*producer_span_link*/ None,
         ),
     )
     .await;
-    sess.spawn_task(
-        Arc::clone(&tc),
-        Vec::new(),
-        crate::tasks::RegularTask::new(),
-    )
-    .await;
+    sess.spawn_agent_turn(Arc::clone(&tc), Vec::new()).await;
 
     let first = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
         .await
@@ -694,7 +711,7 @@ async fn regular_turn_emits_turn_started_with_trace_id_without_waiting_for_start
     assert_eq!(turn_started.trace_id, tc.trace_id);
     assert_eq!(turn_started.root_turn_id, Some(tc.sub_id.clone()));
 
-    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    sess.abort_turn(TurnAbortReason::Interrupted).await;
 }
 
 #[test_case(SessionSource::Exec, true; "root")]
@@ -822,6 +839,7 @@ async fn timed_out_startup_prewarm_keeps_its_span_link() -> anyhow::Result<()> {
     session
         .set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
             tokio::spawn(std::future::pending().instrument(prewarm)),
+            /*warmup_claim*/ Arc::default(),
             Instant::now(),
             Duration::ZERO,
             link,
@@ -861,18 +879,14 @@ async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted
     sess.set_session_startup_prewarm(
         crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
             handle,
+            /*warmup_claim*/ Arc::default(),
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
             /*producer_span_link*/ None,
         ),
     )
     .await;
-    sess.spawn_task(
-        Arc::clone(&tc),
-        Vec::new(),
-        crate::tasks::RegularTask::new(),
-    )
-    .await;
+    sess.spawn_agent_turn(Arc::clone(&tc), Vec::new()).await;
 
     let first = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
         .await
@@ -883,7 +897,7 @@ async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted
         EventMsg::TurnStarted(TurnStartedEvent { turn_id, .. }) if turn_id == tc.sub_id
     ));
 
-    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    sess.abort_turn(TurnAbortReason::Interrupted).await;
 
     let marker_evt = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
         .await
@@ -1540,12 +1554,6 @@ async fn danger_full_access_tool_attempts_do_not_enforce_managed_network() -> an
                 tty: false,
                 proposed_execpolicy_amendment: None,
             })
-        }
-    }
-
-    impl crate::tools::sandboxing::Sandboxable for ProbeToolRuntime {
-        fn sandbox_preference(&self) -> codex_sandboxing::SandboxablePreference {
-            codex_sandboxing::SandboxablePreference::Auto
         }
     }
 
@@ -2550,6 +2558,7 @@ async fn record_response_item_and_emit_turn_item_emits_hook_prompt_lifecycle() {
             &turn_context,
             turn_context.model_info(),
             response_item,
+            /*file_environment*/ None,
         )
         .await;
 
@@ -2967,13 +2976,13 @@ async fn prepares_image_failures_before_history_insertion() {
                 },
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "data:image/png;base64,%%%".to_string(),
+                        image_url: Arc::from("data:image/png;base64,%%%"),
                     },
                     detail: Some(ImageDetail::High),
                 },
                 FunctionCallOutputContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: "https://example.com/image.png".to_string(),
+                        image_url: Arc::from("https://example.com/image.png"),
                     },
                     detail: Some(ImageDetail::High),
                 },
@@ -3042,13 +3051,13 @@ async fn prepares_resumed_history_before_installing_it() {
         content: vec![
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "data:image/png;base64,%%%".to_string(),
+                    image_url: Arc::from("data:image/png;base64,%%%"),
                 },
                 detail: Some(ImageDetail::High),
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: "https://example.com/image.png".to_string(),
+                    image_url: Arc::from("https://example.com/image.png"),
                 },
                 detail: Some(ImageDetail::High),
             },
@@ -3236,7 +3245,7 @@ async fn resumed_history_injects_initial_context_on_first_context_update_only() 
 
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     let initial_context = build_initial_context(&session, &turn_context).await;
@@ -3250,7 +3259,7 @@ async fn resumed_history_injects_initial_context_on_first_context_update_only() 
     );
 
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     let history_after_second_seed = session.clone_history().await;
@@ -3717,16 +3726,8 @@ async fn turn_start_lifecycle_exposes_turn_metadata_and_token_baseline() {
     };
 
     let sess = Arc::new(session);
-    sess.spawn_task(
-        Arc::new(turn_context),
-        Vec::new(),
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
-    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    sess.spawn_cancellable_turn(Arc::new(turn_context)).await;
+    sess.abort_turn(TurnAbortReason::Interrupted).await;
 
     let actual = records
         .lock()
@@ -4613,10 +4614,9 @@ async fn set_rate_limits_updates_plan_type_when_present() {
 }
 
 #[test]
-fn prefers_structured_content_when_present() {
+fn structured_content_alone_remains_text() {
     let ctr = McpCallToolResult {
-        // Content present but should be ignored because structured_content is set.
-        content: vec![text_block("ignored")],
+        content: vec![],
         is_error: None,
         structured_content: Some(json!({
             "ok": true,
@@ -4681,7 +4681,7 @@ async fn turn_context_with_model_updates_model_fields() {
     });
     Arc::make_mut(&mut turn_context.config).service_tier =
         turn_context.initial_settings.service_tier.clone();
-    let captured = turn_context.next_step_settings.load_full();
+    let captured = turn_context.next_step_settings();
     let mut current_selection = captured.selected().clone();
     current_selection.reasoning_summary = Some(ReasoningSummaryConfig::None);
     current_selection.service_tier = None;
@@ -4694,7 +4694,7 @@ async fn turn_context_with_model_updates_model_fields() {
         Arc::clone(turn_context.model_info()),
         &codex_features::Features::with_defaults(),
     ));
-    turn_context.next_step_settings.store(Arc::clone(&current));
+    turn_context.set_next_step_settings_for_test(Arc::clone(&current));
     let updated = turn_context
         .with_model("gpt-5.5".to_string(), &session.services.models_manager)
         .await;
@@ -4730,18 +4730,15 @@ async fn turn_context_with_model_updates_model_fields() {
         ),
     );
     assert!(Arc::ptr_eq(&captured, &turn_context.initial_settings));
-    assert!(Arc::ptr_eq(
-        &current,
-        &turn_context.next_step_settings.load_full()
-    ));
+    assert!(Arc::ptr_eq(&current, &turn_context.next_step_settings()));
     assert!(!Arc::ptr_eq(&captured, &updated.initial_settings));
     assert!(Arc::ptr_eq(
         &updated.initial_settings,
-        &updated.next_step_settings.load_full()
+        &updated.next_step_settings()
     ));
     assert!(!Arc::ptr_eq(
-        &updated.next_step_settings.load_full(),
-        &turn_context.next_step_settings.load_full()
+        &updated.next_step_settings(),
+        &turn_context.next_step_settings()
     ));
     assert_eq!(updated.config.model.as_deref(), Some("gpt-5.5"));
     assert_eq!(updated.collaboration_mode().model(), "gpt-5.5");
@@ -4786,19 +4783,25 @@ fn falls_back_to_content_when_structured_is_null() {
 }
 
 #[test]
-fn success_flag_reflects_is_error_true() {
+fn preserves_structured_error_and_explanation_on_failure() {
     let ctr = McpCallToolResult {
-        content: vec![text_block("unused")],
+        content: vec![text_block("execution_failed: file_not_found")],
         is_error: Some(true),
-        structured_content: Some(json!({ "message": "bad" })),
+        structured_content: Some(json!({"error_code": "INVALID_ARGUMENT"})),
         meta: None,
     };
 
-    let got = ctr.into_function_call_output_payload();
+    let got =
+        ctr.as_function_call_output_payload(codex_protocol::models::McpOutputMode::PreserveBoth);
     let expected = FunctionCallOutputPayload {
-        body: FunctionCallOutputBody::Text(
-            serde_json::to_string(&json!({ "message": "bad" })).unwrap(),
-        ),
+        body: FunctionCallOutputBody::ContentItems(vec![
+            FunctionCallOutputContentItem::InputText {
+                text: r#"{"error_code":"INVALID_ARGUMENT"}"#.into(),
+            },
+            FunctionCallOutputContentItem::InputText {
+                text: "execution_failed: file_not_found".into(),
+            },
+        ]),
         success: Some(false),
     };
 
@@ -4853,6 +4856,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
             dynamic_tools: session.dynamic_tools().await.to_vec(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            short_environment_ids: false,
             history_mode,
             subagent_history_start_ordinal: None,
             history_base: None,
@@ -4868,6 +4872,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -6077,21 +6082,32 @@ async fn settings_checkpoint_waits_for_accepted_settings_persistence() {
     );
 }
 
-#[test_case(None; "idle")]
-#[test_case(Some(ActiveTurn::default()); "reserved turn")]
-#[test_case(Some(ActiveTurn {
-    finishing: Some(tokio_util::sync::CancellationToken::new()),
-    ..Default::default()
-}); "finishing turn")]
+enum SettingsTurn {
+    Idle,
+    Reserved,
+    Finishing,
+}
+
+#[test_case(SettingsTurn::Idle; "idle")]
+#[test_case(SettingsTurn::Reserved; "reserved turn")]
+#[test_case(SettingsTurn::Finishing; "finishing turn")]
 #[tokio::test]
 async fn standalone_settings_invalidate_continuation_before_delivering_acceptance(
-    active_turn: Option<ActiveTurn>,
+    phase: SettingsTurn,
 ) {
     let (mut session, turn_context) = make_session_and_context().await;
     let (tx, rx) = async_channel::bounded(1);
     session.tx_event = tx;
     session.state.lock().await.last_started_turn_id = Some("superseded-turn".into());
-    *session.active_turn.lock().await = active_turn;
+    *session.active_turn.lock().await = match phase {
+        SettingsTurn::Idle => None,
+        SettingsTurn::Reserved => Some(ActiveTurn::default()),
+        SettingsTurn::Finishing => {
+            let mut turn = ActiveTurn::default();
+            crate::state::leave_finishing(&mut turn, &turn_context);
+            Some(turn)
+        }
+    };
     session
         .tx_event
         .send(Event {
@@ -6486,7 +6502,7 @@ async fn mcp_runtime_keeps_local_backend_without_a_selected_local_environment() 
         .latest_mcp_desired_state(/*auth*/ None, turn.initial_environments.clone())
         .await;
     Arc::make_mut(&mut desired.config).prefer_mxc = true;
-    desired.environments.environments.clear();
+    desired.environments = Default::default();
     let runtime = session.build_mcp_runtime_input(
         &desired,
         crate::mcp::McpRuntimeProjection {
@@ -6769,10 +6785,7 @@ pub(crate) async fn make_session_and_context_with_post_tool_use_hook(
         ..HooksConfig::default()
     });
     session.services.hooks.store(Arc::new(hooks));
-    let TurnEnvironmentState::Ready(environment) = &mut turn.initial_environments.environments[0]
-    else {
-        panic!("primary environment should be ready");
-    };
+    let environment = turn.initial_environments.ready_mut(/*index*/ 0);
     environment.config_mut().environment_hooks = serde_json::from_value(json!({
         "PostToolUse": [{
             "matcher": matcher,
@@ -7040,6 +7053,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         is_resumed: false,
         context_ids,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
+        shutting_down: CancellationToken::new(),
         outcome_reporting: None,
         approval_publications: tokio_util::task::TaskTracker::new(),
         preserve_review_writes: false,
@@ -7107,7 +7121,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
             Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&skill_fs)),
         )
         .await;
-    let turn_context = Session::make_turn_context(
+    let turn_context = session.make_turn_context(
         thread_id,
         SessionId::from(thread_id),
         Arc::clone(&session.services.granted_permissions_by_environment_id),
@@ -7866,8 +7880,7 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
         .approval_action(&call_id, &turn_context_mut.sub_id);
     turn_context_mut
         .initial_environments
-        .environments
-        .push(TurnEnvironmentState::Ready(environment));
+        .push_ready(environment);
 
     let registry =
         ToolRegistry::with_handler_for_test(Arc::new(RequestPermissionsHandler::default()));
@@ -7875,7 +7888,6 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     let handle = tokio::spawn({
         let session = Arc::clone(&session);
-        let turn_context = Arc::clone(&turn_context);
         let step_context = Arc::clone(&step_context);
         let tracker = Arc::clone(&tracker);
         let call_id = call_id.clone();
@@ -7883,7 +7895,6 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
             let invocation = ToolInvocation {
                 session,
                 step_context,
-                turn: turn_context,
                 cancellation_token: CancellationToken::new(),
                 tracker,
                 call_id: call_id.into(),
@@ -7957,11 +7968,7 @@ async fn request_permissions_tool_rejects_invalid_requests(
     Arc::make_mut(&mut turn_context.config)
         .permissions
         .approval_policy = codex_config::Constrained::allow_any(AskForApproval::Never);
-    let TurnEnvironmentState::Ready(environment) =
-        &mut turn_context.initial_environments.environments[0]
-    else {
-        panic!("turn environment should be ready");
-    };
+    let environment = turn_context.initial_environments.ready_mut(/*index*/ 0);
     environment.selection.cwd = PathUri::parse("file:///workspace/%FF").expect("non-UTF8 cwd");
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
@@ -7970,7 +7977,6 @@ async fn request_permissions_tool_rejects_invalid_requests(
     let invocation = ToolInvocation {
         session: Arc::new(session),
         step_context,
-        turn: turn_context,
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
         call_id: "call-1".into(),
@@ -8400,7 +8406,7 @@ async fn turn_environments_set_default_environment() {
 }
 
 #[tokio::test]
-async fn new_task_does_not_change_an_already_running_tasks_environments() {
+async fn preparing_another_turn_preserves_the_active_environments() {
     let (session, running_turn, events) = make_session_and_context_with_rx().await;
     let current_cwd = running_turn.config.cwd.clone();
     let next_workspace = tempfile::tempdir().expect("next workspace");
@@ -8418,14 +8424,7 @@ async fn new_task_does_not_change_an_already_running_tasks_environments() {
         .await
         .expect("save next task's settings");
     session
-        .spawn_task(
-            running_turn,
-            Vec::new(),
-            HeldStepTask {
-                kind: TaskKind::Regular,
-                finish: Arc::clone(&finish),
-            },
-        )
+        .spawn_held_turn(running_turn, TurnKind::Regular, Arc::clone(&finish))
         .await;
 
     let candidate = session
@@ -8570,36 +8569,7 @@ async fn empty_turn_environments_clear_default_environment() {
 }
 
 #[tokio::test]
-async fn spawn_task_turn_span_inherits_dispatch_trace_context() {
-    struct TraceCaptureTask {
-        captured_trace: Arc<std::sync::Mutex<Option<W3cTraceContext>>>,
-    }
-
-    impl SessionTask for TraceCaptureTask {
-        fn kind(&self) -> TaskKind {
-            TaskKind::Regular
-        }
-
-        fn span_name(&self) -> &'static str {
-            "session_task.trace_capture"
-        }
-
-        async fn run(
-            self: Arc<Self>,
-            _session: Arc<Session>,
-            _ctx: Arc<TurnContext>,
-            _input: Vec<TurnInput>,
-            _cancellation_token: CancellationToken,
-        ) -> SessionTaskResult {
-            let mut trace = self
-                .captured_trace
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *trace = current_span_w3c_trace_context();
-            Ok(None)
-        }
-    }
-
+async fn turn_span_inherits_dispatch_trace_context() {
     // Keep fixture creation and cleanup under the ambient subscriber.
     let (sess, tc, rx) = make_session_and_context_with_rx().await;
     let _trace_test_context = install_test_tracing("codex-core-tests");
@@ -8634,15 +8604,18 @@ async fn spawn_task_turn_span_inherits_dispatch_trace_context() {
     let captured_trace = Arc::new(std::sync::Mutex::new(None));
 
     async {
-        sess.spawn_task(
+        let captured_trace = Arc::clone(&captured_trace);
+        sess.prepare_turn_replacement().await;
+        sess.start_command(
             Arc::clone(&tc),
-            vec![TurnInput::UserInput {
-                metadata: Default::default(),
-                content: vec![ResolvedUserInput::text("hello".to_string())],
-                client_id: None,
-            }],
-            TraceCaptureTask {
-                captured_trace: Arc::clone(&captured_trace),
+            TurnKind::Regular,
+            "session_task.trace_capture",
+            move |_, _, _| async move {
+                let mut trace = captured_trace
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *trace = current_span_w3c_trace_context();
+                Ok(())
             },
         )
         .await;
@@ -8650,6 +8623,11 @@ async fn spawn_task_turn_span_inherits_dispatch_trace_context() {
     .instrument(dispatch_span)
     .await;
 
+    let start = tokio::time::timeout(StdDuration::from_secs(2), rx.recv())
+        .await
+        .expect("timeout waiting for turn start")
+        .expect("event");
+    assert!(matches!(start.msg, EventMsg::TurnStarted(_)));
     let evt = tokio::time::timeout(StdDuration::from_secs(2), rx.recv())
         .await
         .expect("timeout waiting for turn completion")
@@ -8700,6 +8678,7 @@ async fn shutdown_complete_does_not_append_to_thread_store_after_shutdown() {
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            short_environment_ids: false,
             history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
@@ -8715,6 +8694,7 @@ async fn shutdown_complete_does_not_append_to_thread_store_after_shutdown() {
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -8841,6 +8821,7 @@ async fn submission_loop_channel_close_runs_full_thread_teardown() -> anyhow::Re
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            short_environment_ids: false,
             history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
@@ -8856,6 +8837,7 @@ async fn submission_loop_channel_close_runs_full_thread_teardown() -> anyhow::Re
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -8965,16 +8947,7 @@ async fn submission_loop_channel_close_aborts_active_turn_before_thread_stop_lif
     session.services.extensions = Arc::new(builder.build());
 
     let session = Arc::new(session);
-    session
-        .spawn_task(
-            Arc::new(turn_context),
-            Vec::new(),
-            NeverEndingTask {
-                kind: TaskKind::Regular,
-                listen_to_cancellation_token: true,
-            },
-        )
-        .await;
+    session.spawn_cancellable_turn(Arc::new(turn_context)).await;
 
     let (tx_sub, rx_sub) = async_channel::bounded(1);
     drop(tx_sub);
@@ -9349,6 +9322,7 @@ where
         is_resumed: false,
         context_ids,
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
+        shutting_down: CancellationToken::new(),
         outcome_reporting: None,
         approval_publications: tokio_util::task::TaskTracker::new(),
         preserve_review_writes: false,
@@ -9416,7 +9390,7 @@ where
             Some(&codex_exec_server::FileSystemEnvironmentAccessor::unrestricted(&skill_fs)),
         )
         .await;
-    let turn_context = Arc::new(Session::make_turn_context(
+    let turn_context = Arc::new(session.make_turn_context(
         thread_id,
         SessionId::from(thread_id),
         Arc::clone(&session.services.granted_permissions_by_environment_id),
@@ -9790,13 +9764,7 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
     )
     .await;
     assert_eq!(old_turn.config.approvals_reviewer, ApprovalsReviewer::User);
-    let task = NeverEndingTask {
-        kind: TaskKind::Regular,
-        listen_to_cancellation_token: true,
-    };
-    session
-        .spawn_task(Arc::clone(&old_turn), Vec::new(), task)
-        .await;
+    session.spawn_cancellable_turn(Arc::clone(&old_turn)).await;
 
     session.mark_mcp_runtime_dirty(McpRefreshReason::ExplicitInvalidation);
     session.refresh_mcp_if_dirty().await;
@@ -9907,7 +9875,7 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
         })
     );
 
-    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    session.abort_turn(TurnAbortReason::Interrupted).await;
     let (next_turn, _) = session
         .new_turn_with_sub_id(
             "next-turn".to_string(),
@@ -9922,9 +9890,7 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
         )
         .await
         .expect("next turn should start with the same reviewer");
-    session
-        .spawn_task(Arc::clone(&next_turn), Vec::new(), task)
-        .await;
+    session.spawn_cancellable_turn(Arc::clone(&next_turn)).await;
     session.refresh_mcp_if_dirty().await;
     assert_eq!(
         session
@@ -9958,11 +9924,11 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
         .environment_ready(&selection, owner_config)
         .await
         .expect("attachment owner should install its restricted permissions");
-    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    session.abort_turn(TurnAbortReason::Interrupted).await;
     let restricted_turn = session
         .new_turn_with_default_settings("owner-restricted".to_string(), Default::default())
         .await;
-    session.spawn_task(restricted_turn, Vec::new(), task).await;
+    session.spawn_cancellable_turn(restricted_turn).await;
     session.refresh_mcp_if_dirty().await;
     assert_eq!(
         session
@@ -9977,7 +9943,7 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
         })
     );
 
-    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    session.abort_turn(TurnAbortReason::Interrupted).await;
 }
 
 #[tokio::test]
@@ -10115,9 +10081,7 @@ async fn capability_roots_require_turn_environment_selection() {
         environment.selection.into_request(),
         std::slice::from_ref(&root),
     );
-    let selected_environments = TurnEnvironmentSnapshot {
-        environments: vec![TurnEnvironmentState::Ready(environment)],
-    };
+    let selected_environments = TurnEnvironmentSnapshot::from_ready([environment]);
 
     let unselected_roots = session
         .resolve_selected_capability_roots_for_step(&TurnEnvironmentSnapshot::default())
@@ -10180,12 +10144,7 @@ async fn conflicting_ready_environment_root_ids_keep_first_location() {
             local_environment.shell.clone(),
         ));
     }
-    let environments = TurnEnvironmentSnapshot {
-        environments: turn_environments
-            .into_iter()
-            .map(TurnEnvironmentState::Ready)
-            .collect(),
-    };
+    let environments = TurnEnvironmentSnapshot::from_ready(turn_environments);
 
     let resolved_roots = session
         .resolve_selected_capability_roots_for_step(&environments)
@@ -10263,7 +10222,7 @@ async fn capability_discovery_uses_environment_permission_profile() {
         use_legacy_landlock: true,
     };
     let environment_id = environment.selection.environment_id.clone();
-    turn_context.initial_environments.environments[0] = TurnEnvironmentState::Ready(environment);
+    *turn_context.initial_environments.ready_mut(/*index*/ 0) = environment;
 
     let (discovery, _) = session
         .executor_capability_discovery_for_step(
@@ -10310,6 +10269,7 @@ async fn step_context_keeps_its_mcp_runtime_for_tools() -> anyhow::Result<()> {
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,
+            upstream_url: None,
             startup_timeout_sec: None,
             tool_timeout_sec: None,
             default_tools_approval_mode: None,
@@ -10414,7 +10374,7 @@ async fn mcp_dependency_refresh_preserves_current_server_constraints() -> anyhow
 }
 
 #[tokio::test]
-async fn spawn_task_does_not_update_previous_turn_settings_for_non_run_turn_tasks() {
+async fn starting_a_command_preserves_previous_turn_settings() {
     let (sess, tc, _rx) = make_session_and_context_with_rx().await;
     sess.set_previous_turn_settings(/*previous_turn_settings*/ None)
         .await;
@@ -10424,17 +10384,11 @@ async fn spawn_task_does_not_update_previous_turn_settings_for_non_run_turn_task
         client_id: None,
     }];
 
-    sess.spawn_task(
-        Arc::clone(&tc),
-        input,
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
+    sess.prepare_turn_replacement().await;
+    sess.start_cancellable_turn(Arc::clone(&tc), input, TurnKind::Regular)
+        .await;
 
-    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    sess.abort_turn(TurnAbortReason::Interrupted).await;
     assert_eq!(sess.previous_turn_settings().await, None);
 }
 
@@ -10511,19 +10465,18 @@ async fn record_context_updates_emits_environment_item_for_cwd_changes() {
         .expect("default environment")
         .clone();
     let environment_config = environment.config().clone();
-    current_context.initial_environments.environments[0] =
-        TurnEnvironmentState::Ready(TurnEnvironment::from_attachment(
-            TurnEnvironmentSelection {
-                selected_capability_roots: Default::default(),
-                environment_id: environment.selection.environment_id,
-                cwd: PathUri::from_abs_path(&cwd),
-                workspace_roots: Vec::new(),
-                config: EnvironmentConfigState::Ready(environment_config),
-            },
-            environment.config_origin,
-            environment.attachment,
-            environment.shell,
-        ));
+    *current_context.initial_environments.ready_mut(/*index*/ 0) = TurnEnvironment::from_attachment(
+        TurnEnvironmentSelection {
+            selected_capability_roots: Default::default(),
+            environment_id: environment.selection.environment_id,
+            cwd: PathUri::from_abs_path(&cwd),
+            workspace_roots: Vec::new(),
+            config: EnvironmentConfigState::Ready(environment_config),
+        },
+        environment.config_origin,
+        environment.attachment,
+        environment.shell,
+    );
 
     let update_items =
         record_context_update_items(&session, previous_context, current_context).await;
@@ -10558,8 +10511,7 @@ async fn record_context_updates_use_environment_permission_profile_and_workspace
         .clone();
     previous_environment.config_mut().permission_profile =
         PermissionProfileSnapshot::legacy(PermissionProfile::Disabled);
-    previous_context.initial_environments.environments[0] =
-        TurnEnvironmentState::Ready(previous_environment);
+    *previous_context.initial_environments.ready_mut(/*index*/ 0) = previous_environment;
     let previous_context = Arc::new(previous_context);
     let mut current_context = previous_context
         .with_model(
@@ -10578,19 +10530,18 @@ async fn record_context_updates_use_environment_permission_profile_and_workspace
     environment_config.workspace_roots = vec![PathUri::from_abs_path(&workspace_root)];
     environment_config.permission_profile =
         PermissionProfileSnapshot::legacy(PermissionProfile::workspace_write());
-    current_context.initial_environments.environments[0] =
-        TurnEnvironmentState::Ready(TurnEnvironment::from_attachment(
-            TurnEnvironmentSelection {
-                selected_capability_roots: Default::default(),
-                environment_id: environment.selection.environment_id,
-                cwd,
-                workspace_roots: vec![PathUri::from_abs_path(&workspace_root)],
-                config: EnvironmentConfigState::Ready(environment_config),
-            },
-            environment.config_origin,
-            environment.attachment,
-            environment.shell,
-        ));
+    *current_context.initial_environments.ready_mut(/*index*/ 0) = TurnEnvironment::from_attachment(
+        TurnEnvironmentSelection {
+            selected_capability_roots: Default::default(),
+            environment_id: environment.selection.environment_id,
+            cwd,
+            workspace_roots: vec![PathUri::from_abs_path(&workspace_root)],
+            config: EnvironmentConfigState::Ready(environment_config),
+        },
+        environment.config_origin,
+        environment.attachment,
+        environment.shell,
+    );
 
     let update_items =
         record_context_update_items(&session, previous_context, current_context).await;
@@ -10658,19 +10609,18 @@ async fn record_context_updates_omits_environment_item_when_disabled() {
         .expect("default environment")
         .clone();
     let environment_config = environment.config().clone();
-    current_context.initial_environments.environments[0] =
-        TurnEnvironmentState::Ready(TurnEnvironment::from_attachment(
-            TurnEnvironmentSelection {
-                selected_capability_roots: Default::default(),
-                environment_id: environment.selection.environment_id,
-                cwd: PathUri::from_abs_path(&test_path_buf("/new-repo").abs()),
-                workspace_roots: Vec::new(),
-                config: EnvironmentConfigState::Ready(environment_config),
-            },
-            environment.config_origin,
-            environment.attachment,
-            environment.shell,
-        ));
+    *current_context.initial_environments.ready_mut(/*index*/ 0) = TurnEnvironment::from_attachment(
+        TurnEnvironmentSelection {
+            selected_capability_roots: Default::default(),
+            environment_id: environment.selection.environment_id,
+            cwd: PathUri::from_abs_path(&test_path_buf("/new-repo").abs()),
+            workspace_roots: Vec::new(),
+            config: EnvironmentConfigState::Ready(environment_config),
+        },
+        environment.config_origin,
+        environment.attachment,
+        environment.shell,
+    );
 
     let update_items =
         record_context_update_items(&session, previous_context, current_context).await;
@@ -10691,14 +10641,14 @@ async fn record_context_update_items(
 ) -> Vec<ResponseItem> {
     let previous_step = StepContext::for_test(previous_context);
     session
-        .record_context_updates_and_set_reference_context_item(&previous_step)
+        .record_step_context(&previous_step, /*with_input*/ false)
         .await
         .expect("world state should build");
     let previous_len = session.clone_history().await.raw_items().len();
 
     let current_step = StepContext::for_test(Arc::new(current_context));
     session
-        .record_context_updates_and_set_reference_context_item(&current_step)
+        .record_step_context(&current_step, /*with_input*/ false)
         .await
         .expect("world state should build");
     let history = session.clone_history().await;
@@ -10885,6 +10835,7 @@ impl codex_extension_api::ContextContributor for PromptExtensionTestContributor 
         &'a self,
         _session_store: &'a codex_extension_api::ExtensionData,
         thread_store: &'a codex_extension_api::ExtensionData,
+        _step_store: &'a codex_extension_api::ExtensionData,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Vec<codex_extension_api::PromptFragment>> + Send + 'a>,
     > {
@@ -11017,7 +10968,7 @@ async fn record_context_updates_includes_turn_context_fragments_on_steady_state_
 
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
 
@@ -11196,19 +11147,18 @@ async fn turn_context_item_stores_local_cwd() {
         .clone();
     let cwd = PathUri::parse("file:///C:/windows").expect("Windows cwd URI");
     let environment_config = environment.config().clone();
-    turn_context.initial_environments.environments[0] =
-        TurnEnvironmentState::Ready(TurnEnvironment::new(
-            TurnEnvironmentSelection {
-                selected_capability_roots: Default::default(),
-                environment_id: "remote".to_string(),
-                cwd,
-                workspace_roots: Vec::new(),
-                config: EnvironmentConfigState::Ready(environment_config),
-            },
-            environment.config_origin,
-            Arc::clone(environment.environment()),
-            environment.shell,
-        ));
+    *turn_context.initial_environments.ready_mut(/*index*/ 0) = TurnEnvironment::new(
+        TurnEnvironmentSelection {
+            selected_capability_roots: Default::default(),
+            environment_id: "remote".to_string(),
+            cwd,
+            workspace_roots: Vec::new(),
+            config: EnvironmentConfigState::Ready(environment_config),
+        },
+        environment.config_origin,
+        Arc::clone(environment.environment()),
+        environment.shell,
+    );
 
     #[allow(deprecated)]
     let local_cwd = turn_context.cwd.clone();
@@ -11228,11 +11178,7 @@ async fn turn_context_item_stores_permission_profile() {
 async fn turn_context_item_stores_active_permission_profile() {
     let (_session, mut turn_context) = make_session_and_context().await;
     let active_permission_profile = ActivePermissionProfile::read_only();
-    let TurnEnvironmentState::Ready(environment) =
-        &mut turn_context.initial_environments.environments[0]
-    else {
-        panic!("turn environment should be ready");
-    };
+    let environment = turn_context.initial_environments.ready_mut(/*index*/ 0);
     environment.config_origin = EnvironmentConfigOrigin::Owner;
     environment.config_mut().permission_profile = PermissionProfileSnapshot::active(
         PermissionProfile::read_only(),
@@ -11256,11 +11202,7 @@ async fn turn_context_item_preserves_file_system_restrictions() {
         &file_system_sandbox_policy,
         turn_context.network_sandbox_policy(),
     );
-    let TurnEnvironmentState::Ready(environment) =
-        &mut turn_context.initial_environments.environments[0]
-    else {
-        panic!("turn environment should be ready");
-    };
+    let environment = turn_context.initial_environments.ready_mut(/*index*/ 0);
     environment.config_mut().permission_profile =
         PermissionProfileSnapshot::legacy(permission_profile);
 
@@ -11276,7 +11218,7 @@ async fn record_context_updates_and_set_reference_context_item_injects_full_cont
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     let history = session.clone_history().await;
@@ -11319,7 +11261,7 @@ async fn record_context_updates_and_set_reference_context_item_reinjects_full_co
         )
         .await;
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     {
@@ -11334,7 +11276,7 @@ async fn record_context_updates_and_set_reference_context_item_reinjects_full_co
         .await;
 
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
 
@@ -11381,7 +11323,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_baseline
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
 
@@ -11428,11 +11370,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_permissi
         &file_system_sandbox_policy,
         turn_context.network_sandbox_policy(),
     );
-    let TurnEnvironmentState::Ready(environment) =
-        &mut turn_context.initial_environments.environments[0]
-    else {
-        panic!("turn environment should be ready");
-    };
+    let environment = turn_context.initial_environments.ready_mut(/*index*/ 0);
     environment.config_mut().permission_profile =
         PermissionProfileSnapshot::legacy(permission_profile);
     let rollout_path = attach_thread_persistence(&mut session).await;
@@ -11440,7 +11378,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_permissi
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     session
@@ -11524,7 +11462,7 @@ async fn build_initial_context_uses_retained_step_after_model_change() {
             .await
             .unwrap(),
     );
-    let (initial_a, expected_snapshot) = crate::compact::build_compaction_replacement_history(
+    let (initial_a, expected_snapshot, _) = crate::compact::build_compaction_replacement_history(
         &session,
         &step_a,
         &world_a,
@@ -11543,13 +11481,11 @@ async fn build_initial_context_uses_retained_step_after_model_change() {
         .as_mut()
         .unwrap()
         .instructions_template = Some("B instructions".into());
-    turn_context
-        .next_step_settings
-        .store(Arc::new(ResolvedStepSettings::new(
-            Arc::new(selected_b),
-            Arc::new(model_b),
-            &codex_features::Features::default(),
-        )));
+    turn_context.set_next_step_settings_for_test(Arc::new(ResolvedStepSettings::new(
+        Arc::new(selected_b),
+        Arc::new(model_b),
+        &codex_features::Features::default(),
+    )));
     let step_b = session
         .capture_step_context(Arc::clone(&turn_context), &CancellationToken::new())
         .await
@@ -11564,7 +11500,7 @@ async fn build_initial_context_uses_retained_step_after_model_change() {
         .0;
     let initial_b = crate::context_manager::updates::merge_world_state_updates(initial_b);
     let turn_contributions_b = session.build_turn_context_contribution_items(&step_b).await;
-    let (restored_a, restored_snapshot) = crate::compact::build_compaction_replacement_history(
+    let (restored_a, restored_snapshot, _) = crate::compact::build_compaction_replacement_history(
         &session,
         &step_a,
         &world_a,
@@ -11670,7 +11606,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_full_rei
     let turn_context = Arc::new(turn_context);
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
     session
@@ -11778,29 +11714,6 @@ async fn realtime_conversation_list_voices_emits_builtin_list() {
     );
 }
 
-#[derive(Clone, Copy)]
-struct CompletingTask;
-
-impl SessionTask for CompletingTask {
-    fn kind(&self) -> TaskKind {
-        TaskKind::Regular
-    }
-
-    fn span_name(&self) -> &'static str {
-        "session_task.completing"
-    }
-
-    async fn run(
-        self: Arc<Self>,
-        _session: Arc<Session>,
-        _ctx: Arc<TurnContext>,
-        _input: Vec<TurnInput>,
-        _cancellation_token: CancellationToken,
-    ) -> SessionTaskResult {
-        Ok(None)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TerminalEventKind {
     TurnComplete,
@@ -11831,6 +11744,7 @@ async fn attach_in_memory_thread_store(
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            short_environment_ids: false,
             history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
@@ -11846,6 +11760,7 @@ async fn attach_in_memory_thread_store(
                 } else {
                     ThreadMemoryMode::Disabled
                 },
+                rollout_image_mode: RolloutImageMode::Inline,
             },
         },
     )
@@ -11854,6 +11769,48 @@ async fn attach_in_memory_thread_store(
     session.services.thread_store = thread_store;
     session.services.live_thread = Some(live_thread);
     store
+}
+
+#[tokio::test]
+async fn cancelled_startup_waits_for_pending_writer_before_discarding_it() {
+    let (mut session, _) = make_session_and_context().await;
+    let store = attach_in_memory_thread_store(&mut session).await;
+    let writer = session
+        .services
+        .live_thread
+        .take()
+        .expect("installed writer");
+    let startup = startup::SessionStartup::default();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let mut start = Box::pin(async {
+        let mut persistence = startup.begin_persistence();
+        persistence
+            .guard
+            .acquire(async move {
+                released.await.expect("release acquisition");
+                Ok(writer)
+            })
+            .await
+    });
+    assert!(futures::poll!(&mut start).is_pending());
+    // Cancelling a waiter must leave the handoff available to cleanup.
+    let mut waiting = Box::pin(startup.take_persistence());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(waiting);
+    drop(start);
+
+    let mut cleanup = startup.cleanup();
+    assert!(futures::poll!(&mut cleanup).is_pending());
+    release.send(()).expect("cleanup retained the acquisition");
+    cleanup.await;
+    assert_eq!(
+        store.calls().await,
+        codex_thread_store::InMemoryThreadStoreCalls {
+            create_thread: 1,
+            discard_thread: 1,
+            ..Default::default()
+        }
+    );
 }
 
 #[tokio::test]
@@ -11929,99 +11886,15 @@ async fn recv_terminal_event(
     .expect("terminal event should be delivered")
 }
 
-#[derive(Clone, Copy)]
-struct NeverEndingTask {
-    kind: TaskKind,
-    listen_to_cancellation_token: bool,
-}
-
-impl SessionTask for NeverEndingTask {
-    fn kind(&self) -> TaskKind {
-        self.kind
-    }
-
-    fn span_name(&self) -> &'static str {
-        "session_task.never_ending"
-    }
-
-    async fn run(
-        self: Arc<Self>,
-        _session: Arc<Session>,
-        _ctx: Arc<TurnContext>,
-        _input: Vec<TurnInput>,
-        cancellation_token: CancellationToken,
-    ) -> SessionTaskResult {
-        if self.listen_to_cancellation_token {
-            cancellation_token.cancelled().await;
-            return Ok(None);
+pub(super) async fn finish_active_task(session: &Session, finish: &Notify) {
+    finish.notify_one();
+    timeout(Duration::from_secs(/*secs*/ 10), async {
+        while session.active_turn.lock().await.is_some() {
+            tokio::task::yield_now().await;
         }
-        loop {
-            sleep(Duration::from_secs(60)).await;
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ExtensionInterruptedTask;
-
-impl SessionTask for ExtensionInterruptedTask {
-    fn kind(&self) -> TaskKind {
-        TaskKind::Regular
-    }
-
-    fn span_name(&self) -> &'static str {
-        "session_task.extension_interrupted"
-    }
-
-    async fn run(
-        self: Arc<Self>,
-        session: Arc<Session>,
-        ctx: Arc<TurnContext>,
-        _input: Vec<TurnInput>,
-        cancellation_token: CancellationToken,
-    ) -> SessionTaskResult {
-        session
-            .interrupt_turn_with_warning(
-                &ctx.sub_id,
-                EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                    message: "extension interrupted this turn".into(),
-                }),
-                /*error*/ None,
-            )
-            .await;
-
-        cancellation_token.cancelled().await;
-        Ok(None)
-    }
-}
-
-pub(super) struct HeldStepTask {
-    pub(super) kind: TaskKind,
-    pub(super) finish: Arc<Notify>,
-}
-
-impl SessionTask for HeldStepTask {
-    fn kind(&self) -> TaskKind {
-        self.kind
-    }
-
-    fn span_name(&self) -> &'static str {
-        "session_task.step_activation_test"
-    }
-
-    async fn run(
-        self: Arc<Self>,
-        _session: Arc<Session>,
-        _turn: Arc<TurnContext>,
-        _input: Vec<TurnInput>,
-        cancellation_token: CancellationToken,
-    ) -> SessionTaskResult {
-        tokio::select! {
-            _ = cancellation_token.cancelled() => {},
-            _ = self.finish.notified() => {},
-        }
-        Ok(None)
-    }
+    })
+    .await
+    .expect("original task completed");
 }
 
 #[test_case(TerminalEventKind::TurnComplete; "completion")]
@@ -12031,14 +11904,7 @@ async fn finished_turn_retains_last_known_step_context(terminal: TerminalEventKi
     let (session, turn, events) = make_session_and_context_with_rx().await;
     let finish = Arc::new(Notify::new());
     session
-        .spawn_task(
-            Arc::clone(&turn),
-            Vec::new(),
-            HeldStepTask {
-                kind: TaskKind::Regular,
-                finish: Arc::clone(&finish),
-            },
-        )
+        .spawn_held_turn(Arc::clone(&turn), TurnKind::Regular, Arc::clone(&finish))
         .await;
     let expected = session
         .capture_step_context(turn, &CancellationToken::new())
@@ -12052,7 +11918,7 @@ async fn finished_turn_retains_last_known_step_context(terminal: TerminalEventKi
     match terminal {
         TerminalEventKind::TurnComplete => finish.notify_one(),
         TerminalEventKind::TurnAborted => {
-            session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+            session.abort_turn(TurnAbortReason::Interrupted).await;
         }
     }
     recv_terminal_event(&events, terminal).await;
@@ -12111,16 +11977,7 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
             &[user_message("before compaction")],
         )
         .await;
-    session
-        .spawn_task(
-            Arc::clone(&turn),
-            Vec::new(),
-            NeverEndingTask {
-                kind: TaskKind::Regular,
-                listen_to_cancellation_token: true,
-            },
-        )
-        .await;
+    session.spawn_cancellable_turn(Arc::clone(&turn)).await;
     let primary_turn = Arc::new(
         turn.with_model("gpt-5.4".to_string(), &session.services.models_manager)
             .await,
@@ -12129,6 +11986,7 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
         .capture_step_context(primary_turn, &CancellationToken::new())
         .await
         .expect("capture primary step");
+    let (capture, _guard) = step_preparation_tests::capture_preparation_logs().unwrap();
     let fallback = session
         .capture_speculative_step_context(turn, &CancellationToken::new())
         .await
@@ -12198,6 +12056,42 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
             .map(Arc::as_ptr),
         Some(Arc::as_ptr(expected)),
     );
+    if matches!(first_attempt, FirstAttempt::Retries) {
+        assert!(
+            fallback
+                .extension_data
+                .get::<super::PendingPreparation>()
+                .is_none()
+        );
+        // Retaining the same candidate again must not log it twice.
+        session.set_last_known_step_context(&fallback).await;
+    }
+    let logs = std::fs::read_to_string(capture.path()).unwrap();
+    let summaries = logs
+        .lines()
+        .filter(|line| line.contains("step_preparation_us"))
+        .collect::<Vec<_>>();
+    match first_attempt {
+        FirstAttempt::Succeeds => assert!(summaries.is_empty()),
+        FirstAttempt::Retries => {
+            assert_eq!(summaries.len(), 1);
+            assert!(summaries[0].contains("retained=true"));
+            assert!(summaries[0].contains("deferred_us="));
+            assert!(summaries[0].contains(&format!("thread_id={}", session.thread_id)));
+            assert!(summaries[0].contains(&format!("turn_id={}", fallback.turn.sub_id)));
+            let id = fallback
+                .extension_data
+                .get::<super::PreparationId>()
+                .unwrap()
+                .0;
+            let key = format!("preparation_id={id}");
+            assert!(summaries[0].contains(&key));
+            assert!(
+                logs.lines()
+                    .any(|line| line.contains("world_state.build") && line.contains(&key))
+            );
+        }
+    }
     assert_eq!(
         requests
             .requests()
@@ -12212,7 +12106,7 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
             .iter()
             .all(|request| request.inputs_of_type("compaction_trigger").len() == 1),
     );
-    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    session.abort_turn(TurnAbortReason::Interrupted).await;
     recv_terminal_event(&events, TerminalEventKind::TurnAborted).await;
 }
 
@@ -12257,9 +12151,7 @@ async fn interrupting_compaction_fallback_retains_last_known_step_context() {
             &[user_message("before compaction")],
         )
         .await;
-    session
-        .spawn_task(turn, Vec::new(), crate::tasks::RegularTask::new())
-        .await;
+    session.spawn_agent_turn(turn, Vec::new()).await;
     let state = {
         let active = session.active_turn.lock().await;
         Arc::clone(&active.as_ref().expect("active turn").turn_state)
@@ -12295,7 +12187,7 @@ async fn interrupting_compaction_fallback_retains_last_known_step_context() {
         .expect("fallback step");
     assert_eq!(fallback.settings.model_info.slug, "gpt-5.2");
 
-    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    session.abort_turn(TurnAbortReason::Interrupted).await;
     recv_terminal_event(&events, TerminalEventKind::TurnAborted).await;
     assert_eq!(
         state
@@ -12331,8 +12223,28 @@ async fn extension_interrupt_emits_thread_idle() {
     builder.thread_lifecycle_contributor(Arc::new(ThreadIdleRecorder(idle_tx)));
     session.services.extensions = Arc::new(builder.build());
 
-    Arc::new(session)
-        .spawn_task(Arc::new(turn_context), Vec::new(), ExtensionInterruptedTask)
+    let session = Arc::new(session);
+    session.prepare_turn_replacement().await;
+    session
+        .start_command(
+            Arc::new(turn_context),
+            TurnKind::Regular,
+            "session_task.extension_interrupted",
+            |session, ctx, cancellation_token| async move {
+                session
+                    .interrupt_turn_with_warning(
+                        Arc::clone(&ctx),
+                        EventMsg::Warning(codex_protocol::protocol::WarningEvent {
+                            message: "extension interrupted this turn".into(),
+                        }),
+                        /*error*/ None,
+                    )
+                    .await;
+
+                cancellation_token.cancelled().await;
+                Ok(())
+            },
+        )
         .await;
 
     timeout(StdDuration::from_secs(5), idle_rx.recv())
@@ -12351,15 +12263,9 @@ async fn extension_interrupt_survives_the_calling_runtime() {
         )],
         client_id: None,
     }];
-    sess.spawn_task(
-        Arc::clone(&tc),
-        input,
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
+    sess.prepare_turn_replacement().await;
+    sess.start_cancellable_turn(Arc::clone(&tc), input, TurnKind::Regular)
+        .await;
 
     let session_for_review = Arc::clone(&sess);
     let review_thread = std::thread::spawn(move || {
@@ -12370,7 +12276,7 @@ async fn extension_interrupt_survives_the_calling_runtime() {
         runtime.block_on(async move {
             session_for_review
                 .interrupt_turn_with_warning(
-                    &tc.sub_id,
+                    Arc::clone(&tc),
                     EventMsg::Warning(codex_protocol::protocol::WarningEvent {
                         message: "extension interrupted this turn".into(),
                     }),
@@ -12413,8 +12319,7 @@ async fn turn_complete_flushes_terminal_event_after_delivery() {
         content: vec![ResolvedUserInput::text("complete normally".to_string())],
         client_id: None,
     }];
-    sess.spawn_task(Arc::clone(&tc), input, CompletingTask)
-        .await;
+    sess.spawn_completing_turn(Arc::clone(&tc), input).await;
 
     let event = recv_terminal_event(&rx, TerminalEventKind::TurnComplete).await;
     assert!(matches!(event.msg, EventMsg::TurnComplete(_)));
@@ -12438,20 +12343,14 @@ async fn turn_aborted_flushes_terminal_event_after_delivery() {
         content: vec![ResolvedUserInput::text("interrupt me".to_string())],
         client_id: None,
     }];
-    sess.spawn_task(
-        Arc::clone(&tc),
-        input,
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
+    sess.prepare_turn_replacement().await;
+    sess.start_cancellable_turn(Arc::clone(&tc), input, TurnKind::Regular)
+        .await;
 
     let abort_task = tokio::spawn({
         let sess = Arc::clone(&sess);
         async move {
-            sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+            sess.abort_turn(TurnAbortReason::Interrupted).await;
         }
     });
 
@@ -12469,28 +12368,32 @@ async fn turn_aborted_flushes_terminal_event_after_delivery() {
     assert_eq!(3, calls.flush_thread);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[test_log::test]
-async fn abort_regular_task_emits_marker_before_turn_aborted() {
+#[test_case(false; "forced")]
+#[test_case(true; "cooperative")]
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn abort_regular_turn_emits_marker_before_turn_aborted(listen_to_cancellation_token: bool) {
     let (sess, tc, rx) = make_session_and_context_with_rx().await;
     let input = vec![TurnInput::UserInput {
         metadata: Default::default(),
         content: vec![ResolvedUserInput::text("hello".to_string())],
         client_id: None,
     }];
-    sess.spawn_task(
-        Arc::clone(&tc),
-        input,
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: false,
-        },
-    )
-    .await;
+    if listen_to_cancellation_token {
+        sess.prepare_turn_replacement().await;
+        sess.start_cancellable_turn(Arc::clone(&tc), input, TurnKind::Regular)
+            .await;
+    } else {
+        sess.spawn_uncooperative_turn(Arc::clone(&tc), input).await;
+    }
 
-    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    let started = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timeout waiting for turn start")
+        .expect("event");
+    assert!(matches!(started.msg, EventMsg::TurnStarted(_)));
+    sess.abort_turn(TurnAbortReason::Interrupted).await;
 
-    // Interrupts surface the model-visible `<turn_aborted>` marker before the abort event.
+    // The model-visible marker must precede the abort event.
     let marker_evt = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
         .await
         .expect("timeout waiting for marker event")
@@ -12509,43 +12412,37 @@ async fn abort_regular_task_emits_marker_before_turn_aborted() {
     assert!(rx.try_recv().is_err());
 }
 
-#[tokio::test]
-async fn abort_gracefully_emits_marker_before_turn_aborted() {
-    let (sess, tc, rx) = make_session_and_context_with_rx().await;
-    let input = vec![TurnInput::UserInput {
-        metadata: Default::default(),
-        content: vec![ResolvedUserInput::text("hello".to_string())],
-        client_id: None,
-    }];
-    sess.spawn_task(
-        Arc::clone(&tc),
-        input,
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
+fn gate_host_admission(session: &mut Arc<Session>) -> async_channel::Receiver<oneshot::Sender<()>> {
+    use crate::AgentExecutionGuard;
+    use crate::AgentTurnAdmission;
+    use crate::AgentTurnAdmissionRequest;
+    use futures::future::BoxFuture;
 
-    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
-
-    // Gracefully cancelled tasks surface the model-visible marker before the abort event too.
-    let marker_evt = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-        .await
-        .expect("timeout waiting for marker event")
-        .expect("event");
-    assert!(matches!(marker_evt.msg, EventMsg::RawResponseItem(_)));
-
-    let evt = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-        .await
-        .expect("timeout waiting for event")
-        .expect("event");
-    match evt.msg {
-        EventMsg::TurnAborted(e) => assert_eq!(TurnAbortReason::Interrupted, e.reason),
-        other => panic!("unexpected event: {other:?}"),
+    struct Host(async_channel::Sender<oneshot::Sender<()>>);
+    impl AgentTurnAdmission for Host {
+        fn admit_turn(
+            &self,
+            _: AgentTurnAdmissionRequest,
+        ) -> BoxFuture<'_, CodexResult<AgentExecutionGuard>> {
+            Box::pin(async move {
+                let (grant, wait) = oneshot::channel();
+                self.0.try_send(grant).expect("host listening");
+                wait.await.expect("host decision");
+                Ok(AgentExecutionGuard::new(()))
+            })
+        }
     }
-    // No extra events should be emitted after an abort.
-    assert!(rx.try_recv().is_err());
+    let (tx, rx) = async_channel::unbounded();
+    let host: Arc<dyn AgentTurnAdmission> = Arc::new(Host(tx));
+    let data = &session.services.thread_extension_data;
+    data.insert(crate::AgentRuntimeOwnership::Host);
+    data.insert(host);
+    let runtime = crate::agent::host::AgentRuntimeServices::from_extensions(data)
+        .expect("host admission installed");
+    Arc::get_mut(session)
+        .expect("unshared session")
+        .agent_runtime = runtime;
+    rx
 }
 
 pub(super) async fn submit_steer_only(
@@ -12569,7 +12466,7 @@ pub(super) async fn submit_steer_only(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input() {
+async fn turn_completion_emits_turn_item_lifecycle_for_leftover_pending_user_input() {
     let (sess, mut tc, rx) = make_session_and_context_with_auth_and_config_and_rx(
         CodexAuth::from_api_key("Test API Key"),
         Vec::new(),
@@ -12591,17 +12488,12 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
         content: vec![ResolvedUserInput::text("hello".to_string())],
         client_id: None,
     }];
-    sess.spawn_task(
-        Arc::clone(&tc),
-        input,
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: false,
-        },
-    )
-    .await;
+    sess.spawn_uncooperative_turn(Arc::clone(&tc), input).await;
 
-    while rx.try_recv().is_ok() {}
+    assert!(matches!(
+        rx.recv().await.unwrap().msg,
+        EventMsg::TurnStarted(_)
+    ));
 
     let mut encoded = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgba8(/*w*/ 8, /*h*/ 8)
@@ -12619,7 +12511,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
         },
         UserInput::Image {
             image: ImageReference::Inline {
-                image_url: image_url.clone(),
+                image_url: Arc::from(image_url.as_str()),
             },
             detail: Some(ImageDetail::High),
         },
@@ -12638,9 +12530,10 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
 
     let mut current = tc.initial_settings.as_ref().clone();
     Arc::make_mut(&mut current.model_info).supports_image_detail_original = true;
-    tc.next_step_settings.store(Arc::new(current));
+    tc.set_next_step_settings_for_test(Arc::new(current));
 
-    sess.on_task_finished(Arc::clone(&tc), /*task_result*/ Ok(None))
+    let _ = sess
+        .try_finish_turn(Arc::clone(&tc), Ok(None), /*can_continue*/ false)
         .await;
 
     let history = sess.clone_history().await;
@@ -12655,7 +12548,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
             },
             ContentItem::InputImage {
                 image: ImageReference::Inline {
-                    image_url: image_url.clone(),
+                    image_url: Arc::from(image_url.as_str()),
                 },
                 detail: Some(ImageDetail::Original),
             },
@@ -12713,7 +12606,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
             local_images,
             ..
         }) if message == "late pending input"
-            && images == Some(vec![image_url])
+            && images == Some(vec![Arc::from(image_url)])
             && text_elements == vec![text_element]
             && local_images.is_empty()
     ));
@@ -12735,7 +12628,7 @@ async fn task_finish_emits_turn_item_lifecycle_for_leftover_pending_user_input()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn task_finish_emits_thread_idle_lifecycle_after_active_turn_clears() {
+async fn turn_completion_emits_thread_idle_lifecycle_after_active_turn_clears() {
     struct ThreadIdleRecorder {
         calls: Arc<std::sync::atomic::AtomicUsize>,
         idle_tx: async_channel::Sender<()>,
@@ -12771,7 +12664,7 @@ async fn task_finish_emits_thread_idle_lifecycle_after_active_turn_clears() {
 
     let session = Arc::new(session);
     session
-        .spawn_task(Arc::new(turn_context), Vec::new(), CompletingTask)
+        .spawn_completing_turn(Arc::new(turn_context), Vec::new())
         .await;
 
     timeout(StdDuration::from_secs(2), idle_rx.recv())
@@ -12806,63 +12699,23 @@ async fn thread_idle_lifecycle_waits_for_trigger_turn_mailbox_work() {
         calls: Arc::clone(&calls),
     }));
     session.services.extensions = Arc::new(builder.build());
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                AgentPath::root(),
-                AgentPath::root(),
-                Vec::new(),
-                "pending trigger".to_string(),
-                /*trigger_turn*/ true,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            AgentPath::root(),
+            AgentPath::root(),
+            Vec::new(),
+            "pending trigger".to_string(),
+            /*trigger_turn*/ true,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     session
         .emit_thread_idle_lifecycle_if_idle(codex_extension_api::ThreadIdleCause::Completed)
         .await;
 
     assert_eq!(0, calls.load(std::sync::atomic::Ordering::SeqCst));
-}
-
-#[tokio::test]
-async fn abort_empty_active_turn_preserves_pending_input() {
-    let (sess, _tc, _rx) = make_session_and_context_with_rx().await;
-    let pending_item = ResponseItem::Message {
-        status: None,
-        encrypted_content: None,
-        id: None,
-        role: "user".to_string(),
-        content: vec![ContentItem::InputText {
-            text: "late pending input".to_string(),
-        }],
-        phase: None,
-        internal_chat_message_metadata_passthrough: None,
-    };
-    let turn_state = {
-        let mut active = sess.active_turn.lock().await;
-        let active_turn = active.get_or_insert_with(ActiveTurn::default);
-        Arc::clone(&active_turn.turn_state)
-    };
-    sess.input_queue
-        .extend_pending_input_for_turn_state(
-            turn_state.as_ref(),
-            vec![TurnInput::ResponseItem(pending_item.clone().into())],
-        )
-        .await;
-
-    sess.abort_all_tasks(TurnAbortReason::Replaced).await;
-
-    assert!(sess.active_turn.lock().await.is_none());
-    assert_eq!(
-        sess.input_queue
-            .take_pending_input_for_turn_state(turn_state.as_ref())
-            .await,
-        vec![TurnInput::ResponseItem(pending_item.into()).into()]
-    );
 }
 
 async fn set_total_token_usage(sess: &Session, total_token_usage: TokenUsage) {
@@ -12885,39 +12738,25 @@ async fn queue_only_mailbox_mail_waits_for_next_turn_after_answer_boundary() {
         "late queue-only update".to_string(),
         /*trigger_turn*/ false,
     );
-    sess.spawn_task(
-        Arc::clone(&tc),
-        Vec::new(),
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
+    sess.spawn_cancellable_turn(Arc::clone(&tc)).await;
 
+    sess.defer_mailbox_delivery_to_next_turn(&tc).await;
     sess.input_queue
-        .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &tc.sub_id)
-        .await;
-    sess.input_queue
-        .enqueue_mailbox_communication(communication.clone().into(), Default::default())
-        .await;
+        .enqueue_mailbox_communication(communication.clone().into(), Default::default());
 
     assert!(
-        !sess.input_queue.has_pending_input(&sess.active_turn).await,
+        !sess.has_input_for_sampling(&tc).await.unwrap(),
         "queue-only mailbox mail should stay buffered once the current turn emitted its answer"
     );
     assert_eq!(
-        sess.input_queue
-            .get_pending_input(&sess.active_turn)
-            .await
-            .0,
+        sess.input_queue.get_pending_input(&sess.active_turn).await,
         Vec::new()
     );
 
-    sess.abort_all_tasks(TurnAbortReason::Replaced).await;
+    sess.abort_turn(TurnAbortReason::Replaced).await;
 
     assert_eq!(
-        (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
+        sess.input_queue.get_pending_input(&sess.active_turn).await,
         vec![TurnInput::InterAgentCommunication(communication.into()).into()],
     );
 }
@@ -12925,41 +12764,29 @@ async fn queue_only_mailbox_mail_waits_for_next_turn_after_answer_boundary() {
 #[tokio::test]
 async fn trigger_turn_mailbox_mail_waits_for_next_turn_after_answer_boundary() {
     let (sess, tc, _rx) = make_session_and_context_with_rx().await;
-    sess.spawn_task(
-        Arc::clone(&tc),
-        Vec::new(),
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
+    sess.spawn_cancellable_turn(Arc::clone(&tc)).await;
 
-    sess.input_queue
-        .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &tc.sub_id)
-        .await;
-    sess.input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                AgentPath::try_from("/root/worker").expect("worker path should parse"),
-                AgentPath::root(),
-                Vec::new(),
-                "late trigger update".to_string(),
-                /*trigger_turn*/ true,
-            )
-            .into(),
-            Default::default(),
+    sess.defer_mailbox_delivery_to_next_turn(&tc).await;
+    sess.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            AgentPath::try_from("/root/worker").expect("worker path should parse"),
+            AgentPath::root(),
+            Vec::new(),
+            "late trigger update".to_string(),
+            /*trigger_turn*/ true,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     assert!(
-        !sess.input_queue.has_pending_input(&sess.active_turn).await,
+        !sess.has_input_for_sampling(&tc).await.unwrap(),
         "trigger-turn mailbox mail should not extend the current turn after its answer boundary"
     );
 
-    sess.abort_all_tasks(TurnAbortReason::Replaced).await;
+    sess.abort_turn(TurnAbortReason::Replaced).await;
 
-    assert!(sess.input_queue.has_trigger_turn_mailbox_items().await);
+    assert!(sess.input_queue.has_trigger_turn_mailbox_items());
 }
 
 #[test_case(None; "independent root")]
@@ -12991,33 +12818,23 @@ async fn active_turn_keeps_first_root_when_mail_coalesces(inherited_root: Option
     .into_iter()
     .enumerate()
     {
-        sess.input_queue
-            .enqueue_mailbox_communication(
-                communication.into(),
-                codex_protocol::turn_input::TurnStartOptions {
-                    parent_turn_id: Some(parent_turn_id.to_string()),
-                    root_turn_id: Some(root_turn_id.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await;
+        sess.input_queue.enqueue_mailbox_communication(
+            communication.into(),
+            codex_protocol::turn_input::TurnStartOptions {
+                parent_turn_id: Some(parent_turn_id.to_string()),
+                root_turn_id: Some(root_turn_id.to_string()),
+                ..Default::default()
+            },
+        );
         if index == 0 {
             // The first message is already queued when this independent task
             // starts; the second arrives after its root is established.
-            sess.spawn_task(
-                Arc::clone(&tc),
-                Vec::new(),
-                NeverEndingTask {
-                    kind: TaskKind::Regular,
-                    listen_to_cancellation_token: true,
-                },
-            )
-            .await;
+            sess.spawn_cancellable_turn(Arc::clone(&tc)).await;
         }
     }
 
     assert_eq!(
-        (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
+        sess.input_queue.get_pending_input(&sess.active_turn).await,
         vec![
             TurnInput::InterAgentCommunication(first.into()).into(),
             TurnInput::InterAgentCommunication(second.into()).into(),
@@ -13027,9 +12844,9 @@ async fn active_turn_keeps_first_root_when_mail_coalesces(inherited_root: Option
         tc.turn_metadata_state.root_turn_id().as_deref(),
         Some(inherited_root.unwrap_or(&tc.sub_id))
     );
-    assert!(!sess.input_queue.has_pending_mailbox_items().await);
+    assert!(!sess.input_queue.has_pending_mailbox_items());
 
-    sess.abort_all_tasks(TurnAbortReason::Replaced).await;
+    sess.abort_turn(TurnAbortReason::Replaced).await;
 }
 
 #[tokio::test]
@@ -13042,36 +12859,32 @@ async fn steered_input_reopens_mailbox_delivery_for_current_turn() {
         "queued child update".to_string(),
         /*trigger_turn*/ false,
     );
-    sess.spawn_task(
-        Arc::clone(&tc),
-        Vec::new(),
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
+    sess.spawn_cancellable_turn(Arc::clone(&tc)).await;
 
+    sess.defer_mailbox_delivery_to_next_turn(&tc).await;
     sess.input_queue
-        .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &tc.sub_id)
-        .await;
-    sess.input_queue
-        .enqueue_mailbox_communication(communication.clone().into(), Default::default())
-        .await;
+        .enqueue_mailbox_communication(communication.clone().into(), Default::default());
     let submission = submit_steer_only(
         &sess,
         vec![ResolvedUserInput::text("follow up".to_string())],
         &tc.sub_id,
     )
     .await;
-    assert!(matches!(submission, TurnInputSubmission::Steered { .. }));
+    let TurnInputSubmission::Steered {
+        user_item_uuid: Some(id),
+        ..
+    } = submission
+    else {
+        panic!("expected a steer with a user item ID");
+    };
 
     assert_eq!(
-        (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
+        sess.input_queue.get_pending_input(&sess.active_turn).await,
         vec![
             TurnInput::UserInput {
                 metadata: crate::session::UserInputMetadata {
                     acceptance_order: Some(0),
+                    user_item_uuid: Some(id),
                     native_realtime_origin: codex_extension_api::NativeRealtimeOrigin::Typed,
                     ..Default::default()
                 },
@@ -13094,40 +12907,34 @@ async fn stale_defer_mailbox_delivery_does_not_override_steered_input() {
         "queued child update".to_string(),
         /*trigger_turn*/ false,
     );
-    sess.spawn_task(
-        Arc::clone(&tc),
-        Vec::new(),
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
+    sess.spawn_cancellable_turn(Arc::clone(&tc)).await;
 
+    sess.defer_mailbox_delivery_to_next_turn(&tc).await;
     sess.input_queue
-        .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &tc.sub_id)
-        .await;
-    sess.input_queue
-        .enqueue_mailbox_communication(communication.clone().into(), Default::default())
-        .await;
+        .enqueue_mailbox_communication(communication.clone().into(), Default::default());
     let submission = submit_steer_only(
         &sess,
         vec![ResolvedUserInput::text("follow up".to_string())],
         &tc.sub_id,
     )
     .await;
-    assert!(matches!(submission, TurnInputSubmission::Steered { .. }));
+    let TurnInputSubmission::Steered {
+        user_item_uuid: Some(id),
+        ..
+    } = submission
+    else {
+        panic!("expected a steer with a user item ID");
+    };
 
-    sess.input_queue
-        .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &tc.sub_id)
-        .await;
+    sess.defer_mailbox_delivery_to_next_turn(&tc).await;
 
     assert_eq!(
-        (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
+        sess.input_queue.get_pending_input(&sess.active_turn).await,
         vec![
             TurnInput::UserInput {
                 metadata: crate::session::UserInputMetadata {
                     acceptance_order: Some(0),
+                    user_item_uuid: Some(id),
                     native_realtime_origin: codex_extension_api::NativeRealtimeOrigin::Typed,
                     ..Default::default()
                 },
@@ -13150,22 +12957,11 @@ async fn tool_calls_reopen_mailbox_delivery_for_current_turn() {
         "queued child update".to_string(),
         /*trigger_turn*/ false,
     );
-    sess.spawn_task(
-        Arc::clone(&tc),
-        Vec::new(),
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
+    sess.spawn_cancellable_turn(Arc::clone(&tc)).await;
 
+    sess.defer_mailbox_delivery_to_next_turn(&tc).await;
     sess.input_queue
-        .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &tc.sub_id)
-        .await;
-    sess.input_queue
-        .enqueue_mailbox_communication(communication.clone().into(), Default::default())
-        .await;
+        .enqueue_mailbox_communication(communication.clone().into(), Default::default());
 
     let item = ResponseItem::FunctionCall {
         status: None,
@@ -13181,7 +12977,6 @@ async fn tool_calls_reopen_mailbox_delivery_for_current_turn() {
     let mut ctx = HandleOutputCtx {
         sess: Arc::clone(&sess),
         step_context: StepContext::for_test(Arc::clone(&tc)),
-        turn_store: Arc::new(codex_extension_api::ExtensionData::new(tc.sub_id.clone())),
         tool_runtime: test_tool_runtime(Arc::clone(&sess), Arc::clone(&tc)).await,
         cancellation_token: CancellationToken::new(),
     };
@@ -13195,23 +12990,22 @@ async fn tool_calls_reopen_mailbox_delivery_for_current_turn() {
     assert!(output.needs_follow_up);
     assert!(output.tool_future.is_some());
     assert_eq!(
-        (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
+        sess.input_queue.get_pending_input(&sess.active_turn).await,
         vec![TurnInput::InterAgentCommunication(communication.into()).into()],
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn abort_review_task_emits_exited_then_aborted_and_records_history() {
+async fn abort_review_emits_exited_then_aborted_and_records_history() {
     let (sess, tc, rx) = make_session_and_context_with_rx().await;
-    let input = vec![TurnInput::UserInput {
-        metadata: Default::default(),
-        content: vec![ResolvedUserInput::text("start review".to_string())],
-        client_id: None,
-    }];
-    sess.spawn_task(Arc::clone(&tc), input, ReviewTask::new())
-        .await;
+    sess.prepare_turn_replacement().await;
+    sess.start_review(
+        Arc::clone(&tc),
+        ResolvedUserInput::text("start review".into()),
+    )
+    .await;
 
-    sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    sess.abort_turn(TurnAbortReason::Interrupted).await;
 
     // Aborting a review task should exit review mode before surfacing the abort to the client.
     // We scan for these events (rather than relying on fixed ordering) since unrelated events
@@ -13300,7 +13094,7 @@ async fn fatal_tool_error_stops_turn_and_reports_error() {
     };
 
     let call = router
-        .build_tool_call(item.clone())
+        .build_tool_call(&item)
         .expect("build tool call")
         .expect("tool call present");
     let tracker = Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new()));
@@ -13450,7 +13244,6 @@ async fn unified_exec_rejects_escalated_permissions_when_policy_not_on_request()
     let resp = handler
         .handle(ToolInvocation {
             session: Arc::clone(&session),
-            turn: Arc::clone(&turn_context),
             step_context,
             cancellation_token: CancellationToken::new(),
             tracker: Arc::clone(&tracker),

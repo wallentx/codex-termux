@@ -1,8 +1,11 @@
 use super::*;
 use crate::realtime_history::RealtimeHistoryState;
+use crate::realtime_history::handoff::PreparedRealtimeInput;
 use crate::session::InputOrigin;
 use crate::session::UserInputMetadata;
+use crate::session::tests::attach_thread_persistence;
 use crate::session::tests::make_session_and_context;
+use crate::session::turn_recording::record_pending_input;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::NativeRealtimeOrigin;
 use codex_extension_api::TurnItemContributor;
@@ -13,14 +16,12 @@ use codex_protocol::protocol::ItemStartedEvent;
 use codex_protocol::protocol::RealtimeConversationStartedEvent;
 use codex_protocol::protocol::RealtimeConversationVersion;
 use codex_protocol::protocol::RealtimeHandoffRequested;
+use futures::FutureExt;
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
 use tracing_subscriber::prelude::*;
 
-#[tokio::test]
-async fn failed_realtime_receipt_preserves_sibling_input_before_sampling() {
-    // The fixture has no live thread, so committing a reserved handoff fails.
-    let (mut session, turn_context) = make_session_and_context().await;
+fn reserve_realtime_handoff(session: &mut Session) -> PreparedRealtimeInput {
     let mut history = RealtimeHistoryState::default();
     history.frame_enrollment = Some(true);
     history.observe(&EventMsg::RealtimeConversationStarted(
@@ -39,12 +40,53 @@ async fn failed_realtime_receipt_preserves_sibling_input_before_sampling() {
         .unwrap();
     assert!(history.reserve_handoff(handoff.id));
     session.realtime_history = Some(tokio::sync::Mutex::new(history));
+    handoff
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "Record the input under the session lock, then block acceptance on realtime history."
+)]
+async fn cancelling_handoff_after_seal_requires_recovery() {
+    let (mut session, turn) = make_session_and_context().await;
+    attach_thread_persistence(&mut session).await;
+    let handoff = reserve_realtime_handoff(&mut session);
+    let mut item =
+        session.response_item_from_user_input(&[ResolvedUserInput::text(handoff.input.clone())]);
+    item.set_id(Some(ResponseItemId::for_admitted_user_input(handoff.id)));
+    item.set_turn_id_if_missing(&turn.sub_id);
+
+    let (envelope, guard) = session
+        .record_realtime_handoff_input(
+            &mut *session.state.lock().await,
+            &turn.sub_id,
+            item.into(),
+            &handoff,
+            /*settings_event*/ None,
+            turn.model_info().truncation_policy.into(),
+        )
+        .await
+        .unwrap();
+
+    // Cancel while acceptance is waiting to record the committed handoff ID.
+    let _history = session.realtime_history.as_ref().unwrap().lock().await;
+    let finish = session.finish_realtime_handoff(&handoff, &envelope, guard);
+    assert!(finish.now_or_never().is_none());
+    assert!(session.turn_starts_closed());
+}
+
+#[tokio::test]
+async fn failed_realtime_receipt_preserves_sibling_input_before_sampling() {
+    // The fixture has no live thread, so committing a reserved handoff fails.
+    let (mut session, turn_context) = make_session_and_context().await;
+    let handoff = reserve_realtime_handoff(&mut session);
     let sibling_id = uuid::Uuid::now_v7();
     let input = |text, id, realtime_handoff_id| TurnInput::UserInput {
         content: vec![ResolvedUserInput::text(text)],
         client_id: None,
         metadata: UserInputMetadata {
-            response_item_uuid: Some(id),
+            user_item_uuid: Some(id),
             realtime_handoff_id,
             native_realtime_origin: if realtime_handoff_id.is_some() {
                 NativeRealtimeOrigin::Voice {
@@ -250,7 +292,7 @@ impl TurnItemContributor for RewriteAgentMessageContributor {
             if let TurnItem::AgentMessage(agent_message) = item {
                 agent_message.phase = Some(codex_protocol::models::MessagePhase::Commentary);
                 agent_message.content = vec![AgentMessageContent::Text {
-                    text: "plan contributed assistant text".to_string(),
+                    text: "<proposed_plan>\n- Verify the cache\n</proposed_plan>\nplan contributed assistant text".to_string(),
                 }];
             }
             Ok(())
@@ -297,12 +339,17 @@ fn post_sampling_token_estimate_is_disabled_by_always_on_sinks() {
 
 #[tokio::test]
 async fn plan_mode_uses_contributed_turn_item_for_last_agent_message() {
-    let (mut session, turn_context) = crate::session::tests::make_session_and_context().await;
+    let (mut session, mut turn_context) = crate::session::tests::make_session_and_context().await;
+    crate::session::tests::update_turn_settings_for_test(&mut turn_context, |settings| {
+        crate::session::tests::update_selected_settings_for_test(settings, |selected| {
+            selected.collaboration_mode.mode = ModeKind::Plan;
+        });
+    });
     let mut builder = codex_extension_api::ExtensionRegistryBuilder::new();
     builder.turn_item_contributor(Arc::new(RewriteAgentMessageContributor));
     session.services.extensions = Arc::new(builder.build());
-    let turn_store = ExtensionData::new(turn_context.sub_id.clone());
-    let mut state = PlanModeStreamState::new(/*unfinished_plan_id*/ None);
+    let mut state =
+        PlanModeStreamState::new(&session.context_ids, /*unfinished_plan_id*/ None);
     let mut last_agent_message = AssistantMessages::default();
     let item = assistant_output_text("original assistant text");
 
@@ -310,7 +357,6 @@ async fn plan_mode_uses_contributed_turn_item_for_last_agent_message() {
     let handled = handle_assistant_item_done_in_plan_mode(
         &session,
         &step_context,
-        &turn_store,
         &item,
         &mut state,
         /*previously_active_item*/ None,
@@ -331,12 +377,14 @@ async fn plan_mode_uses_contributed_turn_item_for_last_agent_message() {
 #[tokio::test]
 async fn plan_attempts_only_reuse_unfinished_item_ids() {
     let (session, turn, events) = crate::session::tests::make_session_and_context_with_rx().await;
-    let mut first = PlanModeStreamState::new(/*unfinished_plan_id*/ None).plan_item_state;
+    let mut first =
+        PlanModeStreamState::new(&session.context_ids, /*unfinished_plan_id*/ None).plan_item_state;
     let first_id = first.item_id.clone();
     first.start(&session, &turn).await;
     first.push_delta(&session, &turn, "Partial").await;
 
-    let mut retry = PlanModeStreamState::new(first.unfinished_id()).plan_item_state;
+    let mut retry =
+        PlanModeStreamState::new(&session.context_ids, first.unfinished_id()).plan_item_state;
     retry.start(&session, &turn).await;
     retry.push_delta(&session, &turn, "Plan A").await;
     retry
@@ -346,7 +394,8 @@ async fn plan_attempts_only_reuse_unfinished_item_ids() {
         .complete_with_text(&session, &turn, "Repeated A".into())
         .await;
 
-    let mut next = PlanModeStreamState::new(retry.unfinished_id()).plan_item_state;
+    let mut next =
+        PlanModeStreamState::new(&session.context_ids, retry.unfinished_id()).plan_item_state;
     next.start(&session, &turn).await;
     next.push_delta(&session, &turn, "Plan B").await;
     next.complete_with_text(&session, &turn, "Plan B".into())
@@ -372,7 +421,10 @@ async fn plan_attempts_only_reuse_unfinished_item_ids() {
         }
     }
     let next_id = next.item_id;
-    assert_eq!(Uuid::parse_str(&first_id).unwrap().get_version_num(), 7);
+    assert_eq!(
+        uuid::Uuid::parse_str(&first_id).unwrap().get_version_num(),
+        7
+    );
     assert_ne!(first_id, next_id);
     assert_eq!(
         observed,
@@ -409,5 +461,77 @@ fn realtime_user_verification_notice_excludes_request_payload() {
             "<user_verification_notice>User verification is required. Please respond in the app.</user_verification_notice>".to_string(),
             None,
         )),
+    );
+}
+
+#[tokio::test]
+async fn file_image_model_downshift_uses_the_incoming_turn_gate() {
+    use codex_history::CodexHarnessMetadata;
+    use codex_history::PreviousTurnSettings;
+    use codex_protocol::models::FunctionCallOutputContentItem;
+    use codex_protocol::models::FunctionCallOutputPayload;
+    use codex_protocol::models::ImageDetail;
+    use codex_protocol::models::ImageReference;
+    use codex_utils_output_truncation::TruncationPolicy;
+
+    let (session, mut turn) = make_session_and_context().await;
+    crate::session::tests::update_turn_settings_for_test(&mut turn, |settings| {
+        let model = Arc::make_mut(&mut settings.model_info);
+        model.slug = "gpt-5.2".to_string();
+        model.context_window = Some(5_000);
+        model.effective_context_window_percent = 100;
+    });
+    session
+        .set_previous_turn_settings(Some(PreviousTurnSettings {
+            model: "gpt-5.4".to_string(),
+            comp_hash: None,
+            cyber_access_program: None,
+            realtime_active: None,
+        }))
+        .await;
+    let mut items = [ResponseItemEnvelope {
+        item: ResponseItem::FunctionCallOutput {
+            id: None,
+            call_id: Some("view".to_string()),
+            name: None,
+            namespace: None,
+            output: FunctionCallOutputPayload::from_content_items(vec![
+                FunctionCallOutputContentItem::InputImage {
+                    image: ImageReference::File {
+                        file_id: "preview".to_string(),
+                    },
+                    detail: Some(ImageDetail::Original),
+                },
+            ]),
+            internal_chat_message_metadata_passthrough: None,
+        },
+        metadata: Some(CodexHarnessMetadata {
+            prepared_file_image_dimensions: [("preview".into(), (320, 320))].into(),
+            ..Default::default()
+        }),
+    }];
+    session
+        .state
+        .lock()
+        .await
+        .history
+        .record_annotated_items(&mut items, TruncationPolicy::Tokens(100_000));
+    assert!(session.get_total_token_usage().await > 5_000);
+    Arc::make_mut(&mut turn.config)
+        .features
+        .enable(Feature::FileImageTokenAccounting)
+        .unwrap();
+    let session = Arc::new(session);
+    let turn = Arc::new(turn);
+    let mut client = session.services.model_client.new_session();
+    assert!(
+        !maybe_run_previous_model_inline_compact(
+            &session,
+            &turn,
+            &mut client,
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap()
     );
 }

@@ -1187,6 +1187,12 @@ fn metadata_walk_distinguishes_repeated_links_from_cycles() -> std::io::Result<(
     assert!(!roots[1].is_path_writable(&tilde.join("target")));
     assert!(roots[0].protected_entries.contains(&here));
     assert!(roots[0].protected_entries.contains(&pivot));
+    // Only the mount plan omits the missing configured root.
+    let configured =
+        policy.resolve_for_enforcement(&root, FileSystemPolicyProjection::LinuxMounts)?;
+    let (mounts, _) = policy.resolve_for_linux_mounts(&root, /*implicit_tmpdir_root*/ None)?;
+    assert_eq!(configured.writable_roots.len(), 3);
+    assert_eq!(mounts.writable_roots, configured.writable_roots[..2]);
 
     // The alias reaches the same entry. Only Linux mounts must seal its subtree.
     let policy =
@@ -1416,6 +1422,22 @@ fn tmpdir_special_path_preserves_symlinked_tmpdir() {
             .read_only_subpaths
             .contains(&expected_codex)
     );
+
+    // Seatbelt must also exclude this root from wider process scratch grants
+    // if a metadata link cannot be resolved.
+    fs::remove_dir(&codex_dir).unwrap();
+    let mut link = codex_dir;
+    for i in 0..41 {
+        let next = real_tmpdir.join(format!("hop-{i}"));
+        symlink_dir(&next, &link).unwrap();
+        link = next;
+    }
+    let resolved = policy
+        .resolve_for_enforcement(cwd.path(), FileSystemPolicyProjection::PreserveMutableRoots)
+        .unwrap();
+    assert_eq!(resolved.writable_roots.len(), 1);
+    let grant = &resolved.writable_roots[0];
+    assert!(grant.read_only_subpaths.contains(&grant.root));
 }
 
 #[test]

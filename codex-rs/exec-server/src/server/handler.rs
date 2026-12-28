@@ -75,6 +75,9 @@ use crate::protocol::TerminateResponse;
 use crate::protocol::WriteParams;
 use crate::protocol::WriteResponse;
 use crate::rpc::RpcNotificationSender;
+use crate::rpc::binary_response::ResponseStream;
+use crate::rpc::binary_response::ResponseStreams;
+use crate::rpc::binary_response::StreamControl;
 use crate::rpc::internal_error;
 use crate::rpc::invalid_params;
 use crate::rpc::invalid_request;
@@ -84,15 +87,28 @@ use crate::server::session_registry::SessionHandle;
 use crate::server::session_registry::SessionRegistry;
 use crate::telemetry::ExecutorRegistration;
 
+pub(super) use file_read::FileReadIo;
+
+#[path = "file_read.rs"]
+mod file_read;
 #[path = "missing_watch.rs"]
 mod missing_watch;
+
+// Only concurrent relay connections support binary responses. Flow control is
+// connection-local, while blocking file operations share a limit across reconnects.
+struct BinaryResponses {
+    streams: Arc<ResponseStreams>,
+    file_io: FileReadIo,
+}
 
 pub(crate) struct ExecServerHandler {
     pub(super) executor_registration: Option<Arc<ExecutorRegistration>>,
     pub(super) direct_attachment: Option<DirectNoiseAttachment>,
+    pub(super) plugin_config: Option<Arc<crate::ExecutorPluginConfig>>,
     session_registry: Arc<SessionRegistry>,
     capability_manager: Arc<CapabilityManager>,
     notifications: RpcNotificationSender,
+    binary: Option<BinaryResponses>,
     session: StdMutex<Option<SessionHandle>>,
     active_body_stream_ids: Mutex<HashSet<String>>,
     // Only the newest observation on this physical connection can be reused.
@@ -117,19 +133,49 @@ impl ExecServerHandler {
         Self {
             executor_registration: None,
             direct_attachment: None,
+            plugin_config: None,
             session_registry,
+            // Share sandbox helpers across connections, keeping open file handles connection-local.
+            file_system: FileSystemHandler::new(capability_manager.file_system.clone()),
             capability_manager,
             notifications,
+            binary: None,
             session: StdMutex::new(None),
             active_body_stream_ids: Mutex::new(HashSet::new()),
             missing_watch: Arc::default(),
             background_task_shutdown: CancellationToken::new(),
             background_tasks: TaskTracker::new(),
-            file_system: FileSystemHandler::new(runtime_paths.clone()),
             runtime_paths,
             http_client: RouteAwareHttpClient::new(http_client_factory),
             initialize_requested: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn enable_binary_responses(&mut self, file_io: FileReadIo) {
+        self.binary = Some(BinaryResponses {
+            streams: ResponseStreams::new(self.background_task_shutdown.clone()),
+            file_io,
+        });
+    }
+
+    fn binary_responses(&self) -> Result<&BinaryResponses, JSONRPCErrorError> {
+        self.binary.as_ref().ok_or_else(|| {
+            invalid_request("binary responses unavailable on this connection".into())
+        })
+    }
+
+    pub(super) fn reserve_response_stream(
+        &self,
+        request_id: RequestId,
+    ) -> Result<Arc<ResponseStream>, JSONRPCErrorError> {
+        self.require_initialized_for("binary response")?;
+        self.binary_responses()?.streams.reserve(request_id)
+    }
+
+    pub(super) fn control_stream(&self, control: StreamControl) {
+        if let Some(binary) = &self.binary {
+            binary.streams.control(control);
         }
     }
 
@@ -186,7 +232,8 @@ impl ExecServerHandler {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
         Ok(InitializeResponse {
             session_id,
-            environment_info: Some(local_environment_info()),
+            checked_binary_file_read: self.binary.is_some(),
+            environment_info: Some(self.connection_environment_info()),
         })
     }
 
@@ -221,7 +268,17 @@ impl ExecServerHandler {
 
     pub(crate) fn environment_info(&self) -> Result<EnvironmentInfo, JSONRPCErrorError> {
         self.require_initialized_for("environment info")?;
-        Ok(local_environment_info())
+        Ok(self.connection_environment_info())
+    }
+
+    pub(super) fn has_account_plugin_access(&self) -> bool {
+        self.plugin_config.is_some()
+    }
+
+    fn connection_environment_info(&self) -> EnvironmentInfo {
+        let mut info = local_environment_info();
+        info.capabilities.plugin_reconcile = self.has_account_plugin_access();
+        info
     }
 
     pub(crate) async fn environment_config_read(
@@ -229,16 +286,19 @@ impl ExecServerHandler {
         params: EnvironmentConfigReadParams,
     ) -> Result<EnvironmentConfigReadResponse, JSONRPCErrorError> {
         self.require_initialized_for("environment config")?;
-        read_environment_config(
-            crate::LOCAL_FS.as_ref(),
-            params,
-            self.runtime_paths.prefer_mxc,
-        )
-        .await
-        .map_err(|error| match error {
-            ReadEnvironmentConfigError::InvalidParams(message) => invalid_params(message),
-            ReadEnvironmentConfigError::Internal(message) => internal_error(message),
-        })
+        Self::read_local_config(params, self.runtime_paths.prefer_mxc).await
+    }
+
+    async fn read_local_config(
+        params: EnvironmentConfigReadParams,
+        prefer_mxc: Option<bool>,
+    ) -> Result<EnvironmentConfigReadResponse, JSONRPCErrorError> {
+        read_environment_config(crate::LOCAL_FS.as_ref(), params, prefer_mxc)
+            .await
+            .map_err(|error| match error {
+                ReadEnvironmentConfigError::InvalidParams(message) => invalid_params(message),
+                ReadEnvironmentConfigError::Internal(message) => internal_error(message),
+            })
     }
 
     pub(crate) fn environment_status(&self) -> Result<EnvironmentStatus, JSONRPCErrorError> {
@@ -366,6 +426,25 @@ impl ExecServerHandler {
     ) -> Result<CapabilityRootsDiscoverResponse, JSONRPCErrorError> {
         self.require_initialized_for("capability discovery")?;
         self.file_system.discover_capability_roots(params).await
+    }
+
+    pub(crate) async fn plugin_reconcile(
+        &self,
+    ) -> Result<crate::PluginReconcileResponse, JSONRPCErrorError> {
+        self.require_initialized_for("plugin reconciliation")?;
+        let config = self.plugin_config.clone().ok_or_else(|| {
+            crate::rpc::invalid_request(
+                "plugin/reconcile is not permitted on this executor".to_string(),
+            )
+        })?;
+        let plan = config
+            .prepare()
+            .await
+            .map_err(|message| internal_error(message.to_string()))?;
+        self.capability_manager
+            .commit_plugins(plan)
+            .await
+            .map_err(|message| internal_error(message.to_string()))
     }
 
     pub(crate) async fn discover_capabilities_v2(

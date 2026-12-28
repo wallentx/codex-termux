@@ -292,6 +292,7 @@ impl GrpcCodeModeSessionProvider {
         let inner = Arc::new(SessionInner {
             catalog: opened.supports_catalog_revision.then(Default::default),
             supports_tool_catalog_signature: opened.supports_tool_catalog_signature,
+            supports_namespace_instructions: opened.supports_namespace_instructions,
             id: opened.session_id,
             output_truncation,
             route,
@@ -436,6 +437,7 @@ impl Drop for GrpcCodeModeSession {
 pub(super) struct SessionInner {
     catalog: Option<Arc<tokio::sync::Mutex<crate::tool_catalog::Catalog>>>,
     supports_tool_catalog_signature: bool,
+    supports_namespace_instructions: bool,
     pub(super) id: String,
     output_truncation: CodeModeOutputTruncation,
     // Affinity belongs to the session: parents and children may share a transport
@@ -556,13 +558,16 @@ impl SessionInner {
 }
 
 fn validate_identifier(value: &str, field: &str) -> Result<(), String> {
+    validate_identifier_with_limit(value, field, grpc::MAX_IDENTIFIER_BYTES)
+}
+
+fn validate_identifier_with_limit(value: &str, field: &str, maximum: usize) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("gRPC code-mode host returned an empty {field}"));
     }
-    if value.len() > grpc::MAX_IDENTIFIER_BYTES {
+    if value.len() > maximum {
         return Err(format!(
-            "gRPC code-mode host returned {field} exceeding {} bytes",
-            grpc::MAX_IDENTIFIER_BYTES
+            "gRPC code-mode host returned {field} exceeding {maximum} bytes"
         ));
     }
     Ok(())

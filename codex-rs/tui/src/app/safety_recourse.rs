@@ -25,7 +25,7 @@ pub(super) async fn continue_with_rewrite(
 ) {
     if !supports_server(app_server)
         || app.active_thread_id() != Some(thread_id)
-        || app.primary_thread_id != Some(thread_id)
+        || app.root_thread_id() != Some(thread_id)
         || app.chat_widget.last_turn_id() != Some(turn_id.as_str())
         || app.chat_widget.is_user_turn_pending_or_running()
         || app.chat_widget.has_queued_follow_up_messages()
@@ -60,7 +60,7 @@ pub(super) async fn continue_with_rewrite(
             .fork_thread_at(
                 &app.local_settings,
                 config.clone(),
-                Some(app.chat_widget.session_workspace_roots()),
+                app.chat_widget.fork_parent_permissions().as_ref(),
                 thread_id,
                 /*last_turn_id*/ None,
                 /*before_turn_id*/ Some(turn_id.clone()),
